@@ -80,8 +80,11 @@ The experiment uses the external-load-balancing FT scale-up implementation at
 redundancy sufficient for the shrink, and `--elastic-ep-max-dp-size` at least as large as the original DP
 size. Use `--ft-capacity-restore=reset-pod` and an LWS with restart policy `None`.
 
-Each replacement waits in standby. Its authenticated launcher serves `GET /ranks/<rank>` and reports
-`pod_uid`, numeric `rank`, original `size`, `state` (`standby`, `started` or `dead`) and `request_id`.
+The authenticated launcher owns every vLLM rank in its Pod. Its `GET /ranks/<rank>` response reports
+`pod_uid`, numeric `rank`, original `size`, `local_dp_size` from its launch configuration, `state`
+(`standby`, `started` or `dead`) and `request_id`. Roll out this launcher before enabling scale-up. IRO
+requires `local_dp_size: 1` for initial admission and for each replacement. Tensor-parallel workers of the
+same rank count as one DP rank. A launcher that omits the field cannot establish the Pod's layout.
 A standby rank has an empty request ID. Once all missing original slots are available, IRO sends
 `scale_up` and `new_data_parallel_size` to the healthy survivors. It then posts the same request ID, the
 replacement Pod UID, survivor master IP and DP RPC port to each launcher. The launcher starts its assigned
@@ -90,7 +93,7 @@ Conflicting requests are refused. The endpoint uses the same Bearer key and tran
 
 IRO waits for completion under the matching FT request ID on every survivor and the matching launch ID on
 every serving replacement. It then verifies inference on the restored membership. A stalled or failed
-distributed commit can require a full-group reset. Enable scale-up with one rank per Pod. Multiple failed worker
+distributed commit can require a full-group reset. Multiple failed worker
 slots need standby candidates together.
 The fixture bootstraps initial Pods explicitly, including after a whole-group reset. Set
 `--ft-growth-timeout` for the expected model load and distributed commit time. A healthy survivor can serve

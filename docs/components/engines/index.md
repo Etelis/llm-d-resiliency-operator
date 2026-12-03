@@ -104,6 +104,13 @@ internally, keyed by Pod identity, but a new leader must need no warm-up. If `po
 returns `m0`-`m2` and the controller adds `{Pod: pod-3/d1, PodIdentity: identity-d1, Name: m3, Terminal: true,
 Detail: "pod lost"}`.
 
+A driver that must verify a Pod's complete member inventory supplies `PodLayouts` for every live Pod,
+keyed by UID. A successful report identifies the engine container incarnation and the configuration checked.
+During a temporary read failure (`ErrLayoutUnavailable`), the controller can reuse a matching key from its
+journal. A contradictory report revokes the key. Initial admission, individual Pod deletion and membership
+changes require verified inventories for the Pods involved. The driver continues to report native health.
+Group recovery deadlines and group resets still apply when a serving group faults.
+
 ## Noticing a fault
 
 `Probe` nudges the engine to notice a fault it has not seen yet. It may do nothing.
@@ -303,8 +310,14 @@ type MemberID string // Name@PodIdentity
 
 func (member *Member) ID() MemberID { return MemberID(member.Name + "@" + member.PodIdentity) }
 
+type PodLayout struct {
+    Key string
+    Err error
+}
+
 // Observation is what the driver saw in one Observe call, plus the lost members the controller adds.
 type Observation struct {
+    PodLayouts map[string]PodLayout
     Members []Member
     Engine  any // driver-private, for the same engine's driver and policy
 }

@@ -218,7 +218,9 @@ cannot exclude a member that still serves.
 
 Every plan is checked against C1 to C3, and every observation against C1, C4 and C5, in `serving` and
 `recovering`. In `starting` no member is admitted yet. C8 limits what the controller itself sends, so it is
-never broken at runtime. A broken check [resets the group](#resetting-the-group).
+never broken at runtime. Drivers that verify Pod inventories also require a
+[matching layout](engines/index.md#reading-members) before an individual Pod deletion.
+A broken check [resets the group](#resetting-the-group).
 
 ## Repairing a fault
 
@@ -435,6 +437,7 @@ type PodRecord struct {
 
 // Record is the controller's whole state. It is what the journal stores.
 type Record struct {
+    VerifiedLayouts map[string]string // verified engine inventory keys, by Pod UID
     Phase  Phase
     Since  time.Time // when the phase started. The diagnosis deadline counts from here.
     Reason string
