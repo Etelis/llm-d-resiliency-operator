@@ -16,6 +16,7 @@ from pathlib import Path
 UID = os.environ["POD_UID"]
 RANK = int(os.environ["LWS_WORKER_INDEX"])
 SIZE = int(os.environ["DP_SIZE"])
+LOCAL_DP_SIZE = 1
 KEY = Path("/auth/token").read_text().strip()
 LISTEN_ADDRESS = "0.0.0.0"  # noqa: S104  # The Pod serves peers and the loopback bootstrap.
 if not KEY:
@@ -58,7 +59,7 @@ def launch(request):
         "--data-parallel-size",
         str(SIZE),
         "--data-parallel-size-local",
-        "1",
+        str(LOCAL_DP_SIZE),
         "--data-parallel-rank",
         str(RANK),
         "--data-parallel-external-lb",
@@ -123,6 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pod_uid": UID,
                 "rank": RANK,
                 "size": SIZE,
+                "local_dp_size": LOCAL_DP_SIZE,
                 "state": state,
                 "request_id": REQUEST["request_id"] if REQUEST else "",
             }

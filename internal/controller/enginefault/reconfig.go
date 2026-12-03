@@ -32,6 +32,11 @@ func (fsm *controller) watch(ctx context.Context, next *Record, current *view, n
 		return fsm.apply(ctx, next, current, &reconfig, &plan, now, true)
 	}
 	progress := fsm.eng.Progress(current.obs, reconfig)
+	if progress.State == engine.Succeeded && len(reconfig.Add) > 0 {
+		if err := current.layoutError(next, reconfig.Participants, reconfig.Add); err != nil {
+			progress = engine.Progress{State: engine.Running, Reason: err.Error()}
+		}
+	}
 	switch progress.State {
 	case engine.Succeeded:
 		for _, id := range reconfig.Remove {
@@ -186,6 +191,9 @@ func checkPlan(next *Record, current *view, plan *engine.Plan) string {
 }
 
 func checkMembership(next *Record, current *view, plan *engine.Plan, resuming bool) string {
+	if err := current.layoutError(next, plan.Participants, plan.Remove, plan.Add); err != nil {
+		return err.Error()
+	}
 	seen := map[engine.MemberID]bool{}
 	for _, list := range [][]engine.MemberID{plan.Participants, plan.Remove, plan.Add} {
 		for _, id := range list {
@@ -221,7 +229,10 @@ func checkMembership(next *Record, current *view, plan *engine.Plan, resuming bo
 func (fsm *controller) verify(ctx context.Context, next *Record, current *view, now time.Time) error {
 	// A Verify that outlives its share of the step is a failed check, not a stall.
 	verifyCtx, cancel := context.WithTimeout(ctx, fsm.config.ApplyTimeout/2)
-	err := fsm.eng.Verify(verifyCtx, current.obs, next.Verifying)
+	err := current.layoutError(next, next.Verifying)
+	if err == nil {
+		err = fsm.eng.Verify(verifyCtx, current.obs, next.Verifying)
+	}
 	cancel()
 	if ctx.Err() != nil {
 		return ctx.Err()

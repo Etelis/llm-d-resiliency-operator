@@ -42,6 +42,7 @@ class LauncherTest(unittest.TestCase):
     def test_concurrent_replay(self):
         with patch.object(self.launcher.subprocess, "Popen") as start, patch("pathlib.Path.write_text"):
             start.return_value.poll.return_value = None
+            self.assertEqual(json.loads(self.send()[1])["local_dp_size"], 1)
             self.assertEqual(self.send(key="wrong")[0], 401)
             self.assertEqual(self.send({**self.request, "pod_uid": "old"})[0], 409)
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -49,6 +50,9 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual([status for status, _ in results], [202] * 4)
             self.assertEqual(self.send({**self.request, "request_id": "other"})[0], 409)
             start.assert_called_once()
+            command = start.call_args.args[0]
+            reported = json.loads(self.send()[1])["local_dp_size"]
+            self.assertEqual(command[command.index("--data-parallel-size-local") + 1], str(reported))
             self.assertEqual(json.loads(self.send()[1])["request_id"], "grow")
             start.return_value.poll.return_value = 1
             self.assertEqual(json.loads(self.send()[1])["state"], "dead")

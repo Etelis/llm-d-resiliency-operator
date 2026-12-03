@@ -48,7 +48,7 @@ func TestScaleUpRestoresMissingSlot(t *testing.T) {
 	launcher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet {
 			rank := 1
-			reply(w, launcherStatus{UID: "new", Rank: &rank, Size: 2, State: "standby"})
+			reply(w, launcherStatus{UID: "new", Rank: &rank, Size: 2, LocalDPSize: 1, State: "standby"})
 			return
 		}
 		select {
@@ -84,7 +84,11 @@ func TestScaleUpRestoresMissingSlot(t *testing.T) {
 		t.Fatal("expected vLLM adapter")
 	}
 	candidate := &rank{Rank: 1, PodIP: host, PodUID: "new"}
-	candidate.mergeLauncher(eng.readLauncher(t.Context(), candidate))
+	status, err := eng.readLauncher(t.Context(), candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate.mergeLauncher(status)
 	if !candidate.Standby || !candidate.Reached {
 		t.Fatalf("replacement was not discovered: %+v", candidate)
 	}
@@ -199,11 +203,13 @@ func TestScaleUpProgressOutcomes(t *testing.T) {
 func TestLauncherRequiresMatchingIdentity(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, reply string }{
-		{"different pod", `{"pod_uid":"old","rank":0,"size":2,"state":"standby"}`},
-		{"missing rank", `{"pod_uid":"new","size":2,"state":"standby"}`},
-		{"different rank", `{"pod_uid":"new","rank":1,"size":2,"state":"standby"}`},
-		{"different topology", `{"pod_uid":"new","rank":0,"size":3,"state":"standby"}`},
-		{"standby with request", `{"pod_uid":"new","rank":0,"size":2,"state":"standby","request_id":"stale"}`},
+		{"missing local size", `{"pod_uid":"new","rank":0,"size":2,"state":"standby"}`},
+		{"multiple local ranks", `{"pod_uid":"new","rank":0,"size":2,"local_dp_size":2,"state":"standby"}`},
+		{"different pod", `{"pod_uid":"old","rank":0,"size":2,"state":"standby","local_dp_size":1}`},
+		{"missing rank", `{"pod_uid":"new","size":2,"state":"standby","local_dp_size":1}`},
+		{"different rank", `{"pod_uid":"new","rank":1,"size":2,"state":"standby","local_dp_size":1}`},
+		{"different topology", `{"pod_uid":"new","rank":0,"size":3,"state":"standby","local_dp_size":1}`},
+		{"standby with request", `{"pod_uid":"new","rank":0,"size":2,"state":"standby","local_dp_size":1,"request_id":"stale"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -220,7 +226,11 @@ func TestLauncherRequiresMatchingIdentity(t *testing.T) {
 			}
 			eng := Engine{options: Options{ScaleUpSize: 2, LauncherPort: addr.Port, Timeout: time.Second}, client: server.Client()}
 			r := rank{PodUID: "new", PodIP: addr.IP.String()}
-			r.mergeLauncher(eng.readLauncher(t.Context(), &r))
+			report, err := eng.readLauncher(t.Context(), &r)
+			if err == nil {
+				t.Fatal("invalid layout accepted")
+			}
+			r.mergeLauncher(report)
 			if r.Standby || r.Reached || r.LaunchID != "" {
 				t.Fatalf("invalid standby accepted: %+v", r)
 			}

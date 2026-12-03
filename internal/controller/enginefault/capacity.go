@@ -41,8 +41,12 @@ func (fsm *controller) restore(ctx context.Context, next *Record, current *view,
 		if saved.Removing || !onlyExcluded(next, saved.Identity) {
 			continue
 		}
-		if find(current.group, uid) == nil {
+		pod := find(current.group, uid)
+		if pod == nil {
 			forget(next, uid)
+			continue
+		}
+		if !mayRemove(next, &current.obs, pod) {
 			continue
 		}
 		saved.Removing = true

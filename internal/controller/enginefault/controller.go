@@ -63,9 +63,10 @@ type PodRecord struct {
 
 // Record is what the journal stores.
 type Record struct {
-	Phase  Phase     `json:"phase"`
-	Since  time.Time `json:"since"`
-	Reason string    `json:"reason"`
+	VerifiedLayouts map[string]string `json:"verified_layouts,omitempty"`
+	Phase           Phase             `json:"phase"`
+	Since           time.Time         `json:"since"`
+	Reason          string            `json:"reason"`
 
 	Pods    map[string]PodRecord            `json:"pods"`
 	Members map[engine.MemberID]MemberState `json:"members"`

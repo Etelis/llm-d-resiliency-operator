@@ -17,27 +17,54 @@ import (
 )
 
 type launcherStatus struct {
-	UID       string `json:"pod_uid"`
-	Rank      *int   `json:"rank"`
-	Size      int    `json:"size"`
-	RequestID string `json:"request_id"`
-	State     string `json:"state"`
+	LocalDPSize int    `json:"local_dp_size"`
+	UID         string `json:"pod_uid"`
+	Rank        *int   `json:"rank"`
+	Size        int    `json:"size"`
+	RequestID   string `json:"request_id"`
+	State       string `json:"state"`
+}
+
+func (eng *Engine) podLayout(identity string, rank int, err error) engine.PodLayout {
+	key := fmt.Sprintf("vllm/local-dp=1/%s/%d/%d/%d/%d/%d/%d", identity, rank, eng.options.ScaleUpSize,
+		eng.options.APIPort, eng.options.LauncherPort, eng.options.DPRPCPort, eng.options.StorePort)
+	return engine.PodLayout{Key: key, Err: err}
 }
 
 func (eng *Engine) launcherAddress(r *rank) string {
 	return net.JoinHostPort(r.PodIP, strconv.Itoa(eng.options.LauncherPort))
 }
 
-func (eng *Engine) readLauncher(ctx context.Context, r *rank) launcherStatus {
+func (eng *Engine) readLauncher(ctx context.Context, r *rank) (launcherStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, eng.options.Timeout)
 	defer cancel()
-	body, _, err := eng.call(ctx, http.MethodGet, eng.launcherAddress(r), "/ranks/"+strconv.Itoa(r.Rank), nil)
+	body, code, err := eng.call(ctx, http.MethodGet, eng.launcherAddress(r), "/ranks/"+strconv.Itoa(r.Rank), nil)
 	var reply launcherStatus
-	if err != nil || json.Unmarshal(body, &reply) != nil || reply.UID != r.PodUID ||
-		reply.Rank == nil || *reply.Rank != r.Rank || reply.Size != eng.options.ScaleUpSize {
-		return launcherStatus{}
+	if err != nil {
+		if code == 0 || code == http.StatusOK || code >= http.StatusInternalServerError ||
+			code == http.StatusTooManyRequests || code == http.StatusRequestTimeout {
+			err = fmt.Errorf("%w: %w", engine.ErrLayoutUnavailable, err)
+		}
+		return launcherStatus{}, fmt.Errorf("read rank launcher: %w", err)
 	}
-	return reply
+	if json.Unmarshal(body, &reply) != nil || reply.UID != r.PodUID ||
+		reply.Rank == nil || *reply.Rank != r.Rank || reply.Size != eng.options.ScaleUpSize {
+		return launcherStatus{}, errors.New("launcher identity or DP target does not match")
+	}
+	if reply.LocalDPSize != 1 {
+		return launcherStatus{}, fmt.Errorf("launcher must report a local DP size of 1, got %d", reply.LocalDPSize)
+	}
+	switch reply.State {
+	case "standby":
+		if reply.RequestID == "" {
+			return reply, nil
+		}
+	case "started", "dead":
+		if reply.RequestID != "" {
+			return reply, nil
+		}
+	}
+	return launcherStatus{}, errors.New("invalid launcher state or request ID")
 }
 
 func (r *rank) mergeLauncher(reply launcherStatus) {

@@ -23,9 +23,18 @@ import (
 func (eng *Engine) Observe(ctx context.Context, pods []workload.Pod) engine.Observation {
 	observation := engine.Observation{}
 	found := ranks{}
+	if eng.options.ScaleUpSize > 0 {
+		observation.PodLayouts = make(map[string]engine.PodLayout)
+	}
 	for index := range pods {
 		pod := &pods[index]
-		if pod.State == workload.PodTerminating || pod.IP == "" {
+		if pod.State == workload.PodTerminating {
+			continue
+		}
+		if pod.IP == "" {
+			if observation.PodLayouts != nil {
+				observation.PodLayouts[pod.UID] = eng.podLayout(pod.Identity, pod.Index, engine.ErrLayoutUnavailable)
+			}
 			continue
 		}
 		for local := range eng.options.RanksPerPod {
@@ -44,13 +53,21 @@ func (eng *Engine) Observe(ctx context.Context, pods []workload.Pod) engine.Obse
 	for _, r := range found {
 		wg.Go(func() { eng.read(ctx, r) })
 		if eng.options.ScaleUpSize > 0 {
-			wg.Go(func() { r.launcher = eng.readLauncher(ctx, r) })
+			wg.Go(func() { r.launcher, r.layoutErr = eng.readLauncher(ctx, r) })
 		}
 	}
 	wg.Wait()
 	for index := range observation.Members {
 		member := &observation.Members[index]
 		r := found[member.ID()]
+		if r.Reached && r.launcher.State == "standby" {
+			r.layoutErr = errors.New("standby launcher has a running engine")
+		} else if r.serving() && r.launcher.State == "dead" {
+			r.layoutErr = errors.New("exited launcher child has a serving engine")
+		}
+		if observation.PodLayouts != nil {
+			observation.PodLayouts[r.PodUID] = eng.podLayout(member.PodIdentity, r.Rank, r.layoutErr)
+		}
 		r.mergeLauncher(r.launcher)
 		member.Serving, member.Terminal, member.Unknown, member.Detail = r.serving(), r.dead(), !r.Reached, r.detail()
 		member.Joinable = r.Standby

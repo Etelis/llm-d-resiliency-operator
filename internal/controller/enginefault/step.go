@@ -171,14 +171,26 @@ func (fsm *controller) step(ctx context.Context, next *Record) error {
 		fsm.startOver(next, "new group", now)
 		return nil
 	}
-	if next.Phase == Starting {
-		return fsm.start(ctx, next, &group, now)
+	obs := fsm.eng.Observe(ctx, group.Pods)
+	prior := next.VerifiedLayouts
+	layoutErr := checkPodLayouts(next, &group, &obs)
+	if !maps.Equal(prior, next.VerifiedLayouts) {
+		if err := fsm.save(ctx, next); err != nil {
+			return err
+		}
 	}
+	if next.Phase == Starting {
+		if layoutErr != nil {
+			return layoutErr
+		}
+		return fsm.start(next, &group, &obs, now)
+	}
+	fsm.called(layoutErr)
 	if next.Pods == nil {
 		next.Pods = map[string]PodRecord{}
 	}
-	fsm.comparePods(ctx, next, &group)
-	current := fsm.connect(ctx, next, &group)
+	fsm.comparePods(ctx, next, &group, &obs)
+	current := fsm.connect(next, &group, obs)
 	if len(current.unknown) > 0 && current.read == 0 {
 		if since := next.UnseenSince; !since.IsZero() && fsm.config.UnseenTimeout > 0 && now.Sub(since) >= fsm.config.UnseenTimeout {
 			return fsm.resetAll(ctx, next, ResetUnseen, "no admitted member could be read since "+since.Format(time.RFC3339), now)
@@ -290,7 +302,7 @@ func (fsm *controller) startOver(next *Record, reason string, now time.Time) {
 	}
 }
 
-func (fsm *controller) start(ctx context.Context, next *Record, group *workload.Group, now time.Time) error {
+func (fsm *controller) start(next *Record, group *workload.Group, obs *engine.Observation, now time.Time) error {
 	next.UnseenSince, next.UnseenByDiscover = time.Time{}, false
 	next.Pods = map[string]PodRecord{}
 	for index := range group.Pods {
@@ -298,7 +310,6 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 			next.Pods[pod.UID] = PodRecord{Name: pod.Name, Identity: pod.Identity, Node: pod.Node}
 		}
 	}
-	obs := fsm.eng.Observe(ctx, group.Pods)
 	for index := range group.Pods {
 		pod := &group.Pods[index]
 		hasMember := slices.ContainsFunc(obs.Members, func(member engine.Member) bool { return member.Pod.UID == pod.UID })
@@ -318,7 +329,7 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 		}
 	}
 	slices.Sort(live)
-	plan := fsm.eng.Plan(obs, live, nil)
+	plan := fsm.eng.Plan(*obs, live, nil)
 	if plan.Kind != engine.Healthy {
 		return nil
 	}
@@ -330,14 +341,16 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 	return nil
 }
 
-func (fsm *controller) comparePods(ctx context.Context, next *Record, group *workload.Group) {
+func (fsm *controller) comparePods(ctx context.Context, next *Record, group *workload.Group, obs *engine.Observation) {
 	var owed []workload.PodRef
 	for _, uid := range slices.Sorted(maps.Keys(next.Pods)) {
 		saved, pod := next.Pods[uid], find(group, uid)
 		switch {
 		case saved.Removing && pod == nil:
 			forget(next, uid)
-		case saved.Removing && pod.State != workload.PodTerminating:
+		case pod != nil && obs.PodLayouts != nil && pod.Identity != saved.Identity && onlyExcluded(next, saved.Identity):
+			forget(next, uid)
+		case saved.Removing && pod.State != workload.PodTerminating && mayRemove(next, obs, pod):
 			owed = append(owed, podRef(uid, &saved))
 		case saved.Removing:
 		case pod == nil && !tracks(next, saved.Identity):
@@ -363,8 +376,8 @@ func (fsm *controller) comparePods(ctx context.Context, next *Record, group *wor
 	}
 }
 
-func (fsm *controller) connect(ctx context.Context, next *Record, group *workload.Group) *view {
-	current := &view{group: group, obs: fsm.eng.Observe(ctx, group.Pods), members: map[engine.MemberID]*engine.Member{}}
+func (fsm *controller) connect(next *Record, group *workload.Group, obs engine.Observation) *view {
+	current := &view{group: group, obs: obs, members: map[engine.MemberID]*engine.Member{}}
 	if next.Members == nil {
 		next.Members = map[engine.MemberID]MemberState{}
 	}
@@ -488,7 +501,16 @@ func (fsm *controller) plan(next *Record, current *view) engine.Plan {
 			candidates = nil
 		}
 	}
-	return fsm.eng.Plan(current.obs, current.admitted, candidates)
+	plan := fsm.eng.Plan(current.obs, current.admitted, candidates)
+	if plan.Kind == engine.Change {
+		if err := current.layoutError(next, plan.Participants, plan.Remove, plan.Add); err != nil {
+			if len(plan.Add) > 0 && len(plan.Remove) == 0 {
+				return engine.Plan{Kind: engine.Healthy, Reason: err.Error()}
+			}
+			return engine.Plan{Kind: engine.Wait, Reason: err.Error()}
+		}
+	}
+	return plan
 }
 
 func (fsm *controller) serve(ctx context.Context, next *Record, current *view, now time.Time) error {

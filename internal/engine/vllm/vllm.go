@@ -116,6 +116,7 @@ type rank struct {
 	Standby   bool
 	LaunchID  string
 	launcher  launcherStatus
+	layoutErr error
 	Health    int
 	Status    string
 	FaultInfo string

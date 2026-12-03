@@ -13,6 +13,10 @@ LWS supplies `LWS_WORKER_INDEX`. Mount the launcher at `/config/launcher.py`, an
 at `/work`, and the same nonempty API key at `/auth/token` in the operator and model Pods. Restrict the
 launcher and vLLM ports to trusted peers. The fixture uses HTTP and is intended for an isolated test namespace.
 
+The launcher must own all vLLM ranks in its Pod and report their local DP size from the configuration used to
+start them. Deploy the launcher that reports `local_dp_size` before enabling experimental scale-up on IRO.
+The supported value is `1`. The rank may use multiple tensor-parallel workers.
+
 Start the first two ranks once, from loopback inside each Pod. Supply the IP of the leader Pod in
 `MASTER_IP` for both. The launcher retains the accepted request for the lifetime of the process.
 
