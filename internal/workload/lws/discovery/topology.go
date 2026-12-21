@@ -14,6 +14,7 @@ import (
 	"strconv"
 
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -168,6 +169,23 @@ func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error
 		}
 	}
 	return r.Endpoint{}, ErrChanging
+}
+
+// A closed, excluded slot can lack an engine endpoint while LWS replaces it.
+// Retain the Pod identity so it cannot be mistaken for a confirmed deletion.
+func replacing(group *api.EngineGroup, pod *corev1.Pod, slot int32) bool {
+	status := &group.Status
+	lost := status.Excluded
+	if slot < 1 || lost == nil || lost.Slot != slot || pod.Name != lost.Pod.Name ||
+		status.Pending == nil || status.Pending.Kind != r.Replace || status.RouteID == "" ||
+		pod.Spec.HostNetwork || pod.Annotations[Ports] != "" {
+		return false
+	}
+	stamp := pod.Annotations[GateID]
+	if pod.UID == lost.Pod.UID {
+		return pod.DeletionTimestamp != nil && gate.ClosedFor(stamp, group.UID, pod.UID)
+	}
+	return stamp == "" && pod.Status.Phase == corev1.PodPending && pod.DeletionTimestamp == nil
 }
 
 func validWorker(ctx context.Context, reader client.Reader, pod *corev1.Pod, spec *api.GroupSpec) error {
@@ -355,7 +373,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		index, err := strconv.ParseInt(pod.Labels[IndexLabel], 10, 32)
-		if err != nil || index < 0 || index >= int64(spec.Size) || topology.Target.Endpoints[index].IP != "" ||
+		if err != nil || index < 0 || index >= int64(spec.Size) || topology.Target.Endpoints[index].Member.Pod.UID != "" ||
 			pod.Labels[IndexLabel] != strconv.FormatInt(index, 10) || pod.Labels[GroupLabel] != spec.GroupIndex.String() ||
 			pod.Labels[RevisionLabel] != spec.Revision || pod.UID == "" || pod.ResourceVersion == "" {
 			return nil, ErrChanging
@@ -372,9 +390,13 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		} else if err := validWorker(ctx, src.Reader, pod, spec); err != nil {
 			return nil, err
 		}
-		ep, err := endpoint(pod, int32(index), src.Container)
+		slot := int32(index)
+		ep, err := endpoint(pod, slot, src.Container)
 		if err != nil {
-			return nil, err
+			if !replacing(group, pod, slot) {
+				return nil, err
+			}
+			ep = r.Endpoint{Member: api.Member{Slot: slot, Pod: Ref(pod)}, Stamp: pod.Annotations[GateID]}
 		}
 		_, has := pod.Annotations[Ports]
 		topology.Gated = topology.Gated && has && pod.Labels[RuntimeLabel] == "gated"
@@ -385,7 +407,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 	}
 	for i := range topology.Target.Endpoints {
 		ep := &topology.Target.Endpoints[i]
-		if ep.IP != "" {
+		if ep.Member.Pod.UID != "" {
 			continue
 		}
 		missing := r.UnavailableMember(&group.Status)

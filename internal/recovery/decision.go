@@ -55,6 +55,14 @@ func slots(samples []Sample) []api.Member {
 	return result
 }
 
+func replacing(status *api.GroupStatus, sample *Sample) bool {
+	lost, member := status.Excluded, sample.Member
+	return lost != nil && status.Pending != nil && status.Pending.Kind == Replace &&
+		member.Slot == lost.Slot && member.Pod.Name == lost.Pod.Name && member.Pod.UID != "" && member.Pod.UID != lost.Pod.UID &&
+		sample.State == Unknown && !sample.LayoutVerified && member.Instance == "" &&
+		sample.CommandID == "" && sample.CommandState == ""
+}
+
 func (snap *Snapshot) valid(status *api.GroupStatus) bool {
 	if snap == nil || len(snap.Samples) == 0 || len(snap.Samples) != snap.Expected {
 		return false
@@ -66,7 +74,7 @@ func (snap *Snapshot) valid(status *api.GroupStatus) bool {
 		if int(m.Slot) != i {
 			return false
 		}
-		if sample.State == Missing && status.Excluded != nil && status.Excluded.Slot == m.Slot {
+		if sample.State == Missing && status.Excluded != nil && status.Excluded.Slot == m.Slot || replacing(status, sample) {
 			continue
 		}
 		if !sample.LayoutVerified || m.Pod.UID == "" || m.Pod.Name == "" || m.ContainerID == "" || seen[m.Pod.UID] ||
@@ -228,7 +236,7 @@ func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 	if sample.Member == *lost && sample.State == Terminal {
 		return Decision{Step: Replace, Target: []api.Member{*lost}}
 	}
-	if sample.State == Missing {
+	if sample.State == Missing || replacing(status, sample) {
 		return Decision{Step: Wait, Reason: "ReplacingWorker"}
 	}
 	if sample.Member.Pod.UID == lost.Pod.UID || sample.Member.ContainerID == lost.ContainerID ||

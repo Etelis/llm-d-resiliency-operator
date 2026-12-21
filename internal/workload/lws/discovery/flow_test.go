@@ -57,6 +57,7 @@ type flow struct {
 	badRoute    bool
 	inhibit     bool
 	standby     bool
+	starting    bool
 	loseInitial bool
 	victim      int
 }
@@ -203,6 +204,9 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 	case "/ranks/" + strconv.Itoa(index):
 		if req.Method == http.MethodPost {
 			return run.instruct(req, pod, index)
+		}
+		if run.starting && index == run.victim {
+			return 503, ""
 		}
 		state := "started"
 		if run.instance[index] == "" {
@@ -735,5 +739,72 @@ func TestReplacementDuringDrain(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestReducedServiceWhileWorkerIsReplaced(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"terminating", "pending", "starting", "advertised", "survivor"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				ctx := t.Context()
+				run.until("AllMembersServing")
+				run.fail()
+				reduced := run.until("ServiceVerified")
+				victim := &corev1.Pod{}
+				must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[3]), victim))
+				if stage == "terminating" {
+					victim.Finalizers = []string{"example.org/hold"}
+					must(t, run.rec.Client.Update(ctx, victim))
+					run.until("Replace")
+					run.tick()
+				} else {
+					run.createReplacement(stage)
+				}
+				count := len(run.calls)
+				group := run.tick()
+				if len(run.calls) != count || group.Status.RouteID != reduced.Status.RouteID {
+					t.Fatal("changed the route or started growth")
+				}
+				if stage == "advertised" || stage == "survivor" {
+					if group.Status.Phase != "Blocked" || meta.IsStatusConditionTrue(group.Status.Conditions, "Available") {
+						t.Fatal("unsafe topology reported as serving")
+					}
+					return
+				}
+				if group.Status.Reason != "ReplacingWorker" || group.Status.Health != "Degraded" ||
+					!meta.IsStatusConditionTrue(group.Status.Conditions, "Available") ||
+					!meta.IsStatusConditionFalse(group.Status.Conditions, "FullCapacity") {
+					t.Fatalf("lost service during %s: %s %s", stage, group.Status.Reason, group.Status.Health)
+				}
+			})
+		})
+	}
+}
+
+func (run *flow) createReplacement(stage string) {
+	t, ctx := run.t, run.t.Context()
+	run.until("ReplacingWorker")
+	next := run.pods[3].DeepCopy()
+	next.ResourceVersion = ""
+	next.UID = "replacement"
+	next.Status.ContainerStatuses[0].ContainerID = "worker-container"
+	if stage != "starting" {
+		next.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	} else {
+		run.instance[3] = ""
+		run.starting = true
+	}
+	if stage == "advertised" {
+		next.Annotations[d.Ports] = "8200"
+	}
+	must(t, run.rec.Client.Create(ctx, next))
+	if stage == "survivor" {
+		member := &corev1.Pod{}
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[2]), member))
+		member.Status.Phase = corev1.PodPending
+		must(t, run.rec.Client.Status().Update(ctx, member))
 	}
 }
