@@ -365,3 +365,71 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletedResizeNeedsHealthyPeers(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	status.Pending = &api.Action{
+		Kind: r.ScaleDown, ID: "op", Target: slices.Clone(status.Admitted[:3]), Issued: true,
+		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
+	}
+	status.RouteID, status.DrainID = "", "closed"
+	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+	for i := range 3 {
+		sample := &obs.Snapshot.Samples[i]
+		sample.CommandID, sample.CommandState = "op", r.Succeeded
+	}
+	obs.Snapshot.Samples[1].State = r.Waiting
+	cfg := &r.Config{ConfirmWindow: time.Second}
+	got := r.Decide(status, obs, cfg, obs.Started)
+	if got.Step != r.Record || !slices.Equal(got.Completed, []int32{0, 1, 2}) {
+		t.Fatal(got)
+	}
+	status.Pending.Completed = got.Completed
+	if d := r.Decide(status, obs, cfg, obs.Started); d.Step != r.Wait || d.Reason != "AwaitingHealthyMembers" {
+		t.Fatal(d)
+	}
+	if d := r.Decide(status, obs, cfg, obs.Started.Add(time.Minute)); d.Step != r.Hold || d.Reason != "UnhealthyAfterResize" {
+		t.Fatal(d)
+	}
+	obs.Snapshot.Samples[1].State = r.Serving
+	if d := r.Decide(status, obs, cfg, obs.Started.Add(time.Minute)); d.Step != r.Commit {
+		t.Fatal(d)
+	}
+}
+
+func TestWithdrawWithIncompletePeerStatus(t *testing.T) {
+	t.Parallel()
+	cfg := r.Config{ConfirmWindow: time.Second}
+	for _, fault := range []string{"leader", "two workers", "foreign", "worker", "unverified", "changed"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			status, obs := incident()
+			obs.Snapshot.Samples[1].State = r.Unknown
+			want := r.Withdraw
+			switch fault {
+			case "leader":
+				obs.Snapshot.Samples[0].State = r.Terminal
+			case "two workers":
+				obs.Snapshot.Samples[2].State = r.Terminal
+			case "foreign":
+				obs.Snapshot.Samples[0].State = r.Terminal
+				obs.Snapshot.Samples[1].State = r.Serving
+				obs.Snapshot.Samples[1].CommandID = "unknown"
+			case "worker":
+				want = r.Hold
+			case "unverified":
+				obs.Snapshot.Samples[0].State = r.Terminal
+				obs.Snapshot.Samples[0].LayoutVerified = false
+				want = r.Hold
+			case "changed":
+				obs.Snapshot.Samples[0].State = r.Terminal
+				obs.Snapshot.Samples[0].Member.Instance = "new"
+				want = r.Hold
+			}
+			if d := r.Decide(status, obs, &cfg, obs.Started); d.Step != want {
+				t.Fatal(d)
+			}
+		})
+	}
+}
