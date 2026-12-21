@@ -253,3 +253,34 @@ func TestInPlaceRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestWithdrawRequiresFreshTerminalEvidence(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	cfg := r.Config{ConfirmWindow: 2 * time.Second, ActionTimeout: time.Minute}
+	obs.Snapshot.Samples[1].State = r.Terminal
+	obs.Started = obs.Since
+	if got := r.Decide(status, obs, &cfg, obs.Started.Add(time.Minute)); got.Step == r.Withdraw {
+		t.Fatal("aged one observation into a withdrawal")
+	}
+	obs.Started = obs.Since.Add(cfg.ConfirmWindow)
+	got := r.Decide(status, obs, &cfg, obs.Started)
+	if got.Step != r.Withdraw {
+		t.Fatalf("kept route after two losses: %+v", got)
+	}
+	if err := r.Stage(status, obs, &got, &cfg, "close", obs.Started); err != nil {
+		t.Fatal(err)
+	}
+	if a := status.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != "initial" ||
+		a.ID != "close" || status.RouteID != "initial" || !slices.Equal(a.Target, status.Admitted) {
+		t.Fatal("withdrawal lost its exact authority")
+	}
+	if err := r.Finish(status, nil, &cfg, "later", obs.Started); err != nil {
+		t.Fatal(err)
+	}
+	obs.Snapshot.Samples[1].State = r.Serving
+	obs.Snapshot.Samples[3].State = r.Serving
+	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Hold {
+		t.Fatal("withdrew verified route then readmitted without reconstruction", got)
+	}
+}

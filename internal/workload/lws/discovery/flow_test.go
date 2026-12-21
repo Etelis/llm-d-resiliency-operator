@@ -808,3 +808,88 @@ func (run *flow) createReplacement(stage string) {
 		must(t, run.rec.Client.Status().Update(ctx, member))
 	}
 }
+
+func TestWithdrawUnrecoverableGroup(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"LeaderLost", "MultipleFailures"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				before := run.until("AllMembersServing")
+				run.since = time.Now()
+				if reason == "LeaderLost" {
+					run.state[0] = "dead"
+				} else {
+					run.state[1], run.state[2] = "dead", "dead"
+				}
+				var group *api.EngineGroup
+				for range 16 {
+					group = run.tick()
+				}
+				status := &group.Status
+				if status.Phase != "Blocked" || status.Reason != reason || status.RouteID != "" ||
+					status.Pending != nil || status.Reservation != nil || len(run.calls) != 0 ||
+					!meta.IsStatusConditionFalse(status.Conditions, "Available") ||
+					!slices.Equal(status.Admitted, before.Status.Admitted) {
+					t.Fatalf("unsafe hold: %s %s route=%q calls=%v", status.Phase, status.Reason, status.RouteID, run.calls)
+				}
+				for _, old := range run.pods {
+					pod := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(old), pod))
+					if pod.UID != old.UID || pod.Annotations[d.Ports] != "" ||
+						!gate.ClosedFor(pod.Annotations[d.GateID], group.UID, pod.UID) {
+						t.Errorf("still routing %s", pod.Name)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSecondLossDuringWithdrawal(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"draining", "replacing"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				run.until("AllMembersServing")
+				run.fail()
+				var before *api.EngineGroup
+				if stage == "draining" {
+					run.until(r.Drain)
+					before = run.tick()
+					pod := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[0]), pod))
+					if pod.Annotations[d.Ports] != "" || !gate.ClosedFor(pod.Annotations[d.GateID], before.UID, pod.UID) {
+						t.Fatal("expected a partially completed drain")
+					}
+				} else {
+					before = run.until("ReplacingWorker")
+				}
+				calls := len(run.calls)
+				run.state[1], run.since = "dead", time.Now()
+				withdraw := run.until(r.Withdraw)
+				if withdraw.Status.Pending.OfferID != before.Status.RouteID ||
+					stage == "draining" && withdraw.Status.DrainID != before.Status.Pending.ID {
+					t.Fatal("lost authority to close partially drained Pods")
+				}
+				run.until("RouteRevoked")
+				held := run.until("MultipleFailures")
+				if len(run.calls) != calls || held.Status.Pending != nil || held.Status.Reservation != nil ||
+					held.Status.LastCommandID != before.Status.LastCommandID || held.Status.RouteID != "" {
+					t.Fatal("unrepairable fault started a repair or retained the permit")
+				}
+				for _, member := range held.Status.Admitted {
+					pod := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[member.Slot]), pod))
+					if pod.Annotations[d.Ports] != "" ||
+						pod.Annotations[d.GateID] != gate.Stamp(held.UID, held.Status.DrainID, member.Pod.UID, false) {
+						t.Fatalf("member %s was left open", pod.Name)
+					}
+				}
+			})
+		})
+	}
+}

@@ -184,15 +184,16 @@ func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view
 	return ops.Delete(ctx, pod, client.Preconditions{UID: &lost.Pod.UID, ResourceVersion: &ep.ResourceVersion})
 }
 
-// Withdraw is permitted only for an unverified offer. It also works when a
-// partial rollout means the entire original topology can no longer be read.
+// Withdraw closes only the recorded offer, including after a partial drain.
 func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bool, error) {
 	action := group.Status.Pending
-	if action == nil || action.Kind != r.Withdraw || action.OfferID == "" || action.ID == "" || group.Status.RouteID != "" ||
+	if action == nil || action.Kind != r.Withdraw || action.OfferID == "" || action.ID == "" ||
+		group.Status.RouteID != "" && group.Status.RouteID != action.OfferID ||
 		len(action.Target) == 0 || !slices.Equal(action.Target, group.Status.Admitted) {
 		return false, ErrUnsafe
 	}
 	var blocked error
+	changed := false
 	for _, member := range action.Target {
 		if member.Pod.UID == "" || member.Pod.Name == "" {
 			blocked = ErrUnsafe
@@ -214,13 +215,19 @@ func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bo
 			continue
 		}
 		offered := gate.Stamp(group.UID, action.OfferID, pod.UID, true)
+		previous := group.Status.DrainID
+		closed := previous != "" && stamp == gate.Stamp(group.UID, previous, pod.UID, false) && ports == ""
 		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.Spec.GroupKey ||
-			stamp != offered && (ports != "" || stamp != "" && stamp != gate.Stamp(group.UID, group.Status.DrainID, pod.UID, false)) {
+			stamp != offered && !closed && (group.Status.RouteID != "" || ports != "" || stamp != "") {
 			blocked = ErrUnsafe
 			continue
 		}
 		ep := &r.Endpoint{Member: member, Ports: ports, ResourceVersion: pod.ResourceVersion}
-		return false, ops.patch(ctx, group, ep, desired, "")
+		if err := ops.patch(ctx, group, ep, desired, ""); err != nil {
+			blocked = err
+			continue
+		}
+		changed = true
 	}
-	return blocked == nil, blocked
+	return !changed && blocked == nil, blocked
 }

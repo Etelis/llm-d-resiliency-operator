@@ -45,6 +45,12 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 	if group.DeletionTimestamp != nil {
 		return rec.retire(ctx, group, before)
 	}
+	if group.Status.RouteID != "" {
+		if err := r.Finish(&group.Status, nil, nil, string(uuid.NewUUID()), time.Now()); err != nil {
+			return ctrl.Result{}, err
+		}
+		return rec.save(ctx, group, before, "Blocked", "RouteRevoked", time.Second)
+	}
 	cfg, err := rec.config(ctx)
 	if err != nil || !rec.Enabled || group.Spec.Mode != api.Recover {
 		return rec.hold(ctx, group, before, "OfferWithdrawn")

@@ -52,6 +52,15 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.DrainID = id
 		status.Admitted = slices.Clone(decision.Target)
 		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+	case Withdraw:
+		if !canWithdraw(status) || len(status.Admitted) == 0 {
+			return ErrCheckpoint
+		}
+		if prior := status.Pending; prior != nil && prior.Kind == Drain {
+			status.DrainID = prior.ID
+		}
+		status.Pending = intent(Withdraw, id, status.Admitted, cfg, now)
+		status.Pending.OfferID = status.RouteID
 	case Drain, Replace:
 		status.Pending = intent(decision.Step, id, decision.Target, cfg, now)
 	case Restore:
@@ -145,7 +154,18 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 	case Replace:
 		status.Pending = nil
 	case Withdraw:
-		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		if action.OfferID == "" || !slices.Equal(action.Target, status.Admitted) {
+			return ErrCheckpoint
+		}
+		if status.RouteID == "" {
+			status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		} else {
+			if status.RouteID != action.OfferID {
+				return ErrCheckpoint
+			}
+			status.RouteID, status.Pending, status.Confirming = "", nil, nil
+			Release(status)
+		}
 		status.DrainID = action.ID
 	default:
 		return ErrCheckpoint
