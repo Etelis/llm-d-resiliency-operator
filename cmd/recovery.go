@@ -29,7 +29,6 @@ import (
 	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/observer"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/repairbudget"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
@@ -154,7 +153,7 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	}
 	rec := &enginegroup.Reconciler{
 		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src, Engine: driver, Observer: scheduler,
-		Budget: &repairbudget.Ledger{Reader: reader, Writer: writer}, Traffic: traffic, Enabled: opts.resize,
+		Traffic: traffic, Enabled: opts.resize,
 		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace, Port: opts.port},
 		Recorder: mgr.GetEventRecorder("iro-engine-group"),
 	}

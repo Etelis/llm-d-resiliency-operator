@@ -20,7 +20,7 @@ import (
 var errStale = errors.New("recovery inputs changed")
 
 // A watch only wakes the controller. Check live policy, membership, the
-// disruption reservation and the exact status version before every effect.
+// growth claim and the exact status version before every effect.
 func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r.Config, expected *r.Topology) error {
 	if !rec.Enabled || group.Spec.Mode != api.Recover || group.Status.Pending == nil ||
 		!time.Now().Before(group.Status.Pending.Deadline.Time) || group.DeletionTimestamp != nil {
@@ -42,11 +42,8 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 		return errStale
 	}
 	kind := group.Status.Pending.Kind
-	if group.Status.Reservation != nil || kind == r.Pause || kind == r.ScaleDown || kind == r.ScaleUp ||
-		kind == r.Drain && group.Status.Excluded != nil {
-		if err := rec.Budget.Check(ctx, group); err != nil {
-			return err
-		}
+	if (kind == r.ScaleUp || kind == r.Drain && group.Status.Excluded != nil) && group.Status.GrowthClaim != api.GrowthAdmitted {
+		return errStale
 	}
 	actual := &api.EngineGroup{}
 	if err := rec.Reader.Get(ctx, client.ObjectKeyFromObject(group), actual); err != nil {

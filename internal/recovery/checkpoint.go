@@ -32,19 +32,20 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 	switch decision.Step {
 	case Ready:
 		status.Confirming = nil
-		Release(status)
+		CancelClaim(status)
 	case Confirm:
 		if status.Pending == nil {
-			Release(status)
+			CancelClaim(status)
 		}
 		previous := status.Confirming
 		if previous == nil || previous.Member != decision.Target[0] || obs.Since.Truncate(time.Microsecond).After(previous.Since.Time) {
 			status.Confirming = &api.Fault{Member: decision.Target[0], Since: metav1.NewMicroTime(obs.Started)}
 		}
 	case Reserve:
-		if status.Reservation == nil {
-			status.Reservation = &api.Reservation{ID: id}
+		if status.Pending != nil || status.GrowthClaim != "" || status.Excluded == nil || status.RouteID == "" {
+			return ErrCheckpoint
 		}
+		status.GrowthClaim = api.GrowthPending
 	case Bootstrap:
 		status.DrainID = id
 		status.Pending = intent(Bootstrap, id, cfg, now, decision.Target...)
@@ -57,7 +58,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 			return ErrCheckpoint
 		}
 		status.Pending, status.Confirming = nil, nil
-		Release(status)
+		status.GrowthClaim = ""
 	case Withdraw:
 		if !canWithdraw(status) || len(status.Admitted) == 0 {
 			return ErrCheckpoint
@@ -68,6 +69,12 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.Pending = intent(Withdraw, id, cfg, now)
 		status.Pending.OfferID = status.RouteID
 	case Drain, Replace:
+		if decision.Step == Drain && status.Excluded != nil {
+			if status.GrowthClaim != api.GrowthPending || len(decision.Target) != 1 {
+				return ErrCheckpoint
+			}
+			status.GrowthClaim = api.GrowthAdmitted
+		}
 		status.Pending = intent(decision.Step, id, cfg, now, decision.Target...)
 	case Restore:
 		if status.Pending == nil || status.Pending.Kind != ScaleUp || status.Pending.Issued || status.Excluded == nil {
@@ -75,7 +82,8 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		}
 		status.Pending = intent(Verify, id, cfg, now)
 	case Pause:
-		if status.Pending == nil || status.Pending.Kind != Verify || status.Confirming == nil || status.Reservation == nil {
+		if status.Pending == nil || status.Pending.Kind != Verify || status.Confirming == nil ||
+			status.GrowthClaim != api.GrowthAdmitted {
 			return ErrCheckpoint
 		}
 		status.Pending = pauseIntent(decision.Target, obs.Snapshot, cfg, id, now)
@@ -94,7 +102,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		return Finish(status, obs.Snapshot, cfg, id, now)
 	case Hold, Wait:
 		if status.Pending == nil {
-			Release(status)
+			CancelClaim(status)
 		}
 	default:
 		return ErrCheckpoint
@@ -102,9 +110,10 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 	return nil
 }
 
-func Release(status *api.GroupStatus) {
-	if status.Reservation != nil {
-		status.Reservation.Releasing = true
+// CancelClaim can only abandon a request that never authorized a drain.
+func CancelClaim(status *api.GroupStatus) {
+	if status.GrowthClaim == api.GrowthPending {
+		status.GrowthClaim = ""
 	}
 }
 
@@ -156,7 +165,7 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 		status.RouteID = action.ID
 		status.DrainID = ""
 		status.Pending = nil
-		Release(status)
+		status.GrowthClaim = ""
 	case Replace:
 		status.Pending = nil
 	case Withdraw:
@@ -170,7 +179,7 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 				return ErrCheckpoint
 			}
 			status.RouteID, status.Pending, status.Confirming = "", nil, nil
-			Release(status)
+			status.GrowthClaim = ""
 		}
 		status.DrainID = action.ID
 	default:

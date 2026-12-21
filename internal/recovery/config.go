@@ -16,12 +16,12 @@ import (
 const ConfigName = "iro-config"
 
 type Config struct {
-	ConfirmWindow       time.Duration
-	ObservationInterval time.Duration
-	ProgressInterval    time.Duration
-	ActionTimeout       time.Duration
-	GrowthTimeout       time.Duration
-	MaxRepairsPerSet    int
+	ConfirmWindow             time.Duration
+	ObservationInterval       time.Duration
+	ProgressInterval          time.Duration
+	ActionTimeout             time.Duration
+	GrowthTimeout             time.Duration
+	MaxConcurrentGrowthPerSet int
 }
 
 func Parse(cm *corev1.ConfigMap) (Config, error) {
@@ -31,19 +31,19 @@ func Parse(cm *corev1.ConfigMap) (Config, error) {
 	}
 	cfg := Config{
 		ConfirmWindow: 2 * time.Second, ObservationInterval: 3 * time.Second, ProgressInterval: 500 * time.Millisecond,
-		ActionTimeout: 3 * time.Minute, GrowthTimeout: 6 * time.Minute, MaxRepairsPerSet: 1,
+		ActionTimeout: 3 * time.Minute, GrowthTimeout: 6 * time.Minute, MaxConcurrentGrowthPerSet: 1,
 	}
 	values := map[string]*time.Duration{
 		"confirmWindow": &cfg.ConfirmWindow, "observationInterval": &cfg.ObservationInterval,
 		"progressInterval": &cfg.ProgressInterval, "actionTimeout": &cfg.ActionTimeout, "growthTimeout": &cfg.GrowthTimeout,
 	}
 	for name, raw := range cm.Data {
-		if name == "maxRepairsPerSet" {
+		if name == "maxConcurrentGrowthPerSet" {
 			count, err := strconv.Atoi(raw)
 			if err != nil || count < 1 || count > 32 {
-				return Config{}, errors.New("maxRepairsPerSet must be between 1 and 32")
+				return Config{}, errors.New("maxConcurrentGrowthPerSet must be between 1 and 32")
 			}
-			cfg.MaxRepairsPerSet = count
+			cfg.MaxConcurrentGrowthPerSet = count
 			continue
 		}
 		dest, ok := values[name]

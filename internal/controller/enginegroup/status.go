@@ -95,9 +95,6 @@ func (rec *Reconciler) save(ctx context.Context, group *api.EngineGroup, before 
 	phase, reason string, delay time.Duration,
 ) (ctrl.Result, error) {
 	status := &group.Status
-	if reason == r.Pause && (status.Reservation == nil || status.Reservation.LeaseUID == "") {
-		reason = "RequestRepairSlot"
-	}
 	status.ObservedGeneration = group.Generation
 	status.Phase, status.Reason = phase, reason
 	blocked := metav1.ConditionFalse

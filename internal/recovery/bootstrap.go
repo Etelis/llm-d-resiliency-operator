@@ -11,7 +11,7 @@ import (
 
 func emptyHistory(status *api.GroupStatus) bool {
 	return len(status.Admitted) == 0 && status.Excluded == nil && status.Confirming == nil &&
-		status.Reservation == nil && status.RouteID == "" && status.LastCommandID == ""
+		status.GrowthClaim == "" && status.RouteID == "" && status.LastCommandID == ""
 }
 
 func bootstrapAllowed(status *api.GroupStatus, snap *Snapshot) bool {

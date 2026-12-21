@@ -108,7 +108,6 @@ func TestPartialAndLateResult(t *testing.T) {
 	status.Pending = action
 	status.RouteID = ""
 	status.DrainID = "closed"
-	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
 	samples := obs.Snapshot.Samples
 	for i := range 3 {
 		samples[i].State = r.Waiting
@@ -194,12 +193,9 @@ func TestInPlaceRecovery(t *testing.T) {
 			next(r.Confirm)
 			next(r.Drain)
 			next(r.Execute)
-			if status.RouteID != "" || status.DrainID == "" || status.Reservation != nil {
+			if status.RouteID != "" || status.DrainID == "" || status.GrowthClaim != "" {
 				t.Fatal("failed group waited for admission before closing")
 			}
-			next(r.Reserve)
-			next(r.Reserve)
-			status.Reservation.LeaseUID = "lease-one"
 			samples[1].State = r.Waiting
 			next(r.Retarget)
 			next(r.Execute)
@@ -226,10 +222,9 @@ func TestInPlaceRecovery(t *testing.T) {
 			}
 			next(r.Execute)
 			next(r.Execute)
-			if status.RouteID == "" || !status.Reservation.Releasing || len(status.Admitted) != 3 {
+			if status.RouteID == "" || status.GrowthClaim != "" || len(status.Admitted) != 3 {
 				t.Fatal("service not restored")
 			}
-			status.Reservation = nil
 			if !early {
 				next(r.Replace)
 				samples[3] = r.Sample{State: r.Missing, Member: api.Member{Slot: 3}}
@@ -241,7 +236,6 @@ func TestInPlaceRecovery(t *testing.T) {
 			if status.RouteID == "" {
 				t.Fatal("traffic interrupted before growth admission")
 			}
-			status.Reservation.LeaseUID = "lease-two"
 			next(r.Drain)
 			next(r.Execute)
 			next(r.Execute)
@@ -263,10 +257,9 @@ func TestInPlaceRecovery(t *testing.T) {
 			next(r.Execute)
 			next(r.Execute)
 			if status.RouteID == "" || status.Excluded != nil || len(status.Admitted) != 4 ||
-				status.Admitted[3].Pod.UID != "replacement" || status.LastCommandID != up {
+				status.Admitted[3].Pod.UID != "replacement" || status.LastCommandID != up || status.GrowthClaim != "" {
 				t.Fatal("missing full capacity")
 			}
-			status.Reservation = nil
 			next(r.Ready)
 		})
 	}
@@ -307,7 +300,6 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
 	status.RouteID, status.DrainID = "", "closed"
-	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
 	status.Confirming = &api.Fault{Member: member(3)}
 	status.Pending = &api.Action{
 		Kind: r.Pause, ID: "pause", Issued: true,
@@ -338,7 +330,6 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 			t.Parallel()
 			status, obs := incident()
 			status.RouteID, status.DrainID = "", "drain"
-			status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
 			status.Confirming = &api.Fault{Member: member(3)}
 			status.Pending = &api.Action{
 				Kind: kind, ID: "action",
@@ -391,7 +382,6 @@ func TestCompletedResizeNeedsHealthyPeers(t *testing.T) {
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.RouteID, status.DrainID = "", "closed"
-	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
 	for i := range 3 {
 		sample := &obs.Snapshot.Samples[i]
 		sample.CommandID, sample.CommandState = "op", r.Succeeded

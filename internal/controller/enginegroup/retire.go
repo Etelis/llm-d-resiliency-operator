@@ -27,7 +27,7 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 			return ctrl.Result{}, err
 		}
 		if gone {
-			return rec.finalize(ctx, group, before)
+			return rec.finalize(ctx, group)
 		}
 	}
 	// A prior offer authorizes only its exact compensating close, even after
@@ -66,6 +66,7 @@ func (rec *Reconciler) retire(ctx context.Context, group *api.EngineGroup, befor
 		return ctrl.Result{}, nil
 	}
 	status := &group.Status
+	r.CancelClaim(status)
 	if status.Pending != nil && status.Pending.Kind == r.Resume {
 		return rec.hold(ctx, group, before, "WithdrawingBeforeRetirement")
 	}
@@ -79,10 +80,10 @@ func (rec *Reconciler) retire(ctx context.Context, group *api.EngineGroup, befor
 			return rec.save(ctx, group, before, "Retiring", "WaitingForPodRemoval", 5*time.Second)
 		}
 	}
-	return rec.finalize(ctx, group, before)
+	return rec.finalize(ctx, group)
 }
 
-// Retain an ambiguous command and its reservation while any original
+// Retain an ambiguous command and any growth claim while any original
 // participant could still run. A successor with the same name is a new Pod.
 func (rec *Reconciler) departed(ctx context.Context, group *api.EngineGroup) (bool, error) {
 	status := &group.Status
@@ -116,11 +117,7 @@ func (rec *Reconciler) departed(ctx context.Context, group *api.EngineGroup) (bo
 	return true, nil
 }
 
-func (rec *Reconciler) finalize(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus) (ctrl.Result, error) {
-	if group.Status.Reservation != nil {
-		r.Release(&group.Status)
-		return rec.save(ctx, group, before, "Retiring", "ReleasingRepairSlot", time.Second)
-	}
+func (rec *Reconciler) finalize(ctx context.Context, group *api.EngineGroup) (ctrl.Result, error) {
 	if controllerutil.RemoveFinalizer(group, api.Finalizer) {
 		return ctrl.Result{}, client.IgnoreNotFound(rec.Client.Update(ctx, group))
 	}

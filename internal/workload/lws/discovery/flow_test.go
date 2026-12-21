@@ -34,7 +34,6 @@ import (
 	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/repairbudget"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
@@ -117,8 +116,7 @@ func newFlow(t *testing.T) *flow {
 	run.rec = &enginegroup.Reconciler{
 		Namespace: "serving", Reader: store, Client: store, Source: &binder.Source, Engine: driver,
 		Observer: run, Traffic: verifier, Enabled: true,
-		Budget: &repairbudget.Ledger{Reader: store, Writer: store},
-		Ops:    &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200},
+		Ops: &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200},
 	}
 	return run
 }
@@ -256,8 +254,8 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 		}
 		return 202, ""
 	}
-	if !group.Status.Pending.Issued || run.rec.Budget.Check(req.Context(), group) != nil {
-		run.t.Error("instruction issued without a persisted intent, permit and drain")
+	if !group.Status.Pending.Issued || request.Instruction == "scale_up" && group.Status.GrowthClaim != api.GrowthAdmitted {
+		run.t.Error("instruction issued without a persisted intent or growth admission")
 		return 409, ""
 	}
 	call := request.ID + ":" + request.Instruction + ":" + strconv.Itoa(index)
@@ -348,7 +346,7 @@ func TestRecoveryThroughController(t *testing.T) {
 		reduced := run.until("ServiceVerified")
 		st := &reduced.Status
 		if !meta.IsStatusConditionTrue(st.Conditions, "Available") || !meta.IsStatusConditionFalse(st.Conditions, "FullCapacity") ||
-			len(st.Admitted) != 3 || st.Excluded == nil || st.Reservation == nil || !st.Reservation.Releasing {
+			len(st.Admitted) != 3 || st.Excluded == nil || st.GrowthClaim != "" {
 			t.Fatalf("service before capacity: %+v", st)
 		}
 		ctx := t.Context()
@@ -371,7 +369,7 @@ func TestRecoveryThroughController(t *testing.T) {
 		run.instance[3] = ""
 		full := run.until("AllMembersServing")
 		if !meta.IsStatusConditionTrue(full.Status.Conditions, "FullCapacity") || len(full.Status.Admitted) != 4 ||
-			full.Status.Admitted[3].Pod.UID != "new-pod" || full.Status.Reservation != nil || full.Status.Excluded != nil ||
+			full.Status.Admitted[3].Pod.UID != "new-pod" || full.Status.GrowthClaim != "" || full.Status.Excluded != nil ||
 			len(run.calls) != 10 {
 			t.Fatalf("incomplete restoration: %+v calls=%v", full.Status, run.calls)
 		}
@@ -393,14 +391,13 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 		ctx := t.Context()
 		must(t, run.rec.Client.Delete(ctx, blocked))
 		retiring := run.until("WaitingForPodRemoval")
-		if err := run.rec.Budget.Check(ctx, retiring); err != nil {
-			t.Fatal("released disputed slot", err)
+		if retiring.Status.Pending == nil || retiring.Status.Pending.ID != blocked.Status.Pending.ID ||
+			!retiring.Status.Pending.Issued {
+			t.Fatal("forgot disputed command")
 		}
 		for _, pod := range run.pods {
 			must(t, run.rec.Client.Delete(ctx, pod))
 		}
-		run.until("ReleasingRepairSlot")
-		run.until("RepairSlotReleased")
 		_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
 		must(t, err)
 		if err := run.rec.Reader.Get(ctx, run.key, &api.EngineGroup{}); !apierrors.IsNotFound(err) {
@@ -442,14 +439,14 @@ func TestConfigurationChangeRevokesOffer(t *testing.T) {
 		ctx := t.Context()
 		key := client.ObjectKey{Namespace: run.key.Namespace, Name: r.ConfigName}
 		must(t, run.rec.Reader.Get(ctx, key, cm))
-		cm.Data["maxRepairsPerSet"] = "0"
+		cm.Data["maxConcurrentGrowthPerSet"] = "0"
 		must(t, run.rec.Client.Update(ctx, cm))
 		run.until("InvalidConfiguration")
 		held := run.until("OfferWithdrawn")
 		if held.Status.RouteID != "" || held.Status.Pending.Kind != r.Withdraw || len(run.calls) != 0 {
 			t.Fatal("invalid configuration authorized recovery")
 		}
-		cm.Data["maxRepairsPerSet"] = "1"
+		cm.Data["maxConcurrentGrowthPerSet"] = "1"
 		must(t, run.rec.Client.Update(ctx, cm))
 		run.until("AllMembersServing")
 	})
@@ -824,7 +821,7 @@ func TestWithdrawUnrecoverableGroup(t *testing.T) {
 				}
 				status := &group.Status
 				if status.Phase != "Blocked" || status.Reason != reason || status.RouteID != "" ||
-					status.Pending != nil || status.Reservation != nil || len(run.calls) != 0 ||
+					status.Pending != nil || status.GrowthClaim != "" || len(run.calls) != 0 ||
 					!meta.IsStatusConditionFalse(status.Conditions, "Available") ||
 					!slices.Equal(status.Admitted, before.Status.Admitted) {
 					t.Fatalf("unsafe hold: %s %s route=%q calls=%v", status.Phase, status.Reason, status.RouteID, run.calls)
@@ -872,9 +869,9 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 				}
 				run.until("RouteRevoked")
 				held := run.until("MultipleFailures")
-				if len(run.calls) != calls || held.Status.Pending != nil || held.Status.Reservation != nil ||
+				if len(run.calls) != calls || held.Status.Pending != nil || held.Status.GrowthClaim != "" ||
 					held.Status.LastCommandID != before.Status.LastCommandID || held.Status.RouteID != "" {
-					t.Fatal("unrepairable fault started a repair or retained the permit")
+					t.Fatal("unrepairable fault started a repair or retained a growth claim")
 				}
 				for _, member := range held.Status.Admitted {
 					pod := &corev1.Pod{}
@@ -889,44 +886,25 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 	}
 }
 
-func TestBlockedRepairClosesBeforeAdmission(t *testing.T) {
+func TestEmergencyShrinkWhileAnotherReplicaGrows(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
-		ctx := t.Context()
 		release := run.occupy(initial)
+		defer release()
 		run.fail()
-		held := run.until("RepairBudgetExhausted")
-		if held.Status.RouteID != "" || held.Status.DrainID == "" || held.Status.Pending == nil ||
-			held.Status.Pending.Issued || len(run.calls) != 0 {
-			t.Fatal("confirmed worker failure remained routed or issued a command")
-		}
-		for _, p := range run.pods {
-			current := &corev1.Pod{}
-			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(p), current))
-			if current.Annotations[d.Ports] != "" ||
-				current.Annotations[d.GateID] != gate.Stamp(initial.UID, held.Status.DrainID, p.UID, false) {
-				t.Fatal("waiting replica retained a route", p.Name)
-			}
-		}
-		for range 4 {
-			run.tick()
-		}
-		if len(run.calls) != 0 {
-			t.Fatal("dispatched without a permit")
-		}
-		release()
-		resumed := run.until("ServiceVerified")
-		if len(resumed.Status.Admitted) != 3 || len(run.calls) != 6 {
-			t.Fatal("waiting replica could not resume")
+		reduced := run.until("ServiceVerified")
+		if len(reduced.Status.Admitted) != 3 || reduced.Status.RouteID == "" || len(run.calls) != 6 ||
+			!meta.IsStatusConditionTrue(reduced.Status.Conditions, "Available") {
+			t.Fatal("failed replica waited behind unrelated planned growth")
 		}
 	})
 }
 
 func TestSecondLossDuringPause(t *testing.T) {
 	t.Parallel()
-	for _, stage := range []string{"RequestRepairSlot", r.Pause, "CommandIssued", r.ScaleDown} {
+	for _, stage := range []string{r.Pause, "CommandIssued", r.ScaleDown} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -938,7 +916,7 @@ func TestSecondLossDuringPause(t *testing.T) {
 				run.state[1], run.since = "dead", time.Now()
 				run.until("MultipleFailures")
 				after := run.tick()
-				if after.Status.Reservation != nil || after.Status.Pending != nil || after.Status.RouteID != "" ||
+				if after.Status.GrowthClaim != "" || after.Status.Pending != nil || after.Status.RouteID != "" ||
 					after.Status.DrainID == "" || after.Status.DrainID != before.Status.DrainID || len(run.calls) != n {
 					t.Fatal("failed to release a drained group before resize", after.Status)
 				}
@@ -954,7 +932,7 @@ func TestSecondLossDuringPause(t *testing.T) {
 	}
 }
 
-func TestAmbiguousResizeKeepsPermit(t *testing.T) {
+func TestAmbiguousShrinkKeepsItsCommand(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
@@ -972,7 +950,7 @@ func TestAmbiguousResizeKeepsPermit(t *testing.T) {
 		for range 4 {
 			held := run.tick()
 			if held.Status.Pending == nil || held.Status.Pending.ID != issued.Status.Pending.ID || !held.Status.Pending.Issued ||
-				held.Status.RouteID != "" || len(run.calls) != n || run.rec.Budget.Check(t.Context(), held) != nil {
+				held.Status.RouteID != "" || len(run.calls) != n || held.Status.GrowthClaim != "" {
 				t.Fatal("forgot ambiguous shrink")
 			}
 		}
@@ -983,22 +961,13 @@ func (run *flow) occupy(initial *api.EngineGroup) func() {
 	t := run.t
 	t.Helper()
 	ctx := t.Context()
-	view, err := run.rec.Source.Inspect(ctx, initial)
-	must(t, err)
 	other := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: initial.Namespace}, Spec: initial.Spec}
 	must(t, run.rec.Client.Create(ctx, other))
-	other.Status.Reservation = &api.Reservation{ID: "first"}
+	other.Status.GrowthClaim = api.GrowthAdmitted
 	must(t, run.rec.Client.Status().Update(ctx, other))
-	id, err := run.rec.Budget.Claim(ctx, other, &view.Owner, 1)
-	must(t, err)
-	other.Status.Reservation.LeaseUID = id
-	must(t, run.rec.Client.Status().Update(ctx, other))
-	_, err = run.rec.Budget.Claim(ctx, other, &view.Owner, 1)
-	must(t, err)
 	return func() {
-		r.Release(&other.Status)
+		other.Status.GrowthClaim = ""
 		must(t, run.rec.Client.Status().Update(ctx, other))
-		must(t, run.rec.Budget.Release(ctx, other))
 	}
 }
 
@@ -1011,7 +980,7 @@ func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
 		serving := run.until("ReplacingWorker")
 		release := run.occupy(serving)
 		run.addStandby("ready")
-		held := run.until("RepairBudgetExhausted")
+		held := run.until("GrowthLimitReached")
 		if held.Status.RouteID == "" || held.Status.RouteID != serving.Status.RouteID || held.Status.DrainID != "" ||
 			!meta.IsStatusConditionTrue(held.Status.Conditions, "Available") || len(run.calls) != 6 {
 			t.Fatal("interrupted service before growth admission", held.Status)
@@ -1032,8 +1001,8 @@ func TestSecondLossDuringServiceCheck(t *testing.T) {
 				run.fail()
 				before := run.until(stage)
 				calls := len(run.calls)
-				if before.Status.LastCommandID == "" || before.Status.Excluded == nil || before.Status.Reservation == nil {
-					t.Fatal("expected a committed shrink with a held permit")
+				if before.Status.LastCommandID == "" || before.Status.Excluded == nil || before.Status.GrowthClaim != "" {
+					t.Fatal("expected a committed shrink without a growth claim")
 				}
 				run.state[1], run.since = "dead", time.Now()
 				if stage == r.Resume {
@@ -1041,9 +1010,9 @@ func TestSecondLossDuringServiceCheck(t *testing.T) {
 				}
 				run.until("MultipleFailures")
 				after := run.tick()
-				if after.Status.Pending != nil || after.Status.Reservation != nil || after.Status.RouteID != "" ||
+				if after.Status.Pending != nil || after.Status.GrowthClaim != "" || after.Status.RouteID != "" ||
 					after.Status.DrainID == "" || after.Status.LastCommandID != before.Status.LastCommandID || len(run.calls) != calls {
-					t.Fatal("second loss during verification retained a permit or attempted a repair")
+					t.Fatal("second loss during verification retained a growth claim or attempted a repair")
 				}
 				for _, member := range after.Status.Admitted {
 					pod := &corev1.Pod{}

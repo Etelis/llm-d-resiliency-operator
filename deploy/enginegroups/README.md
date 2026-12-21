@@ -105,9 +105,15 @@ kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
 The spec binds the parent and LWS UIDs, group index and key, template revision, leader UID, model, role and size.
 Status records the admitted roster, exclusion, fault confirmation and one pending action with its identity
 and deadline. The controller persists intent before changing routes, launching, issuing FT commands or deleting
-a worker. A per-set Lease serializes admission to the repair budget across leader handoffs.
-A confirmed failure closes the group before it waits for a permit. The permit gates pause and resize.
-A replica serving at reduced capacity keeps serving until it has a permit to grow.
+a worker. Failed replicas can shrink immediately while another replica grows.
+
+The `maxConcurrentGrowthPerSet` setting limits planned drains per set UID. Each candidate keeps serving
+at reduced capacity and writes `growthClaim: Pending`. It then reads a consistent, uncached list of
+EngineGroups in the namespace. Every claim counts, including pending and terminating groups. If the limit
+is exceeded, the candidate clears only its own pending claim and retries. Otherwise it records
+`growthClaim: Admitted` and the drain together, conditional on the resource version it read.
+The last candidate must see all earlier outstanding claims. This also protects against a late write
+from an old manager. A lower limit applies to new admissions. A manager Lease elects the active writer.
 
 | Stage for a failed worker | Evidence required to advance |
 | --- | --- |
@@ -117,7 +123,7 @@ A replica serving at reduced capacity keeps serving until it has a permit to gro
 | Shrink | All survivors report completion for the same resize ID and return to serving |
 | Serve on three | Direct and pinned eight-token completions verify each survivor. `Available=True` and `FullCapacity=False` |
 | Replace | The reduced route is verified again before deleting the original worker by UID and resource version |
-| Grow | A new standby appears. IRO reserves another slot and drains again. Survivors accept one scale-up ID before launch |
+| Grow | A new standby appears. IRO claims a growth slot and drains again. Survivors accept one scale-up ID before launch |
 | Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
 
 Each drain interrupts new admissions to that group. The group serves at reduced capacity while LWS replaces
@@ -130,12 +136,15 @@ group for reconstruction. The withdrawal records the exact offer and closes its 
 partway through a drain. An unreachable peer cannot veto a close when the exact terminal members
 are independently confirmed. A closed route alone cannot authorize a resize. Changed identities and unproven
 command outcomes block automatic repair. Inspect `status.reason`, `pendingAction` and the conditions
-before intervening. A second confirmed loss before resize or during verification releases the permit
+before intervening. A second confirmed loss before resize or during verification releases any growth claim
 and keeps the group closed. If the resize receipts are complete but peers have yet to recover,
 the reason is `AwaitingHealthyMembers`. After the deadline it becomes `UnhealthyAfterResize` and
 the controller continues checking for recovery without replaying the command.
-An issued resize with an unknown outcome retains its checkpoint and permit until the outcome is known
+An issued resize with an unknown outcome retains its checkpoint and any growth claim until the outcome is known
 or the original participants have been removed.
+
+Use a fresh installation for this draft. Quiesce older draft managers and groups before replacing the
+CRD and policy together. The earlier repair Lease and status schema are incompatible with this version.
 
 Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
 The controller rechecks live settings before acting. Existing actions keep their IDs and deadlines.

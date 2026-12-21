@@ -46,7 +46,7 @@ func (run *flow) interceptStatus(fault string) {
 				if err := store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: r.ConfigName}, cm); err != nil {
 					return err
 				}
-				cm.Data["maxRepairsPerSet"] = "2"
+				cm.Data["maxConcurrentGrowthPerSet"] = "2"
 				return store.Update(ctx, cm)
 			}
 			return nil
