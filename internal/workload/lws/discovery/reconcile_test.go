@@ -193,18 +193,29 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if err := rec.Client.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
 		t.Fatal(err)
 	}
-	parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
-	if err := rec.Client.Update(ctx, parent); err != nil {
-		t.Fatal(err)
-	}
-	view, err := rec.Inspect(ctx, &groups[0])
-	if err != nil || view.Target.Recover {
-		t.Fatalf("mode did not take effect immediately: %v", err)
-	}
 	before := groups[0].ResourceVersion
-	groups = syncGroups(t, rec, set)
-	if groups[0].ResourceVersion != before {
-		t.Fatal("mode change rewrote the replica binding")
+	for _, test := range []struct {
+		mode, model string
+	}{
+		{"recover", "model"},
+		{api.Recover, "probe-alias"},
+		{api.Observe, "probe-alias"},
+	} {
+		parent.SetAnnotations(map[string]string{d.ModeKey: test.mode, d.ModelKey: test.model})
+		must(t, rec.Client.Update(ctx, parent))
+		view, err := rec.Inspect(ctx, &groups[0])
+		if test.mode == "recover" {
+			if err == nil {
+				t.Fatal("invalid mode accepted")
+			}
+		} else if err != nil || view.Target.Recover != (test.mode == api.Recover) ||
+			view.Target.Model != test.model || view.Target.Same(&topology.Target) {
+			t.Fatalf("owner update did not invalidate old recovery inputs: %v", err)
+		}
+		groups = syncGroups(t, rec, set)
+		if len(groups) != 1 || groups[0].ResourceVersion != before || groups[0].DeletionTimestamp != nil {
+			t.Fatal("annotation change retired or rewrote the replica binding")
+		}
 	}
 	if err := rec.Client.Delete(ctx, lead); err != nil {
 		t.Fatal(err)

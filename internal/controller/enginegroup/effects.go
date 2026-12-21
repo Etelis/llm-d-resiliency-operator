@@ -82,16 +82,18 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
 	defer cancel()
 	run := &attempt{group: group, cfg: cfg, view: view, step: step}
-	snapshot, err := rec.refresh(bounded, run)
-	if err != nil {
-		return retry(cfg, err)
-	}
-	summarize(group, snapshot, true)
 	switch action.Kind {
 	case r.Drain, r.Resume, r.Verify, r.Bootstrap:
 		if action.Kind == r.Verify && group.Status.DrainID != action.ID {
 			break
 		}
+		// Recheck before writing a route. Read-only drain checks can go
+		// straight to proof and use the fresh sample after it.
+		snapshot, err := rec.refresh(bounded, run)
+		if err != nil {
+			return retry(cfg, err)
+		}
+		summarize(group, snapshot, true)
 		done, err := rec.Ops.Route(bounded, group, view, false)
 		if err != nil || !done {
 			return retry(cfg, err)
@@ -116,7 +118,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		return rec.save(ctx, group, before, "Recovering", reason, cfg.ProgressInterval)
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
-	snapshot, err = rec.refresh(bounded, run)
+	snapshot, err := rec.refresh(bounded, run)
 	if err != nil {
 		return retry(cfg, err)
 	}

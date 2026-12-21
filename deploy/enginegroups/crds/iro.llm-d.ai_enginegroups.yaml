@@ -101,9 +101,6 @@ spec:
                     - name
                     - uid
                   type: object
-                model:
-                  maxLength: 256
-                  type: string
                 revision:
                   minLength: 1
                   type: string
@@ -138,7 +135,6 @@ spec:
                 - leaderPodName
                 - leaderPodUID
                 - lwsRef
-                - model
                 - revision
                 - role
                 - setRef

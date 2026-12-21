@@ -85,8 +85,6 @@ type GroupSpec struct {
 	Size int32 `json:"size"`
 	// +kubebuilder:validation:MinLength=1
 	Role string `json:"role"`
-	// +kubebuilder:validation:MaxLength=256
-	Model string `json:"model"`
 }
 
 type Member struct {

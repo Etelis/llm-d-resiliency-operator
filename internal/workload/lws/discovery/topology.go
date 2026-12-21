@@ -271,9 +271,12 @@ func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) 
 	} else if labels[ParentLabel] != "" || labels[RoleLabel] != "" || role == "" {
 		return binding{}, ErrUnmanaged
 	}
-	mode := obj.GetAnnotations()[ModeKey]
-	if mode != api.Recover && mode != api.Observe {
+	mode, enrolled := obj.GetAnnotations()[ModeKey]
+	if !enrolled {
 		return binding{}, ErrUnmanaged
+	}
+	if mode != api.Recover && mode != api.Observe {
+		return binding{}, ErrChanging
 	}
 	if role != "decode" {
 		mode = api.Observe
@@ -312,7 +315,7 @@ func (src *Source) spec(ctx context.Context, set *unstructured.Unstructured, pod
 	return api.GroupSpec{
 		Set: api.Ref{Name: b.owner.Name, UID: b.owner.UID}, LWS: Ref(set), LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
 		GroupIndex: index, GroupKey: pod.Labels[KeyLabel], Revision: pod.Labels[RevisionLabel], Size: Size(set),
-		Role: b.role, Model: b.model,
+		Role: b.role,
 	}, nil
 }
 
@@ -367,7 +370,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 	}
 	topology := &r.Topology{
 		Owner: scope.owner, Mode: scope.mode, Stable: scope.stable, Isolated: restart == "None", Gated: closedTemplate(set),
-		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: spec.Model, Recover: scope.mode == api.Recover},
+		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: scope.model, Recover: scope.mode == api.Recover},
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]

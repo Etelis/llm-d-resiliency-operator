@@ -102,8 +102,10 @@ kubectl -n serving get enginegroups -o yaml
 kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
 ```
 
-The immutable spec binds the parent and LWS UIDs, group index and key, revision, leader, model, role and size.
-The live owner annotation determines enrollment. The status shows the mode observed for this role.
+The immutable spec binds the parent and LWS UIDs, group index and key, revision, leader, role and size.
+The controller reads enrollment and the probe model name from the live owner before acting.
+The model annotation selects the inference probe target. Changing it does not reload model weights.
+An invalid mode suspends recovery and preserves the binding. Status reports the mode observed for each role.
 Status records one admitted roster, any exclusion, and one pending action with its identity and deadline.
 A shrink references its worker slot. Growth pins the new standby identity. A fresh manager must confirm
 an uncommitted terminal loss again. IRO persists intent before changing routes, launching, issuing FT
