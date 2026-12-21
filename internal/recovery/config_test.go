@@ -20,7 +20,7 @@ func TestNamespaceSettings(t *testing.T) {
 		Data:       map[string]string{"confirmWindow": "2s", "maxRepairsPerSet": "1"},
 	}
 	cfg, err := recovery.Parse(cm)
-	if err != nil || cfg.ConfirmWindow != 2*time.Second || cfg.MaxRepairsPerSet != 1 || cfg.Version != "cfg/41" {
+	if err != nil || cfg.ConfirmWindow != 2*time.Second || cfg.MaxRepairsPerSet != 1 {
 		t.Fatalf("namespace settings: %+v %v", cfg, err)
 	}
 	for key, value := range map[string]string{

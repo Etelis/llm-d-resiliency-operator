@@ -30,7 +30,7 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 	if err != nil {
 		return err
 	}
-	if current.Version != cfg.Version || group.Status.ConfigVersion != cfg.Version {
+	if current != *cfg {
 		return errStale
 	}
 	live, err := rec.Source.Inspect(ctx, group)

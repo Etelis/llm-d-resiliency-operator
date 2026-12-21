@@ -133,7 +133,6 @@ type Action struct {
 
 type GroupStatus struct {
 	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
-	ConfigVersion      string       `json:"configVersion,omitempty"`
 	Health             string       `json:"health,omitempty"`
 	Phase              string       `json:"phase,omitempty"`
 	Reason             string       `json:"reason,omitempty"`

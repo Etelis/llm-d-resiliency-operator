@@ -7,6 +7,7 @@ package enginegroup
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -66,6 +67,15 @@ func (rec *Reconciler) config(ctx context.Context) (r.Config, error) {
 	return r.Parse(cm)
 }
 
+// Temporary API or transport errors do not revoke an in-progress route.
+// Return them to the workqueue for rate-limited retries.
+func retryRead(err error) bool {
+	var network net.Error
+	var status apierrors.APIStatus
+	return errors.As(err, &network) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsTimeout(err) || errors.As(err, &status) && status.Status().Code >= 500
+}
+
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace != rec.Namespace {
 		return ctrl.Result{}, nil
@@ -95,26 +105,17 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 	cfg, err := rec.config(ctx)
 	if err != nil {
+		if retryRead(err) {
+			return ctrl.Result{}, err
+		}
 		rec.Observer.Forget(req.NamespacedName)
 		return rec.hold(ctx, group, before, "InvalidConfiguration")
 	}
-	changed := status.ConfigVersion != cfg.Version && (status.ConfigVersion != "" || status.Pending != nil)
-	status.ConfigVersion = cfg.Version
-	if changed && status.Pending == nil {
-		status.Confirming = nil
-		r.Release(status)
-		rec.Observer.Forget(req.NamespacedName)
-		return rec.save(ctx, group, before, "Reconciling", "ConfigurationChanged", cfg.ProgressInterval)
-	}
-	if pending := status.Pending; pending != nil && changed {
-		if pending.Kind == r.Resume {
-			return rec.hold(ctx, group, before, "ConfigurationChanged")
-		}
-		// Admitted repairs keep their permit. The original issue bit and deadline survive policy reloads.
-		return rec.save(ctx, group, before, "Reconciling", "RecheckingConfiguration", cfg.ProgressInterval)
-	}
 	topology, err := rec.Source.Inspect(ctx, group)
 	if err != nil {
+		if retryRead(err) {
+			return ctrl.Result{}, err
+		}
 		rec.Observer.Forget(req.NamespacedName)
 		return rec.hold(ctx, group, before, "TopologyUnavailable")
 	}
