@@ -284,3 +284,30 @@ func TestWithdrawRequiresFreshTerminalEvidence(t *testing.T) {
 		t.Fatal("withdrew verified route then readmitted without reconstruction", got)
 	}
 }
+
+func TestFaultRacesIssuedPause(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	status.RouteID, status.DrainID = "", "closed"
+	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+	status.Pending = &api.Action{
+		Kind: r.Pause, ID: "pause", Issued: true, Target: slices.Clone(status.Admitted[:3]),
+		Participants: []int32{0, 1}, StartedAt: metav1.NewMicroTime(obs.Since),
+		Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
+	}
+	samples := obs.Snapshot.Samples
+	samples[0].State, samples[2].State = r.Paused, r.Waiting
+	for _, tc := range []struct{ state, step string }{
+		{r.Serving, r.Wait}, {r.Unknown, r.Hold}, {r.Terminal, r.Hold}, {r.Waiting, r.Commit}, {r.Paused, r.Commit},
+	} {
+		samples[1].State = tc.state
+		if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != tc.step {
+			t.Errorf("issued pause participant %s: got %s, want %s", tc.state, got.Step, tc.step)
+		}
+	}
+	samples[1].State = r.Waiting
+	samples[2].State = r.Serving
+	if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Hold {
+		t.Fatal("resumed unpaused survivor", got)
+	}
+}
