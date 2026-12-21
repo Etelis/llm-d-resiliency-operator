@@ -12,7 +12,7 @@ import (
 
 func diagnosis(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	peers, lost, reason := split(snap, status.Admitted)
-	if reason != "" || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
+	if reason != "" || lost == nil || lost.Slot != status.Pending.Removing {
 		return hold("FaultChanged")
 	}
 	for _, member := range peers {
@@ -36,7 +36,7 @@ func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 		return grow(status, snap, now)
 	}
 	peers, lost, reason := split(snap, status.Admitted)
-	if reason != "" || status.Excluded != nil || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
+	if reason != "" || status.Excluded != nil || lost == nil || lost.Slot != status.Pending.Removing {
 		return hold("FaultChanged")
 	}
 	if action.Kind == ScaleDown {

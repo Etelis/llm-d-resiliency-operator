@@ -261,50 +261,6 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
-                confirming:
-                  properties:
-                    member:
-                      properties:
-                        address:
-                          type: string
-                        containerID:
-                          type: string
-                        instance:
-                          type: string
-                        pod:
-                          properties:
-                            name:
-                              minLength: 1
-                              type: string
-                            uid:
-                              description: |-
-                                UID is a type that holds unique ID values, including UUIDs.  Because we
-                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
-                                intent and helps make sure that UIDs and names do not get conflated.
-                              minLength: 1
-                              type: string
-                          required:
-                            - name
-                            - uid
-                          type: object
-                        restartCount:
-                          format: int32
-                          type: integer
-                        slot:
-                          format: int32
-                          type: integer
-                      required:
-                        - containerID
-                        - pod
-                        - slot
-                      type: object
-                    since:
-                      format: date-time
-                      type: string
-                  required:
-                    - member
-                    - since
-                  type: object
                 drainID:
                   type: string
                 excluded:
@@ -432,6 +388,11 @@ spec:
                         format: int32
                         type: integer
                       type: array
+                    removing:
+                      description: Removing is a worker slot in the pinned admitted roster. Zero means no removal.
+                      format: int32
+                      minimum: 1
+                      type: integer
                     startedAt:
                       format: date-time
                       type: string

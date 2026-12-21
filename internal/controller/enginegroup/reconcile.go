@@ -113,7 +113,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		return rec.hold(ctx, group, before, "TopologyUnavailable")
 	}
 	delay := cfg.ObservationInterval
-	if status.Pending != nil || status.Confirming != nil || status.GrowthClaim != "" {
+	if status.Pending != nil || len(status.Faulted) > 0 || status.GrowthClaim != "" {
 		delay = cfg.ProgressInterval
 	}
 	obs := rec.Observer.Watch(req.NamespacedName, group.UID, &topology.Target, delay)
@@ -131,7 +131,6 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		if status.Pending != nil || status.GrowthClaim != "" {
 			return rec.hold(ctx, group, before, "RecoveryPaused")
 		}
-		status.Confirming = nil
 		reason := "ObserveOnly"
 		if group.Spec.Mode == api.Recover {
 			reason = "RecoveryDisabled"
@@ -160,7 +159,6 @@ func (rec *Reconciler) hold(ctx context.Context, group *api.EngineGroup, before 
 	status := &group.Status
 	if status.Pending == nil {
 		r.CancelClaim(status)
-		status.Confirming = nil
 	} else if status.Pending.Kind == r.Resume {
 		r.Retract(status, string(uuid.NewUUID()), time.Now())
 	}
@@ -183,7 +181,6 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 			return rec.hold(ctx, group, before, decision.Reason)
 		}
 		if status.Pending == nil {
-			status.Confirming = nil
 			r.CancelClaim(status)
 		}
 		phase, reason, delay = "Blocked", decision.Reason, cfg.ObservationInterval
@@ -191,8 +188,6 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		phase, reason, delay = "Serving", decision.Reason, backstop
 	case r.Wait:
 		reason = decision.Reason
-	case r.Confirm:
-		phase, reason = "Confirming", decision.Reason
 	case r.StopRepair:
 		phase, reason = "Blocked", decision.Reason
 	case r.Reserve, r.Drain:

@@ -590,7 +590,7 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		syncGroups(t, binder, set)
 		held := run.tick()
 		if held.DeletionTimestamp != nil || held.Status.Reason != "TopologyUnavailable" || held.Status.Pending == nil ||
-			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Confirming == nil {
+			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Pending.Removing != 3 {
 			t.Fatal("checkpoint lost on opt-out")
 		}
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
@@ -719,7 +719,7 @@ func TestReplacementDuringDrain(t *testing.T) {
 				}
 				serving := run.until("ServiceVerified")
 				if len(serving.Status.Admitted) != 3 || serving.Status.Excluded == nil ||
-					serving.Status.Excluded.Pod.UID != drain.Status.Confirming.Member.Pod.UID {
+					serving.Status.Excluded.Pod.UID != drain.Status.Admitted[drain.Status.Pending.Removing].Pod.UID {
 					t.Fatal("lost original victim")
 				}
 				if timing == "after-shrink" {

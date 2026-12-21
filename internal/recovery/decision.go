@@ -15,7 +15,6 @@ import (
 const (
 	Hold       = "Hold"
 	Wait       = "Wait"
-	Confirm    = "Confirm"
 	Reserve    = "Reserve"
 	Ready      = "Ready"
 	Adopt      = "Adopt"
@@ -41,6 +40,7 @@ const (
 type Decision struct {
 	Step         string
 	Reason       string
+	Removing     int32
 	Target       []api.Member
 	Completed    []int32
 	Participants []int32
@@ -130,11 +130,10 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if cfg == nil || obs.Since.IsZero() || obs.Started.Before(obs.Since) || obs.Started.After(now) {
 		return hold("InvalidObservationTime")
 	}
-	original := obs.Snapshot
-	snap := effective(status, original)
+	snap := effective(status, obs.Snapshot)
 	obs.Snapshot = snap
 	reason := terminalLoss(status, snap)
-	confirmedLoss := reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow))
+	confirmedLoss := reason != "" && confirmed(&obs, cfg)
 	// Closing our exact offer only needs proof of the terminal losses.
 	// An unrelated peer may be unreachable. Repairs still need the full roster.
 	if confirmedLoss && canWithdraw(status) {
@@ -192,11 +191,11 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 		}
 		return Decision{Step: Ready, Reason: "AllMembersServing"}
 	}
-	if original == snap && !confirmed(status, &obs, cfg, fault) {
-		return confirming(fault)
+	if !confirmed(&obs, cfg) {
+		return Decision{Step: Wait, Reason: "ConfirmingTerminalMember"}
 	}
 	// A failed group is already unavailable. Never delay shrink behind a planned growth.
-	return Decision{Step: Drain}
+	return Decision{Step: Drain, Removing: fault.Slot}
 }
 
 // A late pause cannot reopen a closed route. An issued resize can still
@@ -239,14 +238,8 @@ func terminalLoss(status *api.GroupStatus, snap *Snapshot) string {
 	return ""
 }
 
-func confirmed(status *api.GroupStatus, obs *Observation, cfg *Config, fault *api.Member) bool {
-	previous := status.Confirming
-	return previous != nil && previous.Member == *fault && !obs.Since.Truncate(time.Microsecond).After(previous.Since.Time) &&
-		!obs.Started.Before(previous.Since.Add(cfg.ConfirmWindow))
-}
-
-func confirming(fault *api.Member) Decision {
-	return Decision{Step: Confirm, Target: []api.Member{*fault}, Reason: "ConfirmingTerminalMember"}
+func confirmed(obs *Observation, cfg *Config) bool {
+	return cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow))
 }
 
 //nolint:gocritic // Return the survivors, the terminal member and any policy veto.
@@ -342,7 +335,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 				return hold("StandbyChanged")
 			}
 		} else if _, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||
-			lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
+			lost == nil || lost.Slot != action.Removing {
 			return hold("FaultChanged")
 		}
 	case Verify, Resume:
@@ -388,14 +381,11 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 // Survivors derives the shrink recipients from the pinned membership and
 // the exact failed instance. The admitted roster changes only at commit.
 func Survivors(status *api.GroupStatus) []api.Member {
-	if status.Confirming == nil || status.Excluded != nil {
+	lost := UnavailableMember(status)
+	if lost == nil || status.Excluded != nil {
 		return nil
 	}
-	lost := status.Confirming.Member
 	i := int(lost.Slot)
-	if i <= 0 || i >= len(status.Admitted) || status.Admitted[i] != lost {
-		return nil
-	}
 	return slices.Concat(status.Admitted[:i], status.Admitted[i+1:])
 }
 
@@ -405,10 +395,11 @@ func UnavailableMember(status *api.GroupStatus) *api.Member {
 		return status.Excluded
 	}
 	a := status.Pending
-	if status.Confirming != nil && a != nil && a.ID != "" && (a.Kind == Drain || a.Kind == Pause || a.Kind == ScaleDown) {
-		return &status.Confirming.Member
+	if a == nil || a.ID == "" || (a.Kind != Drain && a.Kind != Pause && a.Kind != ScaleDown) ||
+		a.Removing < 1 || int(a.Removing) >= len(status.Admitted) || status.Admitted[a.Removing].Slot != a.Removing {
+		return nil
 	}
-	return nil
+	return &status.Admitted[a.Removing]
 }
 
 // A persisted drain binds the original terminal member. A replacement held
@@ -447,8 +438,8 @@ func verifyFault(status *api.GroupStatus, obs *Observation, cfg *Config) Decisio
 	if reason != "" || lost == nil {
 		return hold("VerificationBlocked")
 	}
-	if !confirmed(status, obs, cfg, lost) {
-		return confirming(lost)
+	if !confirmed(obs, cfg) {
+		return Decision{Step: Wait, Reason: "ConfirmingTerminalMember"}
 	}
-	return Decision{Step: Pause, Target: peers}
+	return Decision{Step: Pause, Target: peers, Removing: lost.Slot}
 }

@@ -244,7 +244,7 @@ func instruction(status *api.GroupStatus) (string, map[string]any, []api.Member,
 		}
 	case r.ScaleDown:
 		if peers := r.Survivors(status); len(peers) > 0 {
-			params["removed_dp_ranks"] = []int32{status.Confirming.Member.Slot}
+			params["removed_dp_ranks"] = []int32{action.Removing}
 			return "scale_down", params, peers, nil
 		}
 	case r.ScaleUp:

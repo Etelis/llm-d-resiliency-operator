@@ -84,9 +84,6 @@ func condition(group *api.EngineGroup, kind string, state metav1.ConditionStatus
 func clearObservation(group *api.EngineGroup, reason string) {
 	group.Status.Health = r.Unknown
 	group.Status.Unknown = nil
-	if group.Status.Pending == nil {
-		group.Status.Confirming = nil
-	}
 	condition(group, "Available", metav1.ConditionUnknown, reason)
 	condition(group, "FullCapacity", metav1.ConditionUnknown, reason)
 }

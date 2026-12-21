@@ -107,11 +107,6 @@ type Member struct {
 	Instance     string `json:"instance,omitempty"`
 }
 
-type Fault struct {
-	Member Member           `json:"member"`
-	Since  metav1.MicroTime `json:"since"`
-}
-
 type Action struct {
 	OfferID string `json:"offerID,omitempty"`
 	ID      string `json:"id"`
@@ -119,6 +114,9 @@ type Action struct {
 	Kind      string           `json:"kind"`
 	StartedAt metav1.MicroTime `json:"startedAt"`
 	Deadline  metav1.MicroTime `json:"deadline"`
+	// Removing is a worker slot in the pinned admitted roster. Zero means no removal.
+	// +kubebuilder:validation:Minimum=1
+	Removing int32 `json:"removing,omitempty"`
 	// Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.
 	Joining      []Member `json:"joining,omitempty"`
 	Participants []int32  `json:"participants,omitempty"`
@@ -136,7 +134,6 @@ type GroupStatus struct {
 	Unknown            []int32  `json:"unknown,omitempty"`
 	Admitted           []Member `json:"admitted,omitempty"`
 	Excluded           *Member  `json:"excluded,omitempty"`
-	Confirming         *Fault   `json:"confirming,omitempty"`
 	// GrowthClaim counts planned disruptions only. A pending claim never closes gates.
 	// +kubebuilder:validation:Enum=Pending;Admitted
 	GrowthClaim   string  `json:"growthClaim,omitempty"`
