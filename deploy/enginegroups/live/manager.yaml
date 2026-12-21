@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iro
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          args:
+            - --leader-elect
+            - --leader-election-id=iro-recovery
+            - --recovery-namespace=$(NAMESPACE)
+            - --metrics-bind-address=0
+            - --enable-live-resize
+            - --enable-replica-bootstrap
+            - --recovery-router=http://iro-gateway:8080
+            - --recovery-router-key-file=/auth/router/token
+            - --recovery-launcher-key-file=/auth/launcher/token
+            - --vllm-api-key-file=/auth/engine/token
+          volumeMounts:
+            - name: engine-key
+              mountPath: /auth/engine
+              readOnly: true
+            - name: launcher-key
+              mountPath: /auth/launcher
+              readOnly: true
+            - name: router-key
+              mountPath: /auth/router
+              readOnly: true
+      volumes:
+        - name: engine-key
+          secret:
+            secretName: iro-engine-key
+        - name: launcher-key
+          secret:
+            secretName: iro-launcher-key
+        - name: router-key
+          secret:
+            secretName: iro-router-key

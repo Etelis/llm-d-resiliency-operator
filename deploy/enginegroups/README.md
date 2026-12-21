@@ -1,0 +1,140 @@
+# Namespace IRO for LeaderWorkerSet
+
+This draft runs one IRO Deployment per namespace. Its elected manager watches every enrolled
+DisaggregatedSet and standalone LeaderWorkerSet (LWS) there. It creates one namespaced
+[EngineGroup](crds/iro.llm-d.ai_enginegroups.yaml) for each observed LWS replica.
+
+## Choose a profile
+
+| Profile | Engine access | Pod permissions |
+| --- | --- | --- |
+| [base](base) | Read FT status and health | Read |
+| [live](live) | Start opted-in decode replicas, verify traffic and resize membership | Read, patch and delete |
+
+Install the CRD once with cluster administration privileges. Install one profile in each serving namespace.
+The manager requires LWS `leaderworkerset.x-k8s.io/v1`. When `disaggregatedset.x-k8s.io/v1` is installed,
+IRO watches the parent as well. Restart the manager after installing that API. Keep other recovery
+controllers away from the same replicas. The manager rejects combining this mode with `--enable-engine-ft`.
+
+From the repository root, build the image from this checkout and render the observation profile.
+
+```sh
+docker build -t iro:local .
+kubectl kustomize deploy/enginegroups/base
+```
+
+Make the image available on the target nodes or override `iro:local` in your manifests. For namespace
+`serving`, the observation profile uses these commands.
+
+```sh
+kubectl apply -f deploy/enginegroups/crds/
+kubectl -n serving apply -k deploy/enginegroups/base
+kubectl -n serving get enginegroups -w
+```
+
+### Enroll a model
+
+Put the annotations on the owning DisaggregatedSet. Its controller supplies the child LWS role and
+owner reference. For a standalone LWS, put them on that LWS and add `iro.llm-d.ai/role: decode`.
+
+```yaml
+metadata:
+  annotations:
+    iro.llm-d.ai/mode: Observe
+    iro.llm-d.ai/model: deepseek
+```
+
+The observer polls `/v1/fault_tolerance/status` and `/health`. A changed sample enqueues the group key.
+Only the reconciler updates status. A missing FT endpoint leaves engine health unknown.
+The base assumes unauthenticated observation. For keyed engines, mount a Secret and set `--vllm-api-key-file`.
+Keep the engine container name `engine` or set `--recovery-container`.
+
+Manual and automatic scaling stay with the workload controllers. With two leaders, four leaders, then one
+leader, the settled EngineGroup count follows 2, 4, 1. IRO never changes the desired replicas or group size.
+A replacement leader UID creates a new group. A replacement worker rejoins the existing group.
+Removing enrollment suspends an active checkpoint. Set `Observe` to pause recovery while retaining visibility.
+
+### Live recovery prerequisites
+
+The [decode example](examples/decode.yaml) is a standalone template with two four-Pod replicas.
+It requests eight GPUs in total. The live overlay deploys the manager and launcher ConfigMap only.
+Provision the following before enrolling the example.
+
+- Supply `vllm-ft:local` with the experimental [FT and elastic EP API](https://github.com/vllm-project/vllm/pull/68379).
+  The adapter targets revision `aa67be384eec42f1b5eaa43d504bb9b3b8c7ad72`. The image must support the example
+  model and transport. Configure model storage, shared memory and interconnects for the cluster.
+- Create three distinct Secrets, each with a `token` key. `iro-engine-key` authenticates private engine calls,
+  `iro-launcher-key` authenticates launch requests, and `iro-router-key` authenticates gateway probes.
+  Use a trusted namespace. Administrators control enrollment, EngineGroup writes, Pod labels and Secret mounts.
+- Adapt the [NetworkPolicies](live/networkpolicy.yaml) to the CNI, DNS, Kubernetes API and gateway.
+  The example assumes enforced TCP port ranges, private Pod networking and one trust domain.
+  Traffic inside the example uses HTTP. Provide transport protection in the serving environment.
+  Keep ports 8000 and 9256 private. The proxy uses its own engine credential on port 8200.
+  Only authenticated gateway traffic and the operator should reach it.
+- Provide the gateway at `http://iro-gateway:8080` or override `--recovery-router`. Mark trusted gateway
+  and picker Pods with `iro.llm-d.ai/gateway: "true"`. Configure the InferencePool to use only port 8200 and
+  respect `llm-d.ai/active-ports`. The picker must restrict the probe to the requested eligible endpoint
+  using `X-Llm-D-Pin-Host-Port` and preserve `X-Iro-Pod-Uid` and `X-Iro-Route` on responses to IRO.
+  Strip pin headers from external clients and isolate `/iro/routing`. Verify this integration separately.
+- Use `restartPolicy: None`, `startupPolicy: LeaderCreated` and one externally balanced DP rank per Pod.
+  Apply the example's gate, launcher, labels and closed annotations to both templates if they differ.
+  Mount the Downward API as a directory so the kubelet can refresh the route file.
+  A fresh Pod runs [launcher.py](launcher/launcher.py) as PID 1 with a Pod-lifetime `emptyDir`.
+  It accepts one launch identity and refuses a second process after an ambiguous start.
+
+Switching to `live` enables `--enable-live-resize` and `--enable-replica-bootstrap`. Only `Recover` decode
+groups with verified ownership, compatible launchers and closed templates are eligible. Prefill stays in
+observation. Remove the bootstrap flag when initial launch is managed externally. In that case the full
+healthy roster must already have verified launcher identities and closed gates.
+
+```sh
+kubectl kustomize deploy/enginegroups/live
+kubectl -n serving apply -k deploy/enginegroups/live
+```
+
+## Inspect a recovery
+
+```sh
+kubectl -n serving get enginegroups -o wide
+kubectl -n serving get enginegroups -o yaml
+kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
+```
+
+The spec binds the parent and LWS UIDs, group index and key, template revision, leader UID, model, role and size.
+Status records the admitted roster, exclusion, fault confirmation and one pending action with its identity
+and deadline. The controller persists intent before changing routes, launching, issuing FT commands or deleting
+a worker. A per-set Lease serializes admission to the repair budget across leader handoffs.
+
+| Stage for a failed worker | Evidence required to advance |
+| --- | --- |
+| Confirm | The same terminal worker remains visible across the confirmation window |
+| Drain | Gates acknowledge the close, in-flight requests reach zero and survivor engine gauges report idle |
+| Pause and shrink | Healthy peers acknowledge pause. All survivors report completion for the same resize ID |
+| Serve on three | Direct and pinned eight-token completions verify each survivor. `Available=True` and `FullCapacity=False` |
+| Replace | The reduced route is verified again before deleting the original worker by UID and resource version |
+| Grow | A new standby appears. IRO reserves another slot and drains again. Survivors accept one scale-up ID before launch |
+| Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
+
+Recovery can interrupt requests during each drain. The group serves at reduced capacity while LWS replaces
+the worker. Leader loss, multiple terminal members, changed identities and unproven command outcomes block
+automatic action. A lost command acknowledgment requires evidence from the original participants.
+IRO does not reset a whole group automatically. Inspect `status.reason`, `pendingAction` and the conditions
+before intervening. Retain the checkpoint and its Lease while any disputed participant can still be active.
+
+Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
+Keep the action timeout above the route projection and drain times. Changes revalidate pending work.
+Invalid or missing settings suspend forward actions. A provisional offer may still be withdrawn.
+Keep the live Role in place until any withdrawal finishes. Applying the base alone does not remove live RBAC.
+
+## Local checks
+
+```sh
+make enginegroup-api
+make build
+make test
+make lint
+```
+
+The [controller flow tests](../../internal/workload/lws/discovery/flow_test.go) use a fake API server
+client and simulated HTTP peers. They exercise the real reconciler, status writes, FT adapter, budget
+and route verifier. A live LWS deployment and GPU runtime require separate qualification.

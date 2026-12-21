@@ -41,17 +41,20 @@ func main() {
 			"Enabling this will ensure only one active controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "llm-d-resiliency-operator-leader",
 		"Lease name for leader election; give each manager in a namespace its own.")
+	engineOptions := &vllm.Options{}
 	engineFT := enginefault.Options{
-		Engines:   map[string]enginefault.EngineFactory{"vllm": &vllm.Options{}},
+		Engines:   map[string]enginefault.EngineFactory{"vllm": engineOptions},
 		Workloads: map[string]enginefault.WorkloadFactory{"lws": &lws.Options{}},
 	}
 	engineFT.BindFlags(flag.CommandLine)
+	var recovery recoveryOptions
+	recovery.flags(flag.CommandLine)
 	flag.Parse()
 	if engineFT.Enabled && !enableLeaderElection {
 		klog.Fatal("--enable-engine-ft needs --leader-elect")
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	options := ctrl.Options{
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
@@ -59,11 +62,18 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       leaderElectionID,
-	})
+	}
+	if err := recovery.configure(&options, engineFT.Enabled); err != nil {
+		klog.Fatal(err)
+	}
+	mgr, err := recovery.manager(ctrl.GetConfigOrDie(), &options)
 	if err != nil {
 		klog.Fatalf("unable to start manager: %v", err)
 	}
 
+	if err := recovery.setup(mgr, engineOptions); err != nil {
+		klog.Fatalf("recovery setup: %v", err)
+	}
 	log := ctrl.Log.WithName("engine-fault")
 	if engineFT.Config.DryRun {
 		log = log.WithValues("dryRun", true)
