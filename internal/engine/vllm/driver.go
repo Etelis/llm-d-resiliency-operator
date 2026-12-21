@@ -56,7 +56,8 @@ func (eng *Engine) Observe(ctx context.Context, pods []workload.Pod) engine.Obse
 
 func (eng *Engine) read(ctx context.Context, target *rank) {
 	var status struct {
-		SchemaVersion int `json:"schema_version"`
+		SchemaVersion int  `json:"schema_version"`
+		Total         *int `json:"total_engines"`
 		Engines       []struct {
 			ID        *int   `json:"id"`
 			Status    string `json:"status"`
@@ -75,7 +76,8 @@ func (eng *Engine) read(ctx context.Context, target *rank) {
 	}
 	switch {
 	case err != nil:
-	case status.SchemaVersion != 1 || len(status.Engines) != 1 || status.Engines[0].ID == nil:
+	case status.SchemaVersion != 1 || status.Total != nil && *status.Total != 1 ||
+		len(status.Engines) != 1 || status.Engines[0].ID == nil:
 		err = fmt.Errorf("unexpected status %.200s", body)
 	case *status.Engines[0].ID != target.Rank:
 		err = fmt.Errorf("serves rank %d, not %d", *status.Engines[0].ID, target.Rank)
@@ -281,7 +283,10 @@ func (eng *Engine) call(ctx context.Context, method, address, path string, paylo
 		return nil, 0, err
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	if len(data) > 1<<20 {
+		return nil, response.StatusCode, errors.New("oversized engine response")
+	}
 	if err == nil && (response.StatusCode < 200 || response.StatusCode > 299) {
 		err = fmt.Errorf("HTTP %d: %.200s", response.StatusCode, data)
 	}

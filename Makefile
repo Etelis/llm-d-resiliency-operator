@@ -25,12 +25,14 @@ help: ## Show this help message
 ##@ Development
 
 .PHONY: build
-build: ## Build the Go binary
+build: ## Build the operator and the routing gate
 	go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o bin/$(PROJECT_NAME) ./cmd
+	go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o bin/iro-gate ./cmd/iro-gate
 
 .PHONY: test
 test: ## Run tests with race detection
 	go test -race -count=1 ./...
+	python3 -B -m unittest discover -s deploy/enginegroups/launcher
 
 .PHONY: test-coverage
 test-coverage: ## Run tests with coverage report
