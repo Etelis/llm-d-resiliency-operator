@@ -38,6 +38,7 @@ type Endpoint struct {
 }
 
 type Topology struct {
+	Mode     string
 	Target   Target
 	Owner    metav1.OwnerReference
 	Stable   bool

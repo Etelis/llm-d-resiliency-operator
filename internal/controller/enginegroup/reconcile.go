@@ -110,8 +110,10 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 			return ctrl.Result{}, err
 		}
 		rec.Observer.Forget(req.NamespacedName)
+		status.Mode = ""
 		return rec.hold(ctx, group, before, "TopologyUnavailable")
 	}
+	status.Mode = topology.Mode
 	delay := cfg.ObservationInterval
 	if status.Pending != nil || len(status.Faulted) > 0 || status.GrowthClaim != "" {
 		delay = cfg.ProgressInterval
@@ -125,14 +127,14 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		}
 		return rec.save(ctx, group, before, "Observing", "AwaitingObservation", delay)
 	}
-	enabled := rec.Enabled && group.Spec.Mode == api.Recover
+	enabled := rec.Enabled && topology.Mode == api.Recover
 	summarize(group, obs.Snapshot, enabled)
 	if !enabled {
 		if status.Pending != nil || status.GrowthClaim != "" {
 			return rec.hold(ctx, group, before, "RecoveryPaused")
 		}
 		reason := "ObserveOnly"
-		if group.Spec.Mode == api.Recover {
+		if topology.Mode == api.Recover {
 			reason = "RecoveryDisabled"
 		}
 		return rec.save(ctx, group, before, "Observing", reason, backstop)

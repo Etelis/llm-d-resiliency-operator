@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
-	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -64,7 +63,6 @@ func setup(t *testing.T) (*d.Reconciler, *unstructured.Unstructured, *unstructur
 	scheme := runtime.NewScheme()
 	for _, fn := range []func(*runtime.Scheme) error{
 		api.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme,
-		coordinationv1.AddToScheme,
 	} {
 		if err := fn(scheme); err != nil {
 			t.Fatal(err)
@@ -80,7 +78,7 @@ func setup(t *testing.T) (*d.Reconciler, *unstructured.Unstructured, *unstructur
 			}
 			return c.Create(ctx, obj, opts...)
 		}}).Build()
-	source := d.Source{Reader: store, Namespace: "serving", Container: "engine", Engine: "vllm"}
+	source := d.Source{Reader: store, Namespace: "serving", Container: "engine"}
 	return &d.Reconciler{Source: source, Client: store}, parent, set
 }
 
@@ -145,7 +143,7 @@ func TestScaleOutAndIn(t *testing.T) {
 	for _, g := range syncGroups(t, rec, set) {
 		if g.DeletionTimestamp == nil {
 			active++
-			if g.Spec.GroupIndex.String() != "0" || g.Spec.Mode != api.Recover || g.Spec.Set.UID != "model" {
+			if g.Spec.GroupIndex.String() != "0" || g.Spec.Role != "decode" || g.Spec.Set.UID != "model" {
 				t.Fatalf("binding %+v", g.Spec)
 			}
 		} else if len(g.Finalizers) > 0 {
@@ -199,12 +197,14 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if err := rec.Client.Update(ctx, parent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rec.Inspect(ctx, &groups[0]); err == nil {
-		t.Fatal("stale authorization")
+	view, err := rec.Inspect(ctx, &groups[0])
+	if err != nil || view.Target.Recover {
+		t.Fatalf("mode did not take effect immediately: %v", err)
 	}
+	before := groups[0].ResourceVersion
 	groups = syncGroups(t, rec, set)
-	if groups[0].Spec.Mode != api.Observe {
-		t.Fatal("new mode not applied")
+	if groups[0].ResourceVersion != before {
+		t.Fatal("mode change rewrote the replica binding")
 	}
 	if err := rec.Client.Delete(ctx, lead); err != nil {
 		t.Fatal(err)
@@ -273,6 +273,7 @@ func TestStandaloneHashAndPrefill(t *testing.T) {
 			set.SetLabels(nil)
 			set.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.RoleKey: role, d.ModelKey: "model"})
 			must(t, unstructured.SetNestedField(set.Object, "Hash", "spec", "groupIdentity"))
+			must(t, unstructured.SetNestedField(set.Object, int64(1), "spec", "leaderWorkerTemplate", "size"))
 			must(t, store.Update(ctx, set))
 			deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 				Name: "hash", Namespace: "serving", UID: "deployment",
@@ -290,8 +291,13 @@ func TestStandaloneHashAndPrefill(t *testing.T) {
 			}
 			groups := syncGroups(t, rec, set)
 			if len(groups) != 1 || groups[0].Spec.GroupIndex.String() != pod.Labels[d.GroupLabel] ||
-				groups[0].Spec.Set != groups[0].Spec.LWS || (groups[0].Spec.Mode == api.Recover) != (role == "decode") {
+				groups[0].Spec.Set != groups[0].Spec.LWS || groups[0].Spec.Role != role {
 				t.Fatal("wrong standalone hash group")
+			}
+			view, err := rec.Inspect(ctx, &groups[0])
+			must(t, err)
+			if (view.Mode == api.Recover) != (role == "decode") {
+				t.Fatal("wrong mode for role", role)
 			}
 		})
 	}

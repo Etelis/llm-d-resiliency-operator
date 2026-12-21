@@ -144,7 +144,7 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	}
 	reader, writer := mgr.GetAPIReader(), mgr.GetClient()
 	src := discovery.Source{
-		Namespace: opts.namespace, Reader: reader, Container: opts.container, Engine: "vllm",
+		Namespace: opts.namespace, Reader: reader, Container: opts.container,
 		StandaloneOnly: !parents,
 	}
 	binder := discovery.Reconciler{Source: src, Client: writer}
