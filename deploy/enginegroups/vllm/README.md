@@ -37,12 +37,17 @@ The image supplies neither a model checkpoint nor cluster networking.
 Set `IRO_NIXL_REBUILD_ON_REJOIN=1` on every decode rank before starting the group. The
 [example](../examples/decode.yaml) uses this profile. Each survivor registers a fresh buffer
 for the new Pod addresses on the new coordination store. Peers keep their metadata until all
-ranks finish connecting. The old buffer remains active until the local configuration switches.
+ranks finish connecting. The ranks check their buffer layouts on the new store, then send
+tagged BF16 tokens to the first and last local expert of every peer and verify the replies.
+These checks run during startup and rejoin. The old buffer stays active until the local switch.
 An old dispatch handle cannot complete against the new buffer.
 
 This opt-in path only restores the original external load balancing layout. Use one EP rank
 per DP worker, eager execution, synchronous scheduling and no dual batch overlap. Reserve
 enough GPU and registered memory for a second EP buffer on each survivor during rejoin.
+The probe supports up to 256 ranks. The per-rank token limit must exceed the rank count
+and be a multiple of four. The five-minute budget bounds store waits during each exchange.
+It cannot interrupt a native operation that has stalled.
 Rebuilding does not repair missing devices or an unreachable peer. A local mask check
 only confirms mask programming. IRO must wait for the engine acknowledgments and successful
 generation on every rank before publishing the group. An unresolved reconfiguration keeps

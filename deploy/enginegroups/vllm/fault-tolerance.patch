@@ -409,16 +409,94 @@
 +    assert [o.request_id for row in rows for o in row.outputs] == ["listed"]
 --- a/vllm/distributed/device_communicators/all2all.py
 +++ b/vllm/distributed/device_communicators/all2all.py
-@@ -430,6 +430,42 @@
+@@ -2,9 +2,11 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import os
+ import threading
++import time
+ from collections.abc import Generator, Iterable
+ from contextlib import contextmanager, suppress
+ from dataclasses import dataclass, field, replace
++from datetime import timedelta
+ from typing import TYPE_CHECKING, Any
+
+ import torch
+@@ -430,6 +432,142 @@
          DeepEPLLAll2AllManager._last_mask[rank] = int(masked)
 
 
++@dataclass(frozen=True, slots=True)
++class _NixlEPProbe:
++    max_tokens: int
++    hidden: int
++    experts_per_rank: int
++
++    def check(self, buffer, size: int, device: str = "cuda") -> None:
++        """Round-trip one tagged token per ordered rank pair, before serving."""
++        import nixl_ep  # type: ignore[import-not-found]
++
++        if not (
++            0 < size <= 256
++            and size < self.max_tokens
++            and self.max_tokens % 4 == 0
++            and self.hidden >= 4
++            and self.experts_per_rank > 0
++        ):
++            raise RuntimeError("unsupported NIXL EP probe geometry")
++        mask = torch.zeros(size, device=device, dtype=torch.int32)
++        buffer.query_mask_buffer(mask)
++        if mask.any().item():
++            raise RuntimeError("NIXL EP probe started with masked peers")
++        # Use the layer's real stride at both ends of each rank's expert range.
++        # The first columns encode source, destination and actual responder.
++        ranks = torch.arange(size, device=device)
++        cols = torch.arange(self.hidden, device=device)
++        dtype = getattr(nixl_ep, "topk_idx_t", torch.int64)
++        weights = torch.ones((size, 1), device=device, dtype=torch.float32)
++        for wave, expert in enumerate((0, self.experts_per_rank - 1)):
++            payload = (cols + ranks[:, None] + buffer.rank + 17 * wave) % 251 + 1
++            tokens = payload.to(torch.bfloat16)
++            tokens[:, 0] = buffer.rank + 1
++            tokens[:, 1] = ranks + 1
++            ids = (ranks * self.experts_per_rank + expert).to(dtype).view(size, 1)
++            data, counts, handle, _, _ = buffer.dispatch(
++                tokens,
++                ids,
++                self.max_tokens,
++                self.experts_per_rank * size,
++                use_fp8=False,
++            )
++            incoming = data[expert, :size]
++            sources = incoming[:, 0].float().sort().values
++            destinations = incoming[:, 1].clone()
++            incoming[:, 2] = buffer.rank + 1
++            result, _, _ = buffer.combine(data, ids, weights, handle)
++            buffer.query_mask_buffer(mask)
++            tokens[:, 2] = ranks + 1
++            if (
++                mask.any().item()
++                or counts[expert].item() != size
++                or counts.sum().item() != size
++                or not torch.equal(sources, (ranks + 1).float())
++                or not (destinations == buffer.rank + 1).all().item()
++                or not torch.equal(result, tokens)
++            ):
++                raise RuntimeError("NIXL EP probe failed across the proposed rank set")
++
++
 +class _NixlEPExchange:
 +    """Hold metadata until every peer has connected on this epoch's TCPStore."""
 +
 +    def __init__(self, store):
 +        self.store = store
 +        self.keys: list[str] = []
++        self.deadline = time.monotonic() + 300
++
++    def wait(self, keys, timeout: timedelta) -> None:
++        remaining = self.deadline - time.monotonic()
++        if remaining <= 0:
++            raise RuntimeError("NIXL EP exchange timed out")
++        self.store.wait(keys, min(timedelta(seconds=remaining), timeout))
 +
 +    def __getattr__(self, name):
 +        return getattr(self.store, name)
@@ -430,19 +508,53 @@
 +        return True
 +
 +    @classmethod
-+    def connect(cls, buffer, size: int, activate: bool) -> None:
-+        from datetime import timedelta
-+
++    def connect(cls, buffer, size: int, activate: bool, probe: _NixlEPProbe) -> None:
 +        store = buffer.tcp_store_group
 +        exchange = cls(store)
 +        ranks = list(range(size))
++
++        # External elastic EP supplies a fresh TCPStore for each configuration.
++        if store.add(f"iro/nixl/claim/{buffer.rank}", 1) != 1:
++            raise RuntimeError("NIXL EP requires a new epoch store")
++
++        def barrier(phase: str, value: bytes = b"1") -> None:
++            keys = [f"iro/nixl/{phase}/{rank}" for rank in ranks]
++            store.set(keys[buffer.rank], value)
++            exchange.wait(keys, timedelta(seconds=300))
++            if store.multi_get(keys) != [value] * size:
++                raise RuntimeError(f"NIXL EP peers disagree at {phase}")
++
 +        buffer.set_tcp_store_group(exchange)
 +        try:
-+            buffer.connect_ranks(ranks, activate=activate)
-+            # External elastic EP supplies a new store for every configuration.
-+            keys = [f"iro/nixl/connected/{rank}" for rank in ranks]
-+            store.set(keys[buffer.rank], b"1")
-+            store.wait(keys, timedelta(seconds=300))
++            # The standby is private to this epoch until all ranks prove
++            # bidirectional reachability. Re-mask it before returning to stage.
++            layout = (
++                size,
++                probe.max_tokens,
++                probe.hidden,
++                probe.experts_per_rank,
++                buffer.num_rdma_bytes,
++                buffer.timeout_ms,
++            )
++            barrier("layout", str(layout).encode())
++            buffer.connect_ranks(ranks, activate=True)
++            barrier("connected")
++            probe.check(buffer, size)
++            barrier("verified")
++            if not activate:
++                for peer in ranks:
++                    if peer != buffer.rank:
++                        buffer.update_mask_buffer(peer, mask=True)
++                torch.accelerator.synchronize()
++            logger.info(
++                "NIXL EP probe passed across all %d ranks, layout %s", size, layout
++            )
++        except Exception:
++            # Unblock peers already waiting at one of our barriers.
++            with suppress(Exception):
++                for phase in ("layout", "connected", "verified"):
++                    store.set(f"iro/nixl/{phase}/{buffer.rank}", b"failed")
++            raise
 +        finally:
 +            buffer.set_tcp_store_group(store)
 +            for key in exchange.keys:
@@ -452,11 +564,11 @@
  @dataclass(slots=True)
  class _NixlEPBufferState:
      buffer: Any
-@@ -438,6 +474,74 @@
+@@ -438,6 +576,75 @@
      active_ep_size: int
      # Standby connections stay masked until the topology is committed.
      pending_activation_ranks: set[int] = field(default_factory=set)
-+    rebuild_experts: int = 0
++    probe: _NixlEPProbe | None = None
 +    standby: Any = None
 +    generation: int = 0
 +
@@ -485,6 +597,7 @@
 +            if self.standby.tcp_store_group is not store:
 +                raise RuntimeError("another NIXL EP rejoin is pending")
 +            return
++        assert self.probe is not None
 +        if torch.accelerator.get_memory_info()[0] < self.buffer.num_rdma_bytes:
 +            raise RuntimeError("insufficient free memory for NIXL EP rejoin")
 +        prepared = Buffer(
@@ -492,10 +605,10 @@
 +        )
 +        prepared.update_memory_buffers(
 +            num_ranks=size,
-+            num_experts_per_rank=self.rebuild_experts,
++            num_experts_per_rank=self.probe.experts_per_rank,
 +            num_rdma_bytes=self.buffer.num_rdma_bytes,
 +        )
-+        _NixlEPExchange.connect(prepared, size, activate=False)
++        _NixlEPExchange.connect(prepared, size, activate=False, probe=self.probe)
 +        self.standby = prepared
 +
 +    def commit_rejoin(self, store, rank: int, size: int) -> None:
@@ -527,7 +640,7 @@
 
 
  class NixlEPAll2AllManager(All2AllManagerBase):
-@@ -491,6 +595,20 @@
+@@ -491,6 +698,20 @@
          assert NixlEPAll2AllManager._buffer is None, (
              "NIXL EP buffer already initialized"
          )
@@ -548,13 +661,17 @@
          timeout_s = parallel_config.all2all_timeout_seconds
          buffer = Buffer(
              rank=self.rank,
-@@ -503,12 +621,16 @@
+@@ -503,12 +724,20 @@
              num_rdma_bytes=num_rdma_bytes,
          )
          ranks_to_connect = list(range(self.world_size))
 -        buffer.connect_ranks(ranks_to_connect)
++        probe = None
 +        if rebuild:
-+            _NixlEPExchange.connect(buffer, self.world_size, activate=True)
++            probe = _NixlEPProbe(
++                max_num_tokens_per_dp_rank, token_hidden_size, num_experts_per_rank
++            )
++            _NixlEPExchange.connect(buffer, self.world_size, activate=True, probe=probe)
 +        else:
 +            buffer.connect_ranks(ranks_to_connect)
          NixlEPAll2AllManager._buffer = _NixlEPBufferState(
@@ -562,15 +679,15 @@
              max_num_ep_ranks=max_num_ep_ranks,
              connected_ranks=set(ranks_to_connect),
              active_ep_size=self.world_size,
-+            rebuild_experts=num_experts_per_rank if rebuild else 0,
++            probe=probe,
          )
 
      def disconnect_failed_ranks(self, ranks: list[int]) -> None:
-@@ -536,6 +658,13 @@
+@@ -536,6 +765,13 @@
              state = NixlEPAll2AllManager._buffer
              assert state is not None
              joining = set(range(self.world_size)) - state.connected_ranks
-+            if state.rebuild_experts:
++            if state.probe:
 +                # The epoch belongs to all ranks, even if a survivor did not
 +                # observe the disconnect in its local peer set.
 +                state.stage_rejoin(
@@ -580,11 +697,11 @@
              if joining:
                  state.buffer.set_tcp_store_group(self.tcp_store_group.store)
                  state.buffer.connect_ranks(sorted(joining), activate=False)
-@@ -548,6 +677,12 @@
+@@ -548,6 +784,12 @@
          with NixlEPAll2AllManager._lock:
              assert NixlEPAll2AllManager._buffer is not None
              state = NixlEPAll2AllManager._buffer
-+            if state.rebuild_experts:
++            if state.probe:
 +                state.commit_rejoin(
 +                    self.tcp_store_group.store, self.rank, self.world_size
 +                )
@@ -593,31 +710,37 @@
              state.buffer.set_tcp_store_group(self.tcp_store_group.store)
              self._disconnect_ranks(state.connected_ranks - set(range(self.world_size)))
              self.stage_ep_size()
-@@ -586,8 +721,8 @@
+@@ -586,8 +828,8 @@
                  )
 
              assert NixlEPAll2AllManager._buffer is not None
 -            handle = NixlEPAll2AllManager._buffer.buffer
 -            return handle
 +            state = NixlEPAll2AllManager._buffer
-+            return state if state.rebuild_experts else state.buffer
++            return state if state.probe else state.buffer
 
      def dispatch(
          self,
 --- a/tests/distributed/test_elastic_ep_executor.py
 +++ b/tests/distributed/test_elastic_ep_executor.py
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
  from vllm.distributed.device_communicators.all2all import (
      NixlEPAll2AllManager,
      _NixlEPBufferState,
 +    _NixlEPExchange,
++    _NixlEPProbe,
  )
  from vllm.distributed.elastic_ep import elastic_execute
 
-@@ -63,3 +64,140 @@
+@@ -63,3 +65,226 @@
      else:
          executor.commit_scale_up(is_existing_worker=True)
          assert not runner.eep_eplb_suppressed
++
++
++def fake_store(store, size=4):
++    store.add.return_value = 1
++    store.multi_get.side_effect = lambda keys: [store.set.call_args.args[1]] * size
 +
 +
 +def fresh_manager(monkeypatch):
@@ -632,10 +755,11 @@
 +    manager.world_size = 4
 +    manager.rank = 0
 +    manager.tcp_store_group = SimpleNamespace(store=MagicMock())
-+    state.rebuild_experts = 8
++    state.probe = MagicMock(experts_per_rank=8)
 +    staged = MagicMock()
 +    staged.rank = 0
 +    staged.tcp_store_group = manager.tcp_store_group.store
++    fake_store(staged.tcp_store_group)
 +    staged.query_mask_buffer.side_effect = lambda m: m.zero_()
 +    monkeypatch.setattr("nixl_ep.Buffer", MagicMock(return_value=staged))
 +    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (2048, 8192))
@@ -660,7 +784,7 @@
 +    previous = proxy.dispatch()[2]
 +    active.connect_ranks.assert_not_called()
 +    active.dispatch.assert_called_once()
-+    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=False)
++    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=True)
 +    assert state.buffer is active
 +    assert state.connected_ranks == {0, 2, 3}
 +    manager.commit_ep_size()
@@ -672,14 +796,10 @@
 +    staged.dispatch.return_value = (None, None, "fresh", None, None)
 +    proxy.combine(None, None, None, proxy.dispatch()[2])
 +    staged.combine.assert_called_once_with(None, None, None, "fresh")
-+    assert all(
-+        c.kwargs == {"mask": False} for c in staged.update_mask_buffer.call_args_list
-+    )
-+    assert [c.args for c in staged.update_mask_buffer.call_args_list] == [
-+        (1,),
-+        (2,),
-+        (3,),
-+    ]
++    state.probe.check.assert_called_once_with(staged, 4)
++    assert [
++        (c.args[0], c.kwargs["mask"]) for c in staged.update_mask_buffer.call_args_list
++    ] == [(1, True), (2, True), (3, True), (1, False), (2, False), (3, False)]
 +
 +
 +@pytest.mark.parametrize(
@@ -693,7 +813,12 @@
 +    if fault == "connect":
 +        staged.connect_ranks.side_effect = RuntimeError("connect")
 +    if fault == "activate":
-+        staged.update_mask_buffer.side_effect = RuntimeError("activate")
++        staged.update_mask_buffer.side_effect = [
++            None,
++            None,
++            None,
++            RuntimeError("activate"),
++        ]
 +    if fault == "barrier":
 +        staged.tcp_store_group.wait.side_effect = RuntimeError("barrier")
 +    if fault == "size":
@@ -720,7 +845,7 @@
 +    manager.stage_ep_size()
 +    manager.commit_ep_size()
 +    assert state.buffer is staged and state.generation == 1
-+    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=False)
++    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=True)
 +    with pytest.raises(RuntimeError, match="missing"):
 +        manager.commit_ep_size()
 +
@@ -733,6 +858,7 @@
 +        manager.commit_ep_size()
 +    assert state.standby is None
 +    manager.tcp_store_group.store = staged.tcp_store_group = MagicMock()
++    fake_store(staged.tcp_store_group)
 +    staged.query_mask_buffer.side_effect = lambda m: m.zero_()
 +    manager.stage_ep_size()
 +    manager.commit_ep_size()
@@ -742,6 +868,7 @@
 +def test_metadata_is_retained_until_every_rank_connects():
 +    buffer = MagicMock(rank=1)
 +    store = buffer.tcp_store_group
++    fake_store(store, 2)
 +
 +    def connect(ranks, activate):
 +        assert ranks == [0, 1] and activate
@@ -751,7 +878,84 @@
 +        store.delete_key.assert_not_called()
 +
 +    buffer.connect_ranks.side_effect = connect
-+    _NixlEPExchange.connect(buffer, 2, activate=True)
++    _NixlEPExchange.connect(buffer, 2, activate=True, probe=MagicMock())
 +    buffer.set_tcp_store_group.assert_called_with(store)
-+    assert [c[0] for c in store.mock_calls] == ["set", "set", "wait", "delete_key"]
++    assert store.wait.call_count == 3
++    assert store.mock_calls[-1][0] == "delete_key"
 +    store.delete_key.assert_called_once_with("NIXL_EP/1")
++
++
++@pytest.mark.parametrize(
++    "fault", [None, "source", "return", "mask", "count", "dest", "stray", "stride"]
++)
++def test_probe_every_ordered_pair(fault):
++
++    probe = _NixlEPProbe(32, 128, 2)
++    buffer = MagicMock(rank=1)
++    size = 4
++    ranks = torch.arange(size)
++    payload = torch.ones((2, 32 * size, 128), dtype=torch.bfloat16)
++    counts = torch.zeros(2, dtype=torch.int)
++    sent = []
++
++    def dispatch(x, ids, tokens, experts, use_fp8):
++        offset = len(sent)
++        sent.append(x.clone())
++        assert tokens == 32 and experts == 8 and not use_fp8
++        assert torch.equal(ids.flatten(), ranks * 2 + offset)
++        assert torch.all(x[:, 0] == 2) and torch.equal(x[:, 1], ranks + 1)
++        payload[offset, :size, 0] = (ranks + 1).flip(0)
++        payload[offset, :size, 1] = 2
++        counts.zero_()
++        counts[offset] = size
++        if fault == "source":
++            payload[offset, 0, 0] = 1
++        if fault == "dest":
++            payload[offset, 0, 1] = 3
++        if fault == "count":
++            counts[offset] -= 1
++        if fault == "stray":
++            counts[1 - offset] = 1
++        return payload, counts, offset, None, None
++
++    def combine(data, ids, weights, handle):
++        assert data is payload and handle == len(sent) - 1
++        assert torch.all(data[handle, :size, 2] == 2)
++        assert torch.all(weights == 1)
++        out = sent[handle].clone()
++        out[:, 2] = ranks + 1
++        if fault == "return":
++            out[2, 2] = 2
++        if fault == "stride" and handle == 1:
++            out[-1, -1] = 0
++        return out, None, None
++
++    def mask(value):
++        value.zero_()
++        if fault == "mask" and buffer.combine.called:
++            value[3] = 1
++
++    buffer.dispatch.side_effect = dispatch
++    buffer.combine.side_effect = combine
++    buffer.query_mask_buffer.side_effect = mask
++    if fault is None:
++        probe.check(buffer, size, device="cpu")
++        assert len(sent) == 2 and not torch.equal(sent[0], sent[1])
++    else:
++        with pytest.raises(RuntimeError, match="NIXL EP probe"):
++            probe.check(buffer, size, device="cpu")
++
++
++@pytest.mark.parametrize("reason", ["reuse", "geometry"])
++def test_probe_rejects_stale_store_or_mismatched_geometry(monkeypatch, reason):
++    manager, state, active, staged = fresh_manager(monkeypatch)
++    store = staged.tcp_store_group
++    if reason == "reuse":
++        store.add.return_value = 2
++    else:
++        store.multi_get.side_effect = lambda keys: [b"other"] * 4
++    with pytest.raises(RuntimeError, match="NIXL EP"):
++        manager.stage_ep_size()
++    staged.connect_ranks.assert_not_called()
++    assert state.standby is None
++    assert state.buffer is active
