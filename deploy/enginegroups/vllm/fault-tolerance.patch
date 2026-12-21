@@ -421,7 +421,7 @@
  from typing import TYPE_CHECKING, Any
 
  import torch
-@@ -430,6 +432,142 @@
+@@ -430,6 +432,163 @@
          DeepEPLLAll2AllManager._last_mask[rank] = int(masked)
 
 
@@ -431,12 +431,17 @@
 +    hidden: int
 +    experts_per_rank: int
 +
-+    def check(self, buffer, size: int, device: str = "cuda") -> None:
++    def check(
++        self, buffer, size: int, device: str = "cuda", *, live: tuple[int, ...]
++    ) -> None:
 +        """Round-trip one tagged token per ordered rank pair, before serving."""
 +        import nixl_ep  # type: ignore[import-not-found]
 +
 +        if not (
 +            0 < size <= 256
++            and buffer.rank in live
++            and live == tuple(sorted(set(live)))
++            and 0 <= live[0] <= live[-1] < size
 +            and size < self.max_tokens
 +            and self.max_tokens % 4 == 0
 +            and self.hidden >= 4
@@ -444,21 +449,22 @@
 +        ):
 +            raise RuntimeError("unsupported NIXL EP probe geometry")
 +        mask = torch.zeros(size, device=device, dtype=torch.int32)
++        expected = [int(rank not in live) for rank in range(size)]
 +        buffer.query_mask_buffer(mask)
-+        if mask.any().item():
-+            raise RuntimeError("NIXL EP probe started with masked peers")
++        if mask.tolist() != expected:
++            raise RuntimeError("NIXL EP probe started with wrong peers")
 +        # Use the layer's real stride at both ends of each rank's expert range.
 +        # The first columns encode source, destination and actual responder.
-+        ranks = torch.arange(size, device=device)
++        ranks = torch.tensor(live, device=device)
 +        cols = torch.arange(self.hidden, device=device)
 +        dtype = getattr(nixl_ep, "topk_idx_t", torch.int64)
-+        weights = torch.ones((size, 1), device=device, dtype=torch.float32)
++        weights = torch.ones((len(live), 1), device=device, dtype=torch.float32)
 +        for wave, expert in enumerate((0, self.experts_per_rank - 1)):
 +            payload = (cols + ranks[:, None] + buffer.rank + 17 * wave) % 251 + 1
 +            tokens = payload.to(torch.bfloat16)
 +            tokens[:, 0] = buffer.rank + 1
 +            tokens[:, 1] = ranks + 1
-+            ids = (ranks * self.experts_per_rank + expert).to(dtype).view(size, 1)
++            ids = (ranks * self.experts_per_rank + expert).to(dtype).view(len(live), 1)
 +            data, counts, handle, _, _ = buffer.dispatch(
 +                tokens,
 +                ids,
@@ -466,7 +472,7 @@
 +                self.experts_per_rank * size,
 +                use_fp8=False,
 +            )
-+            incoming = data[expert, :size]
++            incoming = data[expert, : len(live)]
 +            sources = incoming[:, 0].float().sort().values
 +            destinations = incoming[:, 1].clone()
 +            incoming[:, 2] = buffer.rank + 1
@@ -474,9 +480,9 @@
 +            buffer.query_mask_buffer(mask)
 +            tokens[:, 2] = ranks + 1
 +            if (
-+                mask.any().item()
-+                or counts[expert].item() != size
-+                or counts.sum().item() != size
++                mask.tolist() != expected
++                or counts[expert].item() != len(live)
++                or counts.sum().item() != len(live)
 +                or not torch.equal(sources, (ranks + 1).float())
 +                or not (destinations == buffer.rank + 1).all().item()
 +                or not torch.equal(result, tokens)
@@ -508,20 +514,29 @@
 +        return True
 +
 +    @classmethod
-+    def connect(cls, buffer, size: int, activate: bool, probe: _NixlEPProbe) -> None:
++    def connect(
++        cls,
++        buffer,
++        size: int,
++        activate: bool,
++        probe: _NixlEPProbe,
++        live: tuple[int, ...] | None = None,
++    ) -> None:
 +        store = buffer.tcp_store_group
 +        exchange = cls(store)
-+        ranks = list(range(size))
++        ranks = list(range(size)) if live is None else list(live)
++        if buffer.rank not in ranks:
++            raise RuntimeError("cannot remove the local NIXL EP rank")
 +
-+        # External elastic EP supplies a fresh TCPStore for each configuration.
++        # Rejoin uses a new TCPStore. Shrink uses the unique FT round prefix.
 +        if store.add(f"iro/nixl/claim/{buffer.rank}", 1) != 1:
 +            raise RuntimeError("NIXL EP requires a new epoch store")
 +
 +        def barrier(phase: str, value: bytes = b"1") -> None:
 +            keys = [f"iro/nixl/{phase}/{rank}" for rank in ranks]
-+            store.set(keys[buffer.rank], value)
++            store.set(f"iro/nixl/{phase}/{buffer.rank}", value)
 +            exchange.wait(keys, timedelta(seconds=300))
-+            if store.multi_get(keys) != [value] * size:
++            if store.multi_get(keys) != [value] * len(ranks):
 +                raise RuntimeError(f"NIXL EP peers disagree at {phase}")
 +
 +        buffer.set_tcp_store_group(exchange)
@@ -535,11 +550,15 @@
 +                probe.experts_per_rank,
 +                buffer.num_rdma_bytes,
 +                buffer.timeout_ms,
++                tuple(ranks),
 +            )
 +            barrier("layout", str(layout).encode())
 +            buffer.connect_ranks(ranks, activate=True)
++            for peer in range(size):
++                if peer not in ranks:
++                    buffer.update_mask_buffer(peer, mask=True)
 +            barrier("connected")
-+            probe.check(buffer, size)
++            probe.check(buffer, size, live=tuple(ranks))
 +            barrier("verified")
 +            if not activate:
 +                for peer in ranks:
@@ -547,7 +566,9 @@
 +                        buffer.update_mask_buffer(peer, mask=True)
 +                torch.accelerator.synchronize()
 +            logger.info(
-+                "NIXL EP probe passed across all %d ranks, layout %s", size, layout
++                "NIXL EP probe passed across all %d ranks, layout %s",
++                len(ranks),
++                layout,
 +            )
 +        except Exception:
 +            # Unblock peers already waiting at one of our barriers.
@@ -564,7 +585,7 @@
  @dataclass(slots=True)
  class _NixlEPBufferState:
      buffer: Any
-@@ -438,6 +576,75 @@
+@@ -438,6 +597,116 @@
      active_ep_size: int
      # Standby connections stay masked until the topology is committed.
      pending_activation_ranks: set[int] = field(default_factory=set)
@@ -585,8 +606,6 @@
 +        return self.buffer.combine(x, ids, weights, inner, **kwargs)
 +
 +    def stage_rejoin(self, store, rank: int, size: int) -> None:
-+        from nixl_ep import Buffer  # type: ignore[import-not-found]
-+
 +        if (
 +            size != self.max_num_ep_ranks
 +            or self.active_ep_size != size
@@ -597,9 +616,14 @@
 +            if self.standby.tcp_store_group is not store:
 +                raise RuntimeError("another NIXL EP rejoin is pending")
 +            return
++        self.standby = self.prepare(store, rank, size)
++
++    def prepare(self, store, rank: int, size: int, live: tuple[int, ...] | None = None):
++        from nixl_ep import Buffer  # type: ignore[import-not-found]
++
 +        assert self.probe is not None
 +        if torch.accelerator.get_memory_info()[0] < self.buffer.num_rdma_bytes:
-+            raise RuntimeError("insufficient free memory for NIXL EP rejoin")
++            raise RuntimeError("insufficient free memory for NIXL EP rebuild")
 +        prepared = Buffer(
 +            rank=rank, tcp_store_group=store, timeout_ms=self.buffer.timeout_ms
 +        )
@@ -608,8 +632,46 @@
 +            num_experts_per_rank=self.probe.experts_per_rank,
 +            num_rdma_bytes=self.buffer.num_rdma_bytes,
 +        )
-+        _NixlEPExchange.connect(prepared, size, activate=False, probe=self.probe)
-+        self.standby = prepared
++        _NixlEPExchange.connect(
++            prepared, size, activate=live is not None, probe=self.probe, live=live
++        )
++        return prepared
++
++    def shrink(self, store, rank: int, dead: list[int]) -> torch.Tensor:
++        # Keep physical slot numbers. Do not reuse the previous epoch's RDMA
++        # views, count signals or double-buffer state after a failed forward.
++        size = self.max_num_ep_ranks
++        live = self.connected_ranks.difference(dead)
++        if (
++            store is None
++            or self.standby is not None
++            or size != self.active_ep_size
++            or rank != self.buffer.rank
++            or rank not in live
++            or not dead
++            or any(i < 0 or i >= size for i in dead)
++        ):
++            raise RuntimeError("invalid NIXL EP shrink")
++        expected = [int(i not in live) for i in range(size)]
++        mask = torch.zeros(size, dtype=torch.int32, device="cuda")
++        self.buffer.query_mask_buffer(mask)
++        if mask.tolist() != expected:
++            raise RuntimeError("unexpected NIXL EP shrink mask")
++        prepared = self.prepare(store, rank, size, tuple(sorted(live)))
++        prepared.query_mask_buffer(mask)
++        torch.accelerator.synchronize()
++        if mask.tolist() != expected:
++            raise RuntimeError("unexpected NIXL EP survivor mask")
++        self.generation += 1
++        self.buffer = prepared
++        self.connected_ranks = live
++        self.pending_activation_ranks.clear()
++        logger.info(
++            "NIXL EP shrink committed, generation %d, mask=%s",
++            self.generation,
++            expected,
++        )
++        return mask
 +
 +    def commit_rejoin(self, store, rank: int, size: int) -> None:
 +        staged = self.standby
@@ -640,7 +702,7 @@
 
 
  class NixlEPAll2AllManager(All2AllManagerBase):
-@@ -491,6 +698,20 @@
+@@ -491,6 +760,20 @@
          assert NixlEPAll2AllManager._buffer is None, (
              "NIXL EP buffer already initialized"
          )
@@ -661,7 +723,7 @@
          timeout_s = parallel_config.all2all_timeout_seconds
          buffer = Buffer(
              rank=self.rank,
-@@ -503,12 +724,20 @@
+@@ -503,21 +786,36 @@
              num_rdma_bytes=num_rdma_bytes,
          )
          ranks_to_connect = list(range(self.world_size))
@@ -679,11 +741,30 @@
              max_num_ep_ranks=max_num_ep_ranks,
              connected_ranks=set(ranks_to_connect),
              active_ep_size=self.world_size,
+-        )
+-
+-    def disconnect_failed_ranks(self, ranks: list[int]) -> None:
 +            probe=probe,
-         )
++        )
++
++    def disconnect_failed_ranks(self, ranks: list[int], *, recovery_store=None) -> None:
+         """Disconnect already-masked failed peers, preserving original EP slots.
 
-     def disconnect_failed_ranks(self, ranks: list[int]) -> None:
-@@ -536,6 +765,13 @@
+         EP sizes describe the original slot range, not the live rank count.
+         The caller must mask failed ranks before disconnecting them.
+         """
+         with NixlEPAll2AllManager._lock:
++            state = NixlEPAll2AllManager._buffer
++            assert state is not None
++            if state.probe:
++                NixlEPAll2AllManager._last_mask = state.shrink(
++                    recovery_store, self.rank, ranks
++                )
++                return
+             self._disconnect_ranks(ranks)
+
+     def _disconnect_ranks(self, ranks: Iterable[int]) -> None:
+@@ -536,6 +834,13 @@
              state = NixlEPAll2AllManager._buffer
              assert state is not None
              joining = set(range(self.world_size)) - state.connected_ranks
@@ -697,7 +778,7 @@
              if joining:
                  state.buffer.set_tcp_store_group(self.tcp_store_group.store)
                  state.buffer.connect_ranks(sorted(joining), activate=False)
-@@ -548,6 +784,12 @@
+@@ -548,6 +853,12 @@
          with NixlEPAll2AllManager._lock:
              assert NixlEPAll2AllManager._buffer is not None
              state = NixlEPAll2AllManager._buffer
@@ -710,7 +791,19 @@
              state.buffer.set_tcp_store_group(self.tcp_store_group.store)
              self._disconnect_ranks(state.connected_ranks - set(range(self.world_size)))
              self.stage_ep_size()
-@@ -586,8 +828,8 @@
+@@ -563,7 +874,10 @@
+     def mask_remote_ranks(self) -> Generator[None]:
+         peers = [rank for rank in range(self.world_size) if rank != self.rank]
+         assert NixlEPAll2AllManager._buffer is not None
+-        buffer = NixlEPAll2AllManager._buffer.buffer
++        state = NixlEPAll2AllManager._buffer
++        buffer = state.buffer
++        if state.probe:
++            peers = [rank for rank in peers if rank in state.connected_ranks]
+         for rank in peers:
+             buffer.update_mask_buffer(rank, mask=True)
+         torch.accelerator.synchronize()
+@@ -586,8 +900,8 @@
                  )
 
              assert NixlEPAll2AllManager._buffer is not None
@@ -732,7 +825,7 @@
  )
  from vllm.distributed.elastic_ep import elastic_execute
 
-@@ -63,3 +65,226 @@
+@@ -63,3 +65,298 @@
      else:
          executor.commit_scale_up(is_existing_worker=True)
          assert not runner.eep_eplb_suppressed
@@ -796,7 +889,7 @@
 +    staged.dispatch.return_value = (None, None, "fresh", None, None)
 +    proxy.combine(None, None, None, proxy.dispatch()[2])
 +    staged.combine.assert_called_once_with(None, None, None, "fresh")
-+    state.probe.check.assert_called_once_with(staged, 4)
++    state.probe.check.assert_called_once_with(staged, 4, live=(0, 1, 2, 3))
 +    assert [
 +        (c.args[0], c.kwargs["mask"]) for c in staged.update_mask_buffer.call_args_list
 +    ] == [(1, True), (2, True), (3, True), (1, False), (2, False), (3, False)]
@@ -888,12 +981,14 @@
 +@pytest.mark.parametrize(
 +    "fault", [None, "source", "return", "mask", "count", "dest", "stray", "stride"]
 +)
-+def test_probe_every_ordered_pair(fault):
++@pytest.mark.parametrize("sparse", [False, True])
++def test_probe_every_ordered_pair(fault, sparse):
 +
 +    probe = _NixlEPProbe(32, 128, 2)
 +    buffer = MagicMock(rank=1)
 +    size = 4
-+    ranks = torch.arange(size)
++    live = (0, 1, 3) if sparse else (0, 1, 2, 3)
++    ranks = torch.tensor(live)
 +    payload = torch.ones((2, 32 * size, 128), dtype=torch.bfloat16)
 +    counts = torch.zeros(2, dtype=torch.int)
 +    sent = []
@@ -904,10 +999,10 @@
 +        assert tokens == 32 and experts == 8 and not use_fp8
 +        assert torch.equal(ids.flatten(), ranks * 2 + offset)
 +        assert torch.all(x[:, 0] == 2) and torch.equal(x[:, 1], ranks + 1)
-+        payload[offset, :size, 0] = (ranks + 1).flip(0)
-+        payload[offset, :size, 1] = 2
++        payload[offset, : len(live), 0] = (ranks + 1).flip(0)
++        payload[offset, : len(live), 1] = 2
 +        counts.zero_()
-+        counts[offset] = size
++        counts[offset] = len(live)
 +        if fault == "source":
 +            payload[offset, 0, 0] = 1
 +        if fault == "dest":
@@ -920,7 +1015,7 @@
 +
 +    def combine(data, ids, weights, handle):
 +        assert data is payload and handle == len(sent) - 1
-+        assert torch.all(data[handle, :size, 2] == 2)
++        assert torch.all(data[handle, : len(live), 2] == 2)
 +        assert torch.all(weights == 1)
 +        out = sent[handle].clone()
 +        out[:, 2] = ranks + 1
@@ -932,6 +1027,8 @@
 +
 +    def mask(value):
 +        value.zero_()
++        if sparse:
++            value[2] = 1
 +        if fault == "mask" and buffer.combine.called:
 +            value[3] = 1
 +
@@ -939,11 +1036,11 @@
 +    buffer.combine.side_effect = combine
 +    buffer.query_mask_buffer.side_effect = mask
 +    if fault is None:
-+        probe.check(buffer, size, device="cpu")
++        probe.check(buffer, size, device="cpu", live=live)
 +        assert len(sent) == 2 and not torch.equal(sent[0], sent[1])
 +    else:
 +        with pytest.raises(RuntimeError, match="NIXL EP probe"):
-+            probe.check(buffer, size, device="cpu")
++            probe.check(buffer, size, device="cpu", live=live)
 +
 +
 +@pytest.mark.parametrize("reason", ["reuse", "geometry"])
@@ -959,3 +1056,90 @@
 +    staged.connect_ranks.assert_not_called()
 +    assert state.standby is None
 +    assert state.buffer is active
++
++
++@pytest.mark.parametrize("dead", [[1], [3], [1, 2, 3]])
++def test_shrink_full_layout_sparse_peers(monkeypatch, dead):
++    manager, state, old, fresh = fresh_manager(monkeypatch)
++    state.connected_ranks = set(range(4))
++    store = fresh.tcp_store_group
++    live = sorted(state.connected_ranks.difference(dead))
++    fake_store(store, len(live))
++    mask = torch.tensor([int(i in dead) for i in range(4)])
++    old.query_mask_buffer.side_effect = lambda m: m.copy_(mask)
++    fresh.query_mask_buffer.side_effect = lambda m: m.copy_(mask)
++    handle = manager.get_handle({})
++    dispatched = handle.dispatch()[2]
++    manager.disconnect_failed_ranks(dead, recovery_store=store)
++    old.disconnect_ranks.assert_not_called()
++    fresh.connect_ranks.assert_called_once_with(live, activate=True)
++    state.probe.check.assert_called_once_with(fresh, 4, live=tuple(live))
++    assert state.connected_ranks == set(live) and state.buffer is fresh
++    assert state.active_ep_size == 4 and state.generation == 1
++    assert not manager.query_fault().item()
++    assert manager.get_handle({}) is handle
++    with pytest.raises(RuntimeError, match="stale"):
++        handle.combine(None, None, None, dispatched)
++    with manager.mask_remote_ranks():
++        pass
++    assert all(
++        c.args[0] in live or c.kwargs["mask"]
++        for c in fresh.update_mask_buffer.call_args_list
++    )
++
++
++@pytest.mark.parametrize(
++    "fault", ["connect", "probe", "lost", "own", "mask", "extra", "missing", "pending"]
++)
++def test_failed_shrink_preserves_buffer(monkeypatch, fault):
++    manager, state, old, fresh = fresh_manager(monkeypatch)
++    state.connected_ranks = set(range(4))
++    store = fresh.tcp_store_group
++    fake_store(store, 3)
++    mask = torch.tensor([0, 1, 0, 0])
++    old.query_mask_buffer.side_effect = lambda m: m.copy_(mask)
++    fresh.query_mask_buffer.side_effect = lambda m: m.copy_(mask)
++    dead = [1]
++    if fault == "connect":
++        fresh.connect_ranks.side_effect = RuntimeError("bad connection")
++    if fault == "probe":
++        state.probe.check.side_effect = RuntimeError("bad data")
++    if fault == "mask":
++        fresh.query_mask_buffer.side_effect = lambda m: m.zero_()
++    if fault == "lost":
++        old.query_mask_buffer.side_effect = lambda m: m.zero_()
++    if fault == "extra":
++        dead = [1, 4]
++    if fault == "own":
++        dead = [0]
++    if fault == "pending":
++        state.standby = fresh
++    if fault == "missing":
++        store = None
++    with pytest.raises(RuntimeError):
++        manager.disconnect_failed_ranks(dead, recovery_store=store)
++    old.disconnect_ranks.assert_not_called()
++    assert (
++        state.buffer is old
++        and state.generation == 0
++        and state.connected_ranks == set(range(4))
++    )
+--- a/vllm/v1/worker/sentinel/gpu_worker_sentinel.py
++++ b/vllm/v1/worker/sentinel/gpu_worker_sentinel.py
+@@ -259,8 +259,15 @@
+             newly_dead_ep_ranks = compute_dead_ep_ranks(
+                 ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
+             )
++            params = ft_request.params
++            store = get_cached_tcp_store_client(
++                params["dp_master_ip"], params["recovery_store_port"]
++            )
+             get_ep_all2all_manager().disconnect_failed_ranks(
+-                sorted(newly_dead_ep_ranks)
++                sorted(newly_dead_ep_ranks),
++                recovery_store=torch.distributed.PrefixStore(
++                    f"nixl_ep_shrink_{params['recovery_round']}", store
++                ),
+             )
+
+         self._redistribute_experts(dead_ep_ranks)

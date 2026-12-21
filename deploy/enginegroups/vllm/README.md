@@ -32,19 +32,26 @@ fabric and memory-lock limit for the actual devices assigned to each Pod. Confir
 connectivity in both directions. A replacement must have the same connectivity as its peers.
 The image supplies neither a model checkpoint nor cluster networking.
 
-## Reconnecting NIXL EP after a Pod replacement
+## Rebuilding NIXL EP during recovery
 
 Set `IRO_NIXL_REBUILD_ON_REJOIN=1` on every decode rank before starting the group. The
-[example](../examples/decode.yaml) uses this profile. Each survivor registers a fresh buffer
-for the new Pod addresses on the new coordination store. Peers keep their metadata until all
-ranks finish connecting. The ranks check their buffer layouts on the new store, then send
-tagged BF16 tokens to the first and last local expert of every peer and verify the replies.
-These checks run during startup and rejoin. The old buffer stays active until the local switch.
-An old dispatch handle cannot complete against the new buffer.
+[example](../examples/decode.yaml) uses this profile. The flag covers both resize directions.
+After a fault, the old buffer can report a correct mask and still fail on the next transfer.
+
+* On shrink, the survivors build a new buffer on the FT round's store. They connect only to
+  each other and keep physical slot numbers. If rank 2 fails in a group of four, the live
+  ranks are 0, 1 and 3. The physical mask is `[0, 0, 1, 0]`.
+* On rejoin, all ranks connect on a new store with the replacement's Pod address.
+  Each survivor stages the new buffer before switching the local configuration.
+
+At startup and during each resize, peers compare layouts and keep their metadata until all
+participants connect. They exchange tagged BF16 tokens through the first and last expert
+of every participating rank and verify the replies. A dispatch from the previous buffer
+cannot complete against a new buffer.
 
 This opt-in path only restores the original external load balancing layout. Use one EP rank
 per DP worker, eager execution, synchronous scheduling and no dual batch overlap. Reserve
-enough GPU and registered memory for a second EP buffer on each survivor during rejoin.
+enough GPU and registered memory for a second EP buffer on each survivor during either resize.
 The probe supports up to 256 ranks. The per-rank token limit must exceed the rank count
 and be a multiple of four. The five-minute budget bounds store waits during each exchange.
 It cannot interrupt a native operation that has stalled.
