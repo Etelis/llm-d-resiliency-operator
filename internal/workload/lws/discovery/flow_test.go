@@ -1,0 +1,739 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package discovery_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
+	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/repairbudget"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
+	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
+)
+
+// Use the real discovery, controller, Kubernetes writes, engine client,
+// budget and routing verifier. Only the API server and the wire peers are fake.
+type flow struct {
+	t           *testing.T
+	rec         *enginegroup.Reconciler
+	key         client.ObjectKey
+	pods        [4]*corev1.Pod
+	mu          sync.Mutex
+	state       [4]string
+	request     [4]string
+	outcome     [4]string
+	instance    [4]string
+	calls       []string
+	since       time.Time
+	busy        bool
+	badRoute    bool
+	inhibit     bool
+	standby     bool
+	loseInitial bool
+	victim      int
+}
+
+func newFlow(t *testing.T) *flow {
+	t.Helper()
+	binder, _, set := setup(t)
+	store := binder.Client
+	ctx := t.Context()
+	must(t, store.Get(ctx, client.ObjectKeyFromObject(set), set))
+	must(t, unstructured.SetNestedField(set.Object, int64(4), "spec", "leaderWorkerTemplate", "size"))
+	must(t, store.Update(ctx, set))
+	lead := leader(0)
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+		Name: lead.Name, UID: "workers", Namespace: "serving",
+		OwnerReferences: owner(lead, "Pod", "v1"),
+	}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: r.ConfigName, Namespace: lead.Namespace}, Data: map[string]string{
+		"confirmWindow": "2s", "actionTimeout": "60s", "growthTimeout": "180s",
+	}}
+	must(t, store.Create(ctx, cm))
+	must(t, store.Create(ctx, sts))
+	run := &flow{t: t, since: time.Now()}
+	for index := range run.pods {
+		pod := leader(0)
+		if index > 0 {
+			pod.Name += fmt.Sprintf("-%d", index)
+			pod.UID = types.UID(pod.Name)
+			pod.Labels[d.IndexLabel] = strconv.Itoa(index)
+			pod.Annotations[d.Prefix+"leader-name"] = lead.Name
+			pod.OwnerReferences = owner(sts, "StatefulSet", "apps/v1")
+			pod.Status.PodIP = fmt.Sprintf("10.1.1.%d", index+1)
+			pod.Status.ContainerStatuses[0].ContainerID = pod.Name
+		}
+		must(t, store.Create(ctx, pod))
+		run.pods[index] = pod
+		run.state[index] = "healthy"
+		run.instance[index] = "initial"
+	}
+	groups := syncGroups(t, binder, set)
+	if len(groups) != 1 {
+		t.Fatal("expected one observed LWS replica")
+	}
+	run.key = client.ObjectKeyFromObject(&groups[0])
+	token := filepath.Join(t.TempDir(), "token")
+	must(t, os.WriteFile(token, []byte("test-only"), 0o600))
+	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, RanksPerPod: 1, APIKeyFile: token}
+	wire := func(http.RoundTripper) http.RoundTripper { return run }
+	key := filepath.Join(t.TempDir(), "launcher")
+	must(t, os.WriteFile(key, []byte("launcher-only"), 0o600))
+	live := vllm.LiveOptions{Enabled: true, Bootstrap: true, LauncherPort: 9256, RPCPort: 13345, LauncherKeyFile: key}
+	driver, err := vllm.NewRuntime(opts, live, wire)
+	must(t, err)
+	verifier, err := routing.New("http://router", "", 8200, time.Second, wire)
+	must(t, err)
+	run.rec = &enginegroup.Reconciler{
+		Namespace: "serving", Reader: store, Client: store, Source: &binder.Source, Engine: driver,
+		Observer: run, Traffic: verifier, Enabled: true,
+		Budget: &repairbudget.Ledger{Reader: store, Writer: store},
+		Ops:    &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200},
+	}
+	return run
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (run *flow) Watch(_ types.NamespacedName, _ types.UID, target *r.Target, _ time.Duration) r.Observation {
+	start := time.Now()
+	return r.Observation{Snapshot: run.rec.Engine.Observe(run.t.Context(), target), Started: start, Since: run.since}
+}
+
+func (*flow) Forget(types.NamespacedName) {}
+
+func (run *flow) RoundTrip(req *http.Request) (*http.Response, error) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	host := req.URL.Hostname()
+	header := make(http.Header)
+	if host == "router" {
+		var err error
+		host, _, err = net.SplitHostPort(req.Header.Get("X-Llm-D-Pin-Host-Port"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	index, err := strconv.Atoi(strings.TrimPrefix(host, "10.1.1."))
+	if err != nil || index < 1 || index > 4 {
+		return nil, fmt.Errorf("unknown address %s", host)
+	}
+	slot := index - 1
+	var pod corev1.Pod
+	if err := run.rec.Reader.Get(req.Context(), client.ObjectKeyFromObject(run.pods[slot]), &pod); err != nil {
+		return nil, err
+	}
+	code, body := run.reply(req, header, &pod, slot)
+	return &http.Response{StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+const completion = `{"usage":{"completion_tokens":8},"choices":[{"finish_reason":"length"}]}`
+
+//nolint:gocritic // The fake endpoint returns the HTTP code and body.
+func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, index int) (int, string) {
+	stamp := pod.Annotations[d.GateID]
+	switch req.URL.Path {
+	case gate.StatusPath:
+		return 200, fmt.Sprintf(`{"bootID":"boot","podUID":%q,"route":%q,"inFlight":0}`, pod.UID, stamp)
+	case "/v1/completions":
+		if req.URL.Host == "router" {
+			if pod.Annotations[d.Ports] != "8200" || run.badRoute {
+				return 503, ""
+			}
+			header.Set(gate.UIDHeader, string(pod.UID))
+			header.Set(gate.RouteHeader, stamp)
+		} else if pod.Annotations[d.Ports] != "" {
+			run.t.Error("unfenced direct decode")
+		}
+		return 200, completion
+	case "/metrics":
+		waiting := 0
+		if run.busy {
+			waiting = 1
+		}
+		return 200, fmt.Sprintf("# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 0\n"+
+			"# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting %d\n", waiting)
+	case "/health":
+		return 200, ""
+	case "/v1/fault_tolerance/status":
+		fault := ""
+		if run.state[index] == "unhealthy" {
+			fault = "FaultTolerancePause"
+		}
+		return 200, fmt.Sprintf(`{"schema_version":1,"total_engines":1,"engines":[{"id":%d,"status":%q,"fault_info":%q,`+
+			`"last_ft_request_id":%q,"ft_state":%q}]}`, index, run.state[index], fault, run.request[index], run.outcome[index])
+	case "/v1/fault_tolerance/apply":
+		return run.instruct(req, pod, index)
+	case "/ranks/" + strconv.Itoa(index):
+		if req.Method == http.MethodPost {
+			return run.instruct(req, pod, index)
+		}
+		state := "started"
+		if run.instance[index] == "" {
+			state = "standby"
+		}
+		return 200, fmt.Sprintf(`{"protocol":1,"pod_uid":%q,"rank":%d,"size":4,"local_dp_size":1,`+
+			`"state":%q,"request_id":%q}`,
+			pod.UID, index, state, run.instance[index])
+	}
+	run.t.Errorf("unexpected request %s", req.URL)
+	return 404, ""
+}
+
+//nolint:gocritic // The fake endpoint returns the HTTP code and body.
+func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, string) {
+	var request struct {
+		Instruction string `json:"instruction"`
+		Initial     bool   `json:"initial"`
+		Params      struct {
+			Removed []int `json:"removed_dp_ranks"`
+		} `json:"params"`
+		Master string    `json:"master_ip"`
+		ID     string    `json:"request_id"`
+		UID    types.UID `json:"pod_uid"`
+	}
+	group := &api.EngineGroup{}
+	if json.NewDecoder(req.Body).Decode(&request) != nil || run.rec.Reader.Get(req.Context(), run.key, group) != nil ||
+		group.Status.Pending == nil || group.Status.Pending.ID != request.ID || group.Status.DrainID == "" ||
+		pod.Annotations[d.Ports] != "" {
+		run.t.Error("uncheckpointed launch")
+		return 409, ""
+	}
+	if request.Initial {
+		if group.Status.Pending.Kind != r.Bootstrap || request.UID != pod.UID || request.Master != "10.1.1.1" ||
+			run.instance[index] != "" && run.instance[index] != request.ID || req.Header.Get("Authorization") != "Bearer launcher-only" {
+			run.t.Error("unsafe initial launch")
+			return 409, ""
+		}
+		if run.instance[index] == "" {
+			run.calls = append(run.calls, "start:"+strconv.Itoa(index))
+		}
+		run.instance[index] = request.ID
+		if index == 1 && run.loseInitial {
+			run.loseInitial = false
+			return 503, ""
+		}
+		return 202, ""
+	}
+	if !group.Status.Pending.Issued || run.rec.Budget.Check(req.Context(), group) != nil {
+		run.t.Error("instruction issued without a persisted intent, permit and drain")
+		return 409, ""
+	}
+	call := request.ID + ":" + request.Instruction + ":" + strconv.Itoa(index)
+	if slices.Contains(run.calls, call) {
+		run.t.Errorf("replayed %s", call)
+	}
+	run.calls = append(run.calls, call)
+	if run.inhibit {
+		return 503, ""
+	}
+	switch request.Instruction {
+	case "pause":
+		run.state[index] = "unhealthy"
+	case "scale_down":
+		if !slices.Equal(request.Params.Removed, []int{run.victim}) || index == run.victim {
+			run.t.Error("incorrect shrink participants")
+		}
+		run.request[index], run.outcome[index], run.state[index] = request.ID, "completed", "healthy"
+	case "scale_up":
+		run.request[index], run.outcome[index] = request.ID, "recovering"
+	case "":
+		if request.UID != pod.UID || !run.standby || index != run.victim {
+			run.t.Error("wrong standby")
+		}
+		for j := range run.pods {
+			if j == index {
+				continue
+			}
+			if run.outcome[j] != "recovering" || run.request[j] != request.ID {
+				run.t.Error("premature launch")
+			}
+			run.outcome[j] = "completed"
+		}
+		run.instance[index], run.state[index], run.standby = request.ID, "healthy", false
+	default:
+		run.t.Errorf("unknown command %q", request.Instruction)
+	}
+	return 202, fmt.Sprintf(`{"request_id":%q}`, request.ID)
+}
+
+func (run *flow) tick() *api.EngineGroup {
+	run.t.Helper()
+	time.Sleep(time.Second)
+	// The next leader gets only persisted status and fresh observations.
+	rec := *run.rec
+	_, err := rec.Reconcile(run.t.Context(), ctrl.Request{NamespacedName: run.key})
+	must(run.t, err)
+	group := &api.EngineGroup{}
+	must(run.t, rec.Reader.Get(run.t.Context(), run.key, group))
+	return group
+}
+
+func (run *flow) until(reason string) *api.EngineGroup {
+	run.t.Helper()
+	var group *api.EngineGroup
+	for range 120 {
+		group = run.tick()
+		if group.Status.Reason == reason {
+			return group
+		}
+	}
+	run.t.Fatalf("waiting for %s: phase=%s reason=%s action=%+v", reason,
+		group.Status.Phase, group.Status.Reason, group.Status.Pending)
+	return nil
+}
+
+func (run *flow) fail() {
+	run.victim = 3
+	run.state[3] = "dead"
+	run.since = time.Now()
+}
+
+func TestRecoveryThroughController(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		initial := run.until("AllMembersServing")
+		if !meta.IsStatusConditionTrue(initial.Status.Conditions, "FullCapacity") {
+			t.Fatal("no initial capacity")
+		}
+		run.fail()
+		run.busy = true
+		run.until("AwaitingDrain")
+		if len(run.calls) > 0 {
+			t.Fatal("proxy zero overrode running work")
+		}
+		run.busy = false
+		reduced := run.until("ServiceVerified")
+		st := &reduced.Status
+		if !meta.IsStatusConditionTrue(st.Conditions, "Available") || !meta.IsStatusConditionFalse(st.Conditions, "FullCapacity") ||
+			len(st.Admitted) != 3 || st.Excluded == nil || st.Reservation == nil || !st.Reservation.Releasing {
+			t.Fatalf("service before capacity: %+v", st)
+		}
+		ctx := t.Context()
+		pod := &corev1.Pod{}
+		key := client.ObjectKeyFromObject(run.pods[3])
+		must(t, run.rec.Reader.Get(ctx, key, pod))
+		if pod.Annotations[d.Ports] != "" {
+			t.Fatal("victim still routed")
+		}
+		run.until("ReplacingWorker")
+		if err := run.rec.Reader.Get(ctx, key, pod); !apierrors.IsNotFound(err) {
+			t.Fatalf("victim still exists: %v", err)
+		}
+		worker := run.pods[3].DeepCopy()
+		worker.UID = "new-pod"
+		worker.ResourceVersion = ""
+		worker.Status.ContainerStatuses[0].ContainerID = "new-container"
+		must(t, run.rec.Client.Create(ctx, worker))
+		run.standby = true
+		run.instance[3] = ""
+		full := run.until("AllMembersServing")
+		if !meta.IsStatusConditionTrue(full.Status.Conditions, "FullCapacity") || len(full.Status.Admitted) != 4 ||
+			full.Status.Admitted[3].Pod.UID != "new-pod" || full.Status.Reservation != nil || full.Status.Excluded != nil ||
+			len(run.calls) != 10 {
+			t.Fatalf("incomplete restoration: %+v calls=%v", full.Status, run.calls)
+		}
+	})
+}
+
+func TestNoBlindReplayOrRetirement(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		run.inhibit = true
+		run.until("CommandUnconfirmed")
+		blocked := run.until("OutcomeUnknown")
+		if len(run.calls) != 3 || blocked.Status.Pending == nil || !blocked.Status.Pending.Issued {
+			t.Fatalf("replayed or lost pending intent: %+v", run.calls)
+		}
+		ctx := t.Context()
+		must(t, run.rec.Client.Delete(ctx, blocked))
+		retiring := run.until("WaitingForPodRemoval")
+		if err := run.rec.Budget.Check(ctx, retiring); err != nil {
+			t.Fatal("released disputed slot", err)
+		}
+		for _, pod := range run.pods {
+			must(t, run.rec.Client.Delete(ctx, pod))
+		}
+		run.until("ReleasingRepairSlot")
+		run.until("RepairSlotReleased")
+		_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
+		must(t, err)
+		if err := run.rec.Reader.Get(ctx, run.key, &api.EngineGroup{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("retirement stalled: %v", err)
+		}
+	})
+}
+
+func TestWithdrawFailedOffer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.badRoute = true
+		run.until("AwaitingRoutedDecode")
+		retracted := run.until("ActionTimedOut")
+		if retracted.Status.Pending.Kind != r.Withdraw || retracted.Status.RouteID != "" {
+			t.Fatalf("unverified offer accepted: %+v", retracted.Status)
+		}
+		run.until("OfferWithdrawn")
+		for _, original := range run.pods {
+			pod := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(original), pod))
+			if pod.Annotations[d.Ports] != "" || !strings.HasPrefix(pod.Annotations[d.GateID], "closed/") {
+				t.Fatal("offer left open", pod.Name)
+			}
+		}
+		run.badRoute = false
+		run.until("AllMembersServing")
+	})
+}
+
+func TestConfigurationChangeRevokesOffer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until(r.Resume)
+		run.tick()
+		cm := &corev1.ConfigMap{}
+		ctx := t.Context()
+		key := client.ObjectKey{Namespace: run.key.Namespace, Name: r.ConfigName}
+		must(t, run.rec.Reader.Get(ctx, key, cm))
+		cm.Data["maxRepairsPerSet"] = "0"
+		must(t, run.rec.Client.Update(ctx, cm))
+		run.until("InvalidConfiguration")
+		held := run.until("OfferWithdrawn")
+		if held.Status.RouteID != "" || held.Status.Pending.Kind != r.Withdraw || len(run.calls) != 0 {
+			t.Fatal("invalid configuration authorized recovery")
+		}
+		cm.Data["maxRepairsPerSet"] = "1"
+		must(t, run.rec.Client.Update(ctx, cm))
+		run.until("AllMembersServing")
+	})
+}
+
+func TestDisabledAndUnknownAreReadOnly(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.rec.Enabled = false
+		run.fail()
+		held := run.until("RecoveryDisabled")
+		if held.Status.Health != "Unhealthy" || !slices.Equal(held.Status.Faulted, []int32{3}) || held.Status.Pending != nil {
+			t.Fatal("disabled manager did not report fault")
+		}
+		run.rec.Enabled = true
+		run.state[3] = "unknown"
+		run.until("UnprovenMembership")
+		for _, original := range run.pods {
+			pod := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(original), pod))
+			if pod.ResourceVersion != original.ResourceVersion {
+				t.Fatal("read-only path modified pod", pod.Name)
+			}
+		}
+		if len(run.calls) > 0 {
+			t.Fatal("command issued in read-only mode")
+		}
+	})
+}
+
+func TestDrainResumesAfterLongRequest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		run.busy = true
+		action := run.until("AwaitingDrain").Status.Pending
+		time.Sleep(2 * time.Minute)
+		renewed := run.tick()
+		if renewed.Status.Pending == nil || renewed.Status.Pending.ID != action.ID ||
+			!renewed.Status.Pending.Deadline.After(action.Deadline.Time) || len(run.calls) > 0 {
+			t.Fatalf("lost drainage checkpoint: %+v", renewed.Status)
+		}
+		run.busy = false
+		run.until("ServiceVerified")
+	})
+}
+
+func TestReloadBeforeDrain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		settled := run.until("AllMembersServing")
+		if next := run.tick(); next.ResourceVersion != settled.ResourceVersion {
+			t.Fatal("steady reconcile wrote status")
+		}
+		run.fail()
+		drain := run.until(r.Drain)
+		ctx := t.Context()
+		cm := &corev1.ConfigMap{}
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: r.ConfigName}, cm))
+		cm.Data["confirmWindow"] = "30s"
+		must(t, run.rec.Client.Update(ctx, cm))
+		next := run.tick()
+		if next.Status.Reason != "RecheckingConfiguration" || next.Status.Pending.ID != drain.Status.Pending.ID ||
+			next.Status.Pending.ConfigVersion == drain.Status.Pending.ConfigVersion {
+			t.Fatal("stale policy version")
+		}
+		for _, original := range run.pods {
+			pod := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(original), pod))
+			if pod.Annotations[d.Ports] != "8200" {
+				t.Fatal("mutated route before revalidation")
+			}
+		}
+	})
+}
+
+func TestInitialLaunchRetainsIdentity(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.instance = [4]string{}
+		run.loseInitial = true
+		initial := run.until(r.Bootstrap)
+		for len(run.calls) == 0 {
+			time.Sleep(time.Second)
+			_, err := run.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: run.key})
+			if err != nil && !strings.Contains(err.Error(), "launch unconfirmed") {
+				t.Fatal(err)
+			}
+			if time.Since(run.since) > time.Minute {
+				t.Fatal("no launcher request")
+			}
+		}
+		if len(run.calls) != 2 {
+			t.Fatal("expected a partial launch")
+		}
+		full := run.until("AllMembersServing")
+		if len(run.calls) != 4 || len(full.Status.Admitted) != 4 {
+			t.Fatal("unexpected launch count", run.calls)
+		}
+		for _, member := range full.Status.Admitted {
+			if member.Instance != initial.Status.Pending.ID || member.Address == "" {
+				t.Fatal("lost initial ID or address")
+			}
+		}
+	})
+}
+
+func TestInitialRosterChangeBlocksLaunch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.instance = [4]string{}
+		run.until(r.Bootstrap)
+		worker := run.pods[2].DeepCopy()
+		must(t, run.rec.Client.Delete(t.Context(), worker))
+		worker.UID = "new-uid"
+		worker.ResourceVersion = ""
+		must(t, run.rec.Client.Create(t.Context(), worker))
+		run.until("BootstrapMemberChanged")
+		if len(run.calls) != 0 {
+			t.Fatal("replacement inherited initial launch")
+		}
+	})
+}
+
+func TestReenrollmentPreservesCheckpoint(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		original := run.until(r.Drain)
+		ctx := t.Context()
+		store := run.rec.Client
+		parent, set := d.Parent(), d.Set()
+		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: "deepseek"}, parent))
+		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: original.Spec.LWS.Name}, set))
+		source := d.Source{Reader: store, Namespace: run.key.Namespace, Container: "engine", Engine: "vllm"}
+		binder := &d.Reconciler{Source: source, Client: store}
+		parent.SetAnnotations(nil)
+		must(t, store.Update(ctx, parent))
+		syncGroups(t, binder, set)
+		held := run.tick()
+		if held.DeletionTimestamp != nil || held.Status.Reason != "TopologyUnavailable" || held.Status.Pending == nil ||
+			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Reservation == nil {
+			t.Fatal("checkpoint lost on opt-out")
+		}
+		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
+		must(t, store.Update(ctx, parent))
+		groups := syncGroups(t, binder, set)
+		if len(groups) != 1 || groups[0].UID != original.UID {
+			t.Fatal("group identity changed")
+		}
+		run.until("ServiceVerified")
+	})
+}
+
+func TestReopenAfterFailedReducedOffer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		run.until(r.Resume)
+		run.badRoute = true
+		run.until("AwaitingRoutedDecode")
+		run.until("OfferWithdrawn")
+		run.badRoute = false
+		serving := run.until("ServiceVerified")
+		if len(serving.Status.Admitted) != 3 || len(run.calls) != 6 {
+			t.Fatal("replayed shrink or restored wrong roster")
+		}
+	})
+}
+
+func TestRouteDriftCannotReportServing(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		worker := &corev1.Pod{}
+		must(t, run.rec.Client.Get(t.Context(), client.ObjectKeyFromObject(run.pods[1]), worker))
+		worker.Annotations[d.Ports] = ""
+		must(t, run.rec.Client.Update(t.Context(), worker))
+		changed := run.tick()
+		if changed.Status.Reason != "RoutingChanged" || meta.IsStatusConditionTrue(changed.Status.Conditions, "Available") {
+			t.Fatal("outdated service proof")
+		}
+	})
+}
+
+func TestConsecutiveRepairsPreserveSlotIdentity(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		prior := run.until("AllMembersServing")
+		for round, slot := range []int{1, 2, 1} {
+			run.victim = slot
+			run.state[slot] = "dead"
+			run.since = time.Now()
+			reduced := run.until("ServiceVerified")
+			if reduced.Status.Excluded == nil || int(reduced.Status.Excluded.Slot) != slot ||
+				reduced.Status.Excluded.Pod.UID != prior.Status.Admitted[slot].Pod.UID {
+				t.Fatalf("wrong exclusion at %d", round)
+			}
+			run.until("ReplacingWorker")
+			replacement := run.pods[slot].DeepCopy()
+			replacement.UID = types.UID(fmt.Sprintf("successor-%d", round))
+			replacement.ResourceVersion = ""
+			replacement.Status.ContainerStatuses[0].ContainerID = string(replacement.UID)
+			must(t, run.rec.Client.Create(t.Context(), replacement))
+			run.standby = true
+			run.instance[slot], run.request[slot], run.outcome[slot] = "", "", ""
+			full := run.until("AllMembersServing")
+			if full.UID != prior.UID || len(full.Status.Admitted) != 4 ||
+				full.Status.Admitted[slot].Pod.UID != replacement.UID || full.Status.LastCommandID == prior.Status.LastCommandID ||
+				len(run.calls) != (round+1)*10 {
+				t.Fatal("prior round leaked into recovery", round)
+			}
+			prior = full
+		}
+	})
+}
+
+func TestRequireIsolatedRecoveryPolicy(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		set := d.Set()
+		ctx := t.Context()
+		must(t, run.rec.Client.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: "deepseek-decode"}, set))
+		must(t, unstructured.SetNestedField(set.Object, "RecreateGroupOnPodRestart", "spec", "leaderWorkerTemplate", "restartPolicy"))
+		must(t, run.rec.Client.Update(ctx, set))
+		result := run.until("RecoveryUnsupported")
+		if result.Status.Pending != nil || len(run.calls) > 0 {
+			t.Fatal("unsafe workload received a recovery action")
+		}
+		for _, original := range run.pods {
+			pod := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(original), pod))
+			if pod.ResourceVersion != original.ResourceVersion {
+				t.Fatal("unsafe workload received Pod writes")
+			}
+		}
+	})
+}
+
+func TestReplacementDuringDrain(t *testing.T) {
+	t.Parallel()
+	for _, timing := range []string{"before-close", "after-shrink"} {
+		t.Run(timing, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				run.until("AllMembersServing")
+				run.fail()
+				drain := run.until(r.Drain)
+				victim := run.pods[3]
+				must(t, run.rec.Client.Delete(t.Context(), victim))
+				replace := func() {
+					next := victim.DeepCopy()
+					next.UID = "early"
+					next.ResourceVersion = ""
+					next.Status.ContainerStatuses[0].ContainerID = "early-container"
+					must(t, run.rec.Client.Create(t.Context(), next))
+					run.standby = true
+					run.instance[3] = ""
+				}
+				if timing == "before-close" {
+					replace()
+				}
+				serving := run.until("ServiceVerified")
+				if len(serving.Status.Admitted) != 3 || serving.Status.Excluded == nil ||
+					serving.Status.Excluded.Pod.UID != drain.Status.Confirming.Member.Pod.UID {
+					t.Fatal("lost original victim")
+				}
+				if timing == "after-shrink" {
+					replace()
+				}
+				full := run.until("AllMembersServing")
+				if full.Status.Admitted[3].Pod.UID != "early" {
+					t.Fatal("new Pod not retained")
+				}
+			})
+		})
+	}
+}

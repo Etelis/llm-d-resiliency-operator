@@ -1,0 +1,308 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package discovery_test
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
+	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
+)
+
+func owner(obj client.Object, kind, version string) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{
+		Kind: kind, APIVersion: version, Name: obj.GetName(), UID: obj.GetUID(),
+		Controller: ptr.To(true),
+	}}
+}
+
+func managed(obj *unstructured.Unstructured, name, uid string) {
+	obj.SetName(name)
+	obj.SetNamespace("serving")
+	obj.SetUID(types.UID(uid))
+	obj.SetGeneration(2)
+	obj.Object["status"] = map[string]any{"observedGeneration": int64(2), "replicas": int64(2), "updatedReplicas": int64(2)}
+}
+
+//nolint:gocritic // Return the controller, parent and set used by the fixture.
+func setup(t *testing.T) (*d.Reconciler, *unstructured.Unstructured, *unstructured.Unstructured) {
+	t.Helper()
+	parent, set := d.Parent(), d.Set()
+	managed(parent, "deepseek", "model")
+	managed(set, "deepseek-decode", "lws")
+	parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
+	parent.Object["spec"] = map[string]any{"roles": []any{map[string]any{"name": "decode"}}}
+	set.SetOwnerReferences(owner(parent, "DisaggregatedSet", d.ParentGVK.GroupVersion().String()))
+	set.SetLabels(map[string]string{d.ParentLabel: parent.GetName(), d.RoleLabel: "decode"})
+	set.Object["spec"] = map[string]any{"replicas": int64(2), "leaderWorkerTemplate": map[string]any{
+		"size":           int64(2),
+		"restartPolicy":  "None",
+		"workerTemplate": map[string]any{"metadata": map[string]any{"annotations": map[string]any{d.Ports: ""}}},
+	}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+		Name: set.GetName(), Namespace: "serving", UID: "leaders",
+		OwnerReferences: owner(set, "LeaderWorkerSet", d.SetVersion),
+	}}
+	scheme := runtime.NewScheme()
+	for _, fn := range []func(*runtime.Scheme) error{
+		api.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme,
+		coordinationv1.AddToScheme,
+	} {
+		if err := fn(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, set, sts).
+		WithStatusSubresource(&api.EngineGroup{}).
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch,
+			obj client.Object, opts ...client.CreateOption,
+		) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID("uid-" + obj.GetName()))
+			}
+			return c.Create(ctx, obj, opts...)
+		}}).Build()
+	source := d.Source{Reader: store, Namespace: "serving", Container: "engine", Engine: "vllm"}
+	return &d.Reconciler{Source: source, Client: store}, parent, set
+}
+
+func leader(index int) *corev1.Pod {
+	name := "deepseek-decode-" + strconv.Itoa(index)
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, UID: types.UID(name), Namespace: "serving",
+			Labels: map[string]string{
+				d.SetLabel: "deepseek-decode", d.RuntimeLabel: "gated",
+				d.IndexLabel: "0", d.KeyLabel: "k-" + name, d.GroupLabel: strconv.Itoa(index),
+				d.RevisionLabel: "v2",
+			}, Annotations: map[string]string{d.Ports: ""},
+			OwnerReferences: []metav1.OwnerReference{{
+				Kind: "StatefulSet", APIVersion: "apps/v1", Name: "deepseek-decode",
+				UID: "leaders", Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			PodIP: fmt.Sprintf("10.1.1.%d", index+1), Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "engine", ContainerID: name,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}},
+		},
+	}
+}
+
+func syncGroups(t *testing.T, rec *d.Reconciler, set *unstructured.Unstructured) []api.EngineGroup {
+	t.Helper()
+	if _, err := rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)}); err != nil {
+		t.Fatal(err)
+	}
+	groups := &api.EngineGroupList{}
+	if err := rec.Client.List(t.Context(), groups); err != nil {
+		t.Fatal(err)
+	}
+	return groups.Items
+}
+
+func TestScaleOutAndIn(t *testing.T) {
+	t.Parallel()
+	rec, _, set := setup(t)
+	ctx := t.Context()
+	for i := range 4 {
+		if err := rec.Client.Create(ctx, leader(i)); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			if groups := syncGroups(t, rec, set); len(groups) != i+1 {
+				t.Fatalf("expected %d groups, got %d", i+1, len(groups))
+			}
+		}
+	}
+	for i := 1; i < 4; i++ {
+		if err := rec.Client.Delete(ctx, leader(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var active, retiring int
+	finalizer := enginegroup.Reconciler{Reader: rec.Reader, Client: rec.Client, Namespace: rec.Namespace, Observer: &flow{}}
+	for _, g := range syncGroups(t, rec, set) {
+		if g.DeletionTimestamp == nil {
+			active++
+			if g.Spec.GroupIndex.String() != "0" || g.Spec.Mode != api.Recover || g.Spec.Set.UID != "model" {
+				t.Fatalf("binding %+v", g.Spec)
+			}
+		} else if len(g.Finalizers) > 0 {
+			_, err := finalizer.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&g)})
+			must(t, err)
+			retiring++
+		}
+	}
+	if len(syncGroups(t, rec, set)) != 1 {
+		t.Fatal("scaled-in EngineGroups persisted")
+	}
+	if active != 1 || retiring != 3 {
+		t.Fatalf("active=%d retiring=%d", active, retiring)
+	}
+}
+
+func TestAuthorityAndReplacement(t *testing.T) {
+	t.Parallel()
+	rec, parent, set := setup(t)
+	ctx := t.Context()
+	lead := leader(0)
+	worker := leader(0)
+	worker.Name += "-1"
+	worker.UID = "worker"
+	worker.Labels[d.IndexLabel] = "1"
+	worker.Status.PodIP = "10.1.1.7"
+	worker.Annotations[d.Prefix+"leader-name"] = lead.Name
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+		Name: lead.Name, UID: "workers", Namespace: "serving",
+		OwnerReferences: owner(lead, "Pod", "v1"),
+	}}
+	worker.OwnerReferences = owner(sts, "StatefulSet", "apps/v1")
+	for _, obj := range []client.Object{lead, sts, worker} {
+		if err := rec.Client.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	groups := syncGroups(t, rec, set)
+	if len(groups) != 1 {
+		t.Fatal("one leader expected")
+	}
+	topology, err := rec.Inspect(ctx, &groups[0])
+	if err != nil || !topology.Isolated || !topology.Gated || !topology.Stable ||
+		topology.Target.Endpoints[1].Member.Pod.UID != "worker" {
+		t.Fatalf("%+v %v", topology, err)
+	}
+	if err := rec.Client.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
+		t.Fatal(err)
+	}
+	parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
+	if err := rec.Client.Update(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Inspect(ctx, &groups[0]); err == nil {
+		t.Fatal("stale authorization")
+	}
+	groups = syncGroups(t, rec, set)
+	if groups[0].Spec.Mode != api.Observe {
+		t.Fatal("new mode not applied")
+	}
+	if err := rec.Client.Delete(ctx, lead); err != nil {
+		t.Fatal(err)
+	}
+	next := leader(0)
+	next.UID = "replacement"
+	if err := rec.Client.Create(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Inspect(ctx, &groups[0]); err == nil {
+		t.Fatal("name reuse authorized")
+	}
+	groups = syncGroups(t, rec, set)
+	if len(groups) != 1 || groups[0].DeletionTimestamp == nil {
+		t.Fatal("replaced leader inherited a checkpoint")
+	}
+}
+
+func TestSpoofedOwnership(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"parent", "role", "leader", "namespace", "worker"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			rec, _, set := setup(t)
+			lead := leader(0)
+			if err := rec.Client.Get(t.Context(), client.ObjectKeyFromObject(set), set); err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "parent":
+				refs := set.GetOwnerReferences()
+				refs[0].UID = "stale"
+				set.SetOwnerReferences(refs)
+			case "role":
+				set.SetLabels(map[string]string{d.ParentLabel: "deepseek", d.RoleLabel: "unknown"})
+			case "leader":
+				lead.OwnerReferences[0].UID = "old"
+			case "namespace":
+				lead.Namespace = "elsewhere"
+			case "worker":
+				lead.Labels[d.IndexLabel] = "1"
+			}
+			if err := rec.Client.Update(t.Context(), set); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.Client.Create(t.Context(), lead); err != nil {
+				t.Fatal(err)
+			}
+			if groups := syncGroups(t, rec, set); len(groups) != 0 {
+				t.Fatal("forged binding accepted")
+			}
+		})
+	}
+}
+
+func TestStandaloneHashAndPrefill(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"decode", "prefill"} {
+		t.Run(role, func(t *testing.T) {
+			t.Parallel()
+			rec, _, set := setup(t)
+			store := rec.Client
+			ctx := t.Context()
+			must(t, store.Get(ctx, client.ObjectKeyFromObject(set), set))
+			set.SetOwnerReferences(nil)
+			set.SetLabels(nil)
+			set.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.RoleKey: role, d.ModelKey: "model"})
+			must(t, unstructured.SetNestedField(set.Object, "Hash", "spec", "groupIdentity"))
+			must(t, store.Update(ctx, set))
+			deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+				Name: "hash", Namespace: "serving", UID: "deployment",
+				OwnerReferences: owner(set, "LeaderWorkerSet", d.SetVersion),
+			}}
+			replicas := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+				Name: "hash-rs", Namespace: "serving", UID: "hash-rs",
+				OwnerReferences: owner(deploy, "Deployment", "apps/v1"),
+			}}
+			pod := leader(0)
+			pod.Labels[d.GroupLabel] = pod.Labels[d.KeyLabel]
+			pod.OwnerReferences = owner(replicas, "ReplicaSet", "apps/v1")
+			for _, obj := range []client.Object{deploy, replicas, pod} {
+				must(t, store.Create(ctx, obj))
+			}
+			groups := syncGroups(t, rec, set)
+			if len(groups) != 1 || groups[0].Spec.GroupIndex.String() != pod.Labels[d.GroupLabel] ||
+				groups[0].Spec.Set != groups[0].Spec.LWS || (groups[0].Spec.Mode == api.Recover) != (role == "decode") {
+				t.Fatal("wrong standalone hash group")
+			}
+		})
+	}
+}
+
+func TestNoParentWatchNeverUsesStandaloneBudget(t *testing.T) {
+	t.Parallel()
+	rec, _, set := setup(t)
+	rec.StandaloneOnly = true
+	must(t, rec.Client.Create(t.Context(), leader(0)))
+	if groups := syncGroups(t, rec, set); len(groups) != 0 {
+		t.Fatal("unexpected fallback to standalone")
+	}
+}
