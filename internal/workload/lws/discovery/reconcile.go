@@ -195,7 +195,7 @@ func (rec *Reconciler) retire(ctx context.Context, groups *api.EngineGroupList, 
 
 func checkpointed(status *api.GroupStatus) bool {
 	return status.Pending != nil || len(status.Admitted) != 0 || status.DrainID != "" ||
-		status.RouteID != "" || status.Reservation != nil
+		status.RouteID != "" || status.GrowthClaim != ""
 }
 
 func (src *Source) Affected(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request {

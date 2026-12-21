@@ -17,14 +17,14 @@ func TestNamespaceSettings(t *testing.T) {
 	t.Parallel()
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "iro-config", UID: "cfg", ResourceVersion: "41"},
-		Data:       map[string]string{"confirmWindow": "2s", "maxRepairsPerSet": "1"},
+		Data:       map[string]string{"confirmWindow": "2s", "maxConcurrentGrowthPerSet": "1"},
 	}
 	cfg, err := recovery.Parse(cm)
-	if err != nil || cfg.ConfirmWindow != 2*time.Second || cfg.MaxRepairsPerSet != 1 {
+	if err != nil || cfg.ConfirmWindow != 2*time.Second || cfg.MaxConcurrentGrowthPerSet != 1 {
 		t.Fatalf("namespace settings: %+v %v", cfg, err)
 	}
 	for key, value := range map[string]string{
-		"confirmWindow": "-1s", "maxRepairsPerSet": "0", "actionTimeout": "broken", "growthTimeout": "1ms",
+		"confirmWindow": "-1s", "maxConcurrentGrowthPerSet": "0", "actionTimeout": "broken", "growthTimeout": "1ms",
 		"unknownKey": "true", "observationInterval": "10ms", "progressInterval": "3h",
 	} {
 		invalid := cm.DeepCopy()

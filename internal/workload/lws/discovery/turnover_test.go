@@ -56,7 +56,7 @@ func TestStandbyDisappearsBeforeGrowth(t *testing.T) {
 				}
 				restored := run.until("ServiceVerified")
 				if !meta.IsStatusConditionTrue(restored.Status.Conditions, "Available") || len(run.calls) != 6 ||
-					len(restored.Status.Admitted) != 3 || !restored.Status.Reservation.Releasing {
+					len(restored.Status.Admitted) != 3 || restored.Status.GrowthClaim != "" {
 					t.Fatal("failed to restore reduced group")
 				}
 				if phase == r.Drain {
@@ -82,7 +82,7 @@ func TestStandbyDisappearsAfterIssue(t *testing.T) {
 		time.Sleep(10 * time.Minute)
 		held := run.until("StandbyChanged")
 		if len(run.calls) != 9 || held.Status.Pending.ID != issued.Status.Pending.ID || !held.Status.Pending.Issued ||
-			held.Status.Reservation == nil || held.Status.Reservation.Releasing || held.Status.RouteID != "" {
+			held.Status.GrowthClaim != api.GrowthAdmitted || held.Status.RouteID != "" {
 			t.Fatal("growth escaped an ambiguous outcome")
 		}
 	})
@@ -104,8 +104,8 @@ func TestLossDuringRestoration(t *testing.T) {
 				run.since = time.Now()
 				reduced := run.until("ServiceVerified")
 				if len(reduced.Status.Admitted) != 3 || reduced.Status.Excluded == nil || reduced.Status.Excluded.Slot != 1 ||
-					reduced.Status.Reservation.ID != checkpoint.Status.Reservation.ID || len(run.calls) != 16 {
-					t.Fatal("new failure did not retain the repair slot")
+					reduced.Status.GrowthClaim != "" || checkpoint.Status.GrowthClaim != api.GrowthAdmitted || len(run.calls) != 16 {
+					t.Fatal("new failure interrupted the transition back to reduced service")
 				}
 			})
 		})
@@ -164,6 +164,31 @@ func TestStandbyRestartsBeforeGrowth(t *testing.T) {
 		full := run.until("AllMembersServing")
 		if full.Status.Admitted[3].ContainerID != "fresh-standby" {
 			t.Fatal("stale launch identity")
+		}
+	})
+}
+
+func TestCompetingClaimBeforeDrain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newGrowth(t)
+		claim := run.until(r.Reserve)
+		if claim.Status.GrowthClaim != api.GrowthPending || claim.Status.Pending != nil || claim.Status.RouteID == "" {
+			t.Fatal("provisional claim interrupted the reduced route")
+		}
+		release := run.occupy(claim)
+		held := run.until("GrowthLimitReached")
+		if held.Status.GrowthClaim != "" || held.Status.Pending != nil || held.Status.RouteID != claim.Status.RouteID {
+			t.Fatal("failed to back out before planned disruption")
+		}
+		release()
+		admitted := run.until(r.Drain)
+		if admitted.Status.GrowthClaim != api.GrowthAdmitted || len(admitted.Status.Pending.Joining) != 1 {
+			t.Fatal("drain and growth authorization must commit together")
+		}
+		full := run.until("AllMembersServing")
+		if full.Status.GrowthClaim != "" || full.Status.RouteID == claim.Status.RouteID {
+			t.Fatal("growth left a claim or reused a route")
 		}
 	})
 }

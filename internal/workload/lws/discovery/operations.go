@@ -84,7 +84,7 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 		return false, ErrUnsafe
 	}
 	bootstrap := action.Kind == r.Verify || action.Kind == r.Bootstrap
-	if bootstrap && (action.ID != status.DrainID || status.RouteID != "" || status.Reservation != nil) {
+	if bootstrap && (action.ID != status.DrainID || status.RouteID != "" || status.GrowthClaim != "") {
 		return false, ErrUnsafe
 	}
 	open := action.Kind == r.Resume
@@ -162,7 +162,7 @@ func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view
 	lost, action := status.Excluded, status.Pending
 	endpoints := view.Target.Endpoints
 	if !view.Isolated || !view.Stable || !view.Gated || group.Spec.Mode != api.Recover || group.DeletionTimestamp != nil ||
-		status.RouteID == "" || status.Reservation != nil || action == nil || action.Kind != r.Replace || lost == nil ||
+		status.RouteID == "" || status.GrowthClaim != "" || action == nil || action.Kind != r.Replace || lost == nil ||
 		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) ||
 		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.Spec.LeaderPodUID {
 		return ErrUnsafe

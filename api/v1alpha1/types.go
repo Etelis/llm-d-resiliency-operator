@@ -23,9 +23,11 @@ func AddToScheme(scheme *runtime.Scheme) error {
 }
 
 const (
-	Observe   = "Observe"
-	Recover   = "Recover"
-	Finalizer = "iro.llm-d.ai/retire"
+	GrowthPending  = "Pending"
+	GrowthAdmitted = "Admitted"
+	Observe        = "Observe"
+	Recover        = "Recover"
+	Finalizer      = "iro.llm-d.ai/retire"
 )
 
 // +kubebuilder:object:root=true
@@ -110,12 +112,6 @@ type Fault struct {
 	Since  metav1.MicroTime `json:"since"`
 }
 
-type Reservation struct {
-	Releasing bool      `json:"releasing,omitempty"`
-	ID        string    `json:"id"`
-	LeaseUID  types.UID `json:"leaseUID,omitempty"`
-}
-
 type Action struct {
 	OfferID string `json:"offerID,omitempty"`
 	ID      string `json:"id"`
@@ -132,19 +128,21 @@ type Action struct {
 }
 
 type GroupStatus struct {
-	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
-	Health             string       `json:"health,omitempty"`
-	Phase              string       `json:"phase,omitempty"`
-	Reason             string       `json:"reason,omitempty"`
-	Faulted            []int32      `json:"faulted,omitempty"`
-	Unknown            []int32      `json:"unknown,omitempty"`
-	Admitted           []Member     `json:"admitted,omitempty"`
-	Excluded           *Member      `json:"excluded,omitempty"`
-	Confirming         *Fault       `json:"confirming,omitempty"`
-	Reservation        *Reservation `json:"reservation,omitempty"`
-	Pending            *Action      `json:"pendingAction,omitempty"`
-	LastCommandID      string       `json:"lastCommandID,omitempty"`
-	DrainID            string       `json:"drainID,omitempty"`
+	ObservedGeneration int64    `json:"observedGeneration,omitempty"`
+	Health             string   `json:"health,omitempty"`
+	Phase              string   `json:"phase,omitempty"`
+	Reason             string   `json:"reason,omitempty"`
+	Faulted            []int32  `json:"faulted,omitempty"`
+	Unknown            []int32  `json:"unknown,omitempty"`
+	Admitted           []Member `json:"admitted,omitempty"`
+	Excluded           *Member  `json:"excluded,omitempty"`
+	Confirming         *Fault   `json:"confirming,omitempty"`
+	// GrowthClaim counts planned disruptions only. A pending claim never closes gates.
+	// +kubebuilder:validation:Enum=Pending;Admitted
+	GrowthClaim   string  `json:"growthClaim,omitempty"`
+	Pending       *Action `json:"pendingAction,omitempty"`
+	LastCommandID string  `json:"lastCommandID,omitempty"`
+	DrainID       string  `json:"drainID,omitempty"`
 	// RouteID identifies the last verified admission of the current members.
 	RouteID string `json:"routeID,omitempty"`
 	// +listType=map

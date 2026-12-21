@@ -8,11 +8,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/events"
@@ -21,7 +23,6 @@ import (
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/repairbudget"
 )
 
 type Source interface {
@@ -52,7 +53,6 @@ type Reconciler struct {
 	Engine    r.Driver
 	Ops       Operations
 	Traffic   Traffic
-	Budget    *repairbudget.Ledger
 	Recorder  events.EventRecorder
 	Enabled   bool
 }
@@ -89,13 +89,6 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 	status := &group.Status
 	before := status.DeepCopy()
-	if status.Reservation != nil && status.Reservation.Releasing {
-		if err := rec.Budget.Release(ctx, group); err != nil {
-			return ctrl.Result{}, err
-		}
-		status.Reservation = nil
-		return rec.save(ctx, group, before, "Reconciling", "RepairSlotReleased", time.Second)
-	}
 	if status.Pending != nil && status.Pending.Kind == r.Withdraw {
 		return rec.withdraw(ctx, group, before)
 	}
@@ -120,11 +113,12 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		return rec.hold(ctx, group, before, "TopologyUnavailable")
 	}
 	delay := cfg.ObservationInterval
-	if status.Pending != nil || status.Confirming != nil || status.Reservation != nil {
+	if status.Pending != nil || status.Confirming != nil || status.GrowthClaim != "" {
 		delay = cfg.ProgressInterval
 	}
 	obs := rec.Observer.Watch(req.NamespacedName, group.UID, &topology.Target, delay)
 	if obs.Snapshot == nil {
+		r.CancelClaim(status)
 		clearObservation(group, "AwaitingObservation")
 		if status.Pending != nil && status.Pending.Kind == r.Resume && !time.Now().Before(status.Pending.Deadline.Time) {
 			return rec.hold(ctx, group, before, "OfferTimedOut")
@@ -134,7 +128,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	enabled := rec.Enabled && group.Spec.Mode == api.Recover
 	summarize(group, obs.Snapshot, enabled)
 	if !enabled {
-		if status.Pending != nil || status.Reservation != nil {
+		if status.Pending != nil || status.GrowthClaim != "" {
 			return rec.hold(ctx, group, before, "RecoveryPaused")
 		}
 		status.Confirming = nil
@@ -165,7 +159,7 @@ func (rec *Reconciler) hold(ctx context.Context, group *api.EngineGroup, before 
 ) (ctrl.Result, error) {
 	status := &group.Status
 	if status.Pending == nil {
-		r.Release(status)
+		r.CancelClaim(status)
 		status.Confirming = nil
 	} else if status.Pending.Kind == r.Resume {
 		r.Retract(status, string(uuid.NewUUID()), time.Now())
@@ -181,14 +175,6 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
 	phase, reason, delay := "Recovering", decision.Step, cfg.ProgressInterval
-	if decision.Step == r.Execute || decision.Step == r.Commit {
-		if err := rec.armPause(ctx, group, &topology.Owner, cfg); err != nil {
-			if errors.Is(err, repairbudget.ErrLost) {
-				return rec.hold(ctx, group, before, "ReservationLost")
-			}
-			return ctrl.Result{}, err
-		}
-	}
 	switch decision.Step {
 	case r.Execute, r.Launch:
 		return rec.execute(ctx, group, before, cfg, topology, decision.Step)
@@ -198,7 +184,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		}
 		if status.Pending == nil {
 			status.Confirming = nil
-			r.Release(status)
+			r.CancelClaim(status)
 		}
 		phase, reason, delay = "Blocked", decision.Reason, cfg.ObservationInterval
 	case r.Ready:
@@ -210,21 +196,14 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	case r.StopRepair:
 		phase, reason = "Blocked", decision.Reason
 	case r.Reserve, r.Drain:
-		if status.Reservation != nil {
-			uid, err := rec.Budget.Claim(ctx, group, &topology.Owner, cfg.MaxRepairsPerSet)
-			switch {
-			case errors.Is(err, repairbudget.ErrFull):
-				return rec.save(ctx, group, before, "Waiting", "RepairBudgetExhausted", cfg.ObservationInterval)
-			case errors.Is(err, repairbudget.ErrLost):
-				return rec.hold(ctx, group, before, "ReservationLost")
-			case err != nil:
+		if status.Excluded != nil {
+			available, err := rec.canGrow(ctx, group, cfg.MaxConcurrentGrowthPerSet)
+			if err != nil {
 				return ctrl.Result{}, err
 			}
-			status.Reservation.LeaseUID = uid
-		}
-		if decision.Step == r.Drain && (status.Excluded != nil || status.Reservation != nil) {
-			if err := rec.Budget.Check(ctx, group); err != nil {
-				return ctrl.Result{}, err
+			if !available {
+				r.CancelClaim(status)
+				return rec.save(ctx, group, before, "Waiting", "GrowthLimitReached", wait.Jitter(cfg.ObservationInterval, 0.5))
 			}
 		}
 	}
@@ -238,15 +217,34 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	return rec.save(ctx, group, before, phase, reason, delay)
 }
 
-// Claim first records an unarmed entry. Arm it only after the group has
-// persisted the Lease UID, even if all survivors already parked themselves.
-func (rec *Reconciler) armPause(ctx context.Context, group *api.EngineGroup, owner *metav1.OwnerReference, cfg *r.Config) error {
-	a := group.Status.Pending
-	if a == nil || a.Kind != r.Pause || a.Issued {
-		return nil
+// canGrow is a preflight before claiming and a mandatory check after the
+// claim is persisted. The last claimant to write must see every earlier
+// outstanding claim, including contenders, on a consistent API-server list.
+// Only this group can back out, using the same resource version as the list.
+func (rec *Reconciler) canGrow(ctx context.Context, group *api.EngineGroup, limit int) (bool, error) {
+	if group.Spec.Set.UID == "" || group.UID == "" || group.ResourceVersion == "" || group.DeletionTimestamp != nil ||
+		!slices.Contains(group.Finalizers, api.Finalizer) || group.Status.Pending != nil ||
+		group.Status.GrowthClaim != "" && group.Status.GrowthClaim != api.GrowthPending {
+		return false, r.ErrCheckpoint
 	}
-	if _, err := rec.Budget.Claim(ctx, group, owner, cfg.MaxRepairsPerSet); err != nil {
-		return err
+	var groups api.EngineGroupList
+	if err := rec.Reader.List(ctx, &groups, client.InNamespace(group.Namespace)); err != nil {
+		return false, err
 	}
-	return rec.Budget.Check(ctx, group)
+	seen, others := false, 0
+	for i := range groups.Items {
+		current := &groups.Items[i]
+		if current.Spec.Set.UID != group.Spec.Set.UID {
+			continue
+		}
+		if current.UID == group.UID {
+			seen = current.ResourceVersion == group.ResourceVersion && current.Status.GrowthClaim == group.Status.GrowthClaim
+		} else if current.Status.GrowthClaim != "" {
+			others++
+		}
+	}
+	if !seen {
+		return false, errStale
+	}
+	return others < limit, nil
 }

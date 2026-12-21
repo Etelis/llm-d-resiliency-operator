@@ -154,7 +154,7 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 		if bootstrapAllowed(status, snap) {
 			return Decision{Step: Bootstrap, Target: all}
 		}
-		if status.Reservation != nil || status.Pending != nil || status.Excluded != nil ||
+		if status.GrowthClaim != "" || status.Pending != nil || status.Excluded != nil ||
 			status.RouteID != "" || status.DrainID != "" ||
 			status.LastCommandID != "" || !snap.matches(all, Serving) {
 			return hold("ReconstructionRequired")
@@ -195,15 +195,12 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if original == snap && !confirmed(status, &obs, cfg, fault) {
 		return confirming(fault)
 	}
-	// Confirmed faults close their gates even if another replica is growing.
-	if status.Reservation == nil {
-		return Decision{Step: Drain}
-	}
-	return disruption(status, nil)
+	// A failed group is already unavailable. Never delay shrink behind a planned growth.
+	return Decision{Step: Drain}
 }
 
 // A late pause cannot reopen a closed route. An issued resize can still
-// change membership and keeps its permit until its outcome is known.
+// change membership and retains its checkpoint until its outcome is known.
 func canStop(status *api.GroupStatus) bool {
 	a := status.Pending
 	return status.RouteID == "" && status.DrainID != "" && a != nil && a.ID != "" &&
@@ -276,16 +273,6 @@ func split(snap *Snapshot, admitted []api.Member) ([]api.Member, *api.Member, st
 	return survivors, fault, ""
 }
 
-func disruption(status *api.GroupStatus, target []api.Member) Decision {
-	if status.Reservation == nil || status.Reservation.LeaseUID == "" {
-		return Decision{Step: Reserve, Reason: "RequestRepairSlot"}
-	}
-	if status.Reservation.Releasing || status.Reservation.ID == "" {
-		return hold("InvalidReservation")
-	}
-	return Decision{Step: Drain, Target: target}
-}
-
 func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 	lost := status.Excluded
 	if lost.Slot < 1 || int(lost.Slot) >= len(snap.Samples) || len(status.Admitted)+1 != len(snap.Samples) ||
@@ -304,7 +291,14 @@ func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 		sample.State != Standby || sample.Member.Instance != "" {
 		return hold("StandbyUnproven")
 	}
-	return disruption(status, []api.Member{sample.Member})
+	switch status.GrowthClaim {
+	case "":
+		return Decision{Step: Reserve}
+	case api.GrowthPending, api.GrowthAdmitted:
+		return Decision{Step: Drain, Target: []api.Member{sample.Member}}
+	default:
+		return hold("InvalidGrowthClaim")
+	}
 }
 
 func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.Time) Decision {
@@ -325,8 +319,8 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 			return d
 		}
 	}
-	if d := admission(status); d.Step != "" {
-		return d
+	if joining == 1 && status.GrowthClaim != api.GrowthAdmitted {
+		return hold("MissingGrowthClaim")
 	}
 	if !now.Before(action.Deadline.Time) && renewable(action) {
 		return Decision{Step: Renew, Reason: "RecheckingProof"}
@@ -367,7 +361,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 			return hold("IncompleteRoster")
 		}
 	case Replace:
-		if status.RouteID == "" || status.Excluded == nil || status.Reservation != nil {
+		if status.RouteID == "" || status.Excluded == nil || status.GrowthClaim != "" {
 			return hold("ReplacementMismatch")
 		}
 		switch next := reduced(status, obs.Snapshot); next.Step {
@@ -391,28 +385,6 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	return Decision{Step: Execute}
 }
 
-func admission(status *api.GroupStatus) Decision {
-	a, req := status.Pending, status.Reservation
-	switch a.Kind {
-	case Drain:
-		if status.Excluded == nil && req == nil {
-			return Decision{}
-		}
-	case Pause:
-		if !a.Issued && status.RouteID == "" && status.DrainID != "" && status.Confirming != nil &&
-			(req == nil || req.ID != "" && !req.Releasing && req.LeaseUID == "") {
-			return Decision{Step: Reserve, Reason: "RequestRepairSlot"}
-		}
-	case ScaleDown, ScaleUp:
-	default:
-		return Decision{}
-	}
-	if req == nil || req.LeaseUID == "" || req.ID == "" || req.Releasing {
-		return hold("MissingReservation")
-	}
-	return Decision{}
-}
-
 // Survivors derives the shrink recipients from the pinned membership and
 // the exact failed instance. The admitted roster changes only at commit.
 func Survivors(status *api.GroupStatus) []api.Member {
@@ -432,27 +404,11 @@ func UnavailableMember(status *api.GroupStatus) *api.Member {
 	if status.Excluded != nil {
 		return status.Excluded
 	}
-	if status.Confirming == nil {
-		return nil
-	}
-	if a := status.Pending; a != nil && a.ID != "" && !a.Issued && (a.Kind == Drain || a.Kind == Pause) {
+	a := status.Pending
+	if status.Confirming != nil && a != nil && a.ID != "" && (a.Kind == Drain || a.Kind == Pause || a.Kind == ScaleDown) {
 		return &status.Confirming.Member
 	}
-	if status.Reservation == nil || status.Reservation.ID == "" || status.Reservation.Releasing {
-		return nil
-	}
-	if status.Pending == nil {
-		return &status.Confirming.Member
-	}
-	if status.Reservation.LeaseUID == "" {
-		return nil
-	}
-	switch status.Pending.Kind {
-	case Drain, Pause, ScaleDown:
-		return &status.Confirming.Member
-	default:
-		return nil
-	}
+	return nil
 }
 
 // A persisted drain binds the original terminal member. A replacement held
@@ -480,12 +436,11 @@ func effective(status *api.GroupStatus, snap *Snapshot) *Snapshot {
 	return &view
 }
 
-// A second loss after growth can reuse the held repair slot. A provisional
+// After growth, keep the claim until the group can serve again. A provisional
 // route must first be withdrawn and all gates proved closed again.
 func verifyFault(status *api.GroupStatus, obs *Observation, cfg *Config) Decision {
-	req := status.Reservation
 	if status.Pending.Kind != Verify || status.Excluded != nil || status.LastCommandID == "" ||
-		req == nil || req.LeaseUID == "" || req.Releasing || status.Pending.Issued {
+		status.GrowthClaim != api.GrowthAdmitted || status.Pending.Issued {
 		return hold("VerificationBlocked")
 	}
 	peers, lost, reason := split(obs.Snapshot, status.Admitted)
