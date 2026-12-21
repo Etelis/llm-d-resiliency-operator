@@ -67,6 +67,8 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: status.podIP
+              - name: IRO_NIXL_REBUILD_ON_REJOIN
+                value: "1"
               - name: IRO_STATE_DIR
                 value: /work
               - name: IRO_ENGINE_KEY_FILE

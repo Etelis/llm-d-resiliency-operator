@@ -13,6 +13,7 @@ tar -xzf vllm-src.tgz --strip-components=1
 patch --batch --forward --fuzz=0 -p1 < fault-tolerance.patch
 mv vllm "$dest/"
 cp tests/v1/fault_tolerance/test_engine_core_sentinel.py "$dest/"
+cp tests/distributed/test_elastic_ep_executor.py "$dest/"
 python3 -m zipfile -e urllib3.whl "$dest"
 python3 -m zipfile -e meteorjson.whl "$dest"
 python3 -I - "$dest" <<'PY'
