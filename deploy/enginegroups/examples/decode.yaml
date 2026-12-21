@@ -41,19 +41,29 @@ spec:
               - "64"
               - --eplb-config.use_async
               - "false"
+              - --eplb-config.communicator
+              - pynccl
+              - --all2all-timeout-seconds
+              - "30"
+              - --cpu-distributed-timeout-seconds
+              - "60"
               - --disable-nccl-for-dp-synchronization
               - --no-async-scheduling
               - --enforce-eager
               - --max-model-len
               - "2048"
               - --fault-tolerance-config
-              - '{"engine_recovery_timeout_sec":600}'
+              - '{"engine_recovery_timeout_sec":600,"request_failure_policy":"fail"}'
             env:
               - name: POD_UID
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
               - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: VLLM_HOST_IP
                 valueFrom:
                   fieldRef:
                     fieldPath: status.podIP
@@ -67,6 +77,8 @@ spec:
               limits:
                 nvidia.com/gpu: 1
             volumeMounts:
+              - name: shm
+                mountPath: /dev/shm
               - name: launcher
                 mountPath: /iro
                 readOnly: true
@@ -91,6 +103,8 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: NVIDIA_VISIBLE_DEVICES
+                value: void
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -112,6 +126,10 @@ spec:
                 mountPath: /auth/engine
                 readOnly: true
         volumes:
+          - name: shm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 6Gi
           - name: launcher
             configMap:
               name: iro-launcher

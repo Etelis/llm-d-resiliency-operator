@@ -60,9 +60,8 @@ The [decode example](examples/decode.yaml) is a standalone template with two fou
 It requests eight GPUs in total. The live overlay deploys the manager and launcher ConfigMap only.
 Provision the following before enrolling the example.
 
-- Supply `vllm-ft:local` with the experimental [FT and elastic EP API](https://github.com/vllm-project/vllm/pull/68379).
-  The adapter targets revision `aa67be384eec42f1b5eaa43d504bb9b3b8c7ad72`. The image must support the example
-  model and transport. Configure model storage, shared memory and interconnects for the cluster.
+- Build the [experimental vLLM image](vllm/README.md) for the example. Configure model storage, shared
+  memory and interconnects for the cluster. Each rank needs a usable transport to every other rank.
 - Create three distinct Secrets, each with a `token` key. `iro-engine-key` authenticates private engine calls,
   `iro-launcher-key` authenticates launch requests, and `iro-router-key` authenticates gateway probes.
   Use a trusted namespace. Administrators control enrollment, EngineGroup writes, Pod labels and Secret mounts.
@@ -70,7 +69,9 @@ Provision the following before enrolling the example.
   The example assumes enforced TCP port ranges, private Pod networking and one trust domain.
   Traffic inside the example uses HTTP. Provide transport protection in the serving environment.
   Keep ports 8000 and 9256 private. The proxy uses its own engine credential on port 8200.
-  Only authenticated gateway traffic and the operator should reach it.
+  Only authenticated gateway traffic, kubelet probes and the operator should reach it.
+  The gate's `/iro/ready` requires a current open route and a healthy local rank with no unresolved command.
+  Use it for readiness only. A parked rank can return 200 on `/health`.
 - Provide the gateway at `http://iro-gateway:8080` or override `--recovery-router`. Mark trusted gateway
   and picker Pods with `iro.llm-d.ai/gateway: "true"`. Configure the InferencePool to use only port 8200 and
   respect `llm-d.ai/active-ports`. The picker must restrict the probe to the requested eligible endpoint
@@ -115,15 +116,20 @@ a worker. A per-set Lease serializes admission to the repair budget across leade
 | Grow | A new standby appears. IRO reserves another slot and drains again. Survivors accept one scale-up ID before launch |
 | Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
 
-Recovery can interrupt requests during each drain. The group serves at reduced capacity while LWS replaces
-the worker. Leader loss, multiple terminal members, changed identities and unproven command outcomes block
-automatic action. A lost command acknowledgment requires evidence from the original participants.
-IRO does not reset a whole group automatically. Inspect `status.reason`, `pendingAction` and the conditions
+Each drain interrupts new admissions to that group. The group serves at reduced capacity while LWS replaces
+the worker. Growth closes the route again while the new process starts. Keep another independently routable
+replica for continuity. In-flight requests can fail before the fault is detected. Check stream errors and the
+finish reason even when HTTP headers report success.
+
+After confirmed leader loss or a second terminal loss, IRO withdraws the admitted route and blocks the
+group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
+partway through a drain. A closed route alone cannot authorize a resize. Changed identities and unproven
+command outcomes block automatic repair. Inspect `status.reason`, `pendingAction` and the conditions
 before intervening. Retain the checkpoint and its Lease while any disputed participant can still be active.
 
 Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
 Keep the action timeout above the route projection and drain times. Changes revalidate pending work.
-Invalid or missing settings suspend forward actions. A provisional offer may still be withdrawn.
+Invalid or missing settings suspend forward actions. A recorded withdrawal can still close the matching route.
 Keep the live Role in place until any withdrawal finishes. Applying the base alone does not remove live RBAC.
 
 ## Local checks

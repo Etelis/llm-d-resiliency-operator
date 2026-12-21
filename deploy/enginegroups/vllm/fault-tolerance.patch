@@ -1,0 +1,409 @@
+--- a/vllm/v1/fault_tolerance/engine_core_sentinel.py
++++ b/vllm/v1/fault_tolerance/engine_core_sentinel.py
+@@ -4,6 +4,7 @@
+
+ import threading
+ import time
++from collections import defaultdict
+ from collections.abc import Callable
+ from datetime import timedelta
+ from typing import TYPE_CHECKING, cast
+@@ -15,6 +16,7 @@
+ from torch.distributed.distributed_c10d import Backend, _get_default_timeout
+
+ from vllm.distributed import stateless_destroy_torch_distributed_process_group
++from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+ from vllm.distributed.utils import (
+     create_tcp_store,
+     enter_steady_state,
+@@ -22,6 +24,7 @@
+     set_gloo_backend_timeout,
+ )
+ from vllm.logger import init_logger
++from vllm.outputs import RequestError
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.core.sched.scheduler import Scheduler
+@@ -30,6 +33,7 @@
+     EngineCoreOutputs,
+     EngineCoreRequestType,
+     EngineStatusType,
++    FinishReason,
+     UtilityOutput,
+ )
+ from vllm.v1.fault_tolerance.utils import (
+@@ -44,6 +48,7 @@
+
+ if TYPE_CHECKING:
+     from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
++    from vllm.v1.request import Request
+
+ logger = init_logger(__name__)
+
+@@ -152,6 +157,71 @@
+             (client_idx, EngineCoreOutputs(utility_output=uo))
+         )
+
++    def _publish_scheduler_stats(self) -> None:
++        # The faulted loop parks before its next step can refresh the gauges.
++        try:
++            if (stats := self.engine.scheduler.make_stats()) is not None:
++                self.engine.output_queue.put_nowait(
++                    (0, EngineCoreOutputs(scheduler_stats=stats))
++                )
++        except Exception:
++            logger.exception("[FT] Failed to report scheduler statistics")
++
++    def _fail_requests(self, requests: list["Request"]) -> None:
++        # Keep the scheduler's cancellation cleanup, but surface a generation
++        # error to clients. A partial response must not invite a replay.
++        engine = self.engine
++        if engine.vllm_config.aux_output_config.enabled:
++            requests = send_listed_abort_outputs(requests, engine.output_queue)
++        by_client = defaultdict[tuple[int, bool], list[str]](list)
++        for req in requests:
++            retryable = req.num_output_tokens == 0 and not req.resumable
++            by_client[req.client_index, retryable].append(req.request_id)
++        for (idx, retryable), ids in by_client.items():
++            error = RequestError(
++                code="engine_faulted",
++                message="Engine fault interrupted generation.",
++                retryable=retryable,
++            )
++            engine._send_finish_outputs_to_client(ids, idx, FinishReason.ERROR, error)
++
++    def enqueue_add(self, request: tuple["Request", int]) -> None:
++        """Serialize fail-policy admission with the final input drain."""
++        req, _ = request
++        with self._status_lock:
++            if (
++                self.status_type == EngineStatusType.HEALTHY
++                or req.abort_immediately
++                or self.parallel_config.fault_tolerance_config.request_failure_policy
++                != "fail"
++            ):
++                self.engine.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
++                return
++            if req.kv_transfer_params:
++                req.abort_immediately = True
++                self.engine.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
++        self._fail_requests([req])
++
++    def _fail_pending_adds(self, aborted: list["Request"]) -> None:
++        # Run on the core thread after admission closes. Preserve control
++        # messages and remote KV cleanup markers in their original order.
++        engine = self.engine
++        pending = engine._deferred_inputs
++        queue = engine.input_queue
++        pending.extend(queue.get_nowait() for _ in range(queue.qsize()))
++        failed = {(req.client_index, req.request_id): req for req in aborted}
++        for _ in range(len(pending)):
++            kind, data = pending.popleft()
++            if kind == EngineCoreRequestType.ADD:
++                req, _ = data
++                if not req.abort_immediately:
++                    failed.setdefault((req.client_index, req.request_id), req)
++                    if not req.kv_transfer_params:
++                        continue
++                    req.abort_immediately = True
++            pending.append((kind, data))
++        self._fail_requests(list(failed.values()))
++
+     def on_fault(self, exc: Exception):
+         """Called by the wrapper when the busy loop raises an exception."""
+         self.resumed.clear()
+@@ -162,6 +232,16 @@
+         engine = self.engine
+         scheduler = cast(Scheduler, engine.scheduler)
+         ft_config = self.parallel_config.fault_tolerance_config
++        # Fence admission before cleanup and reject commands until it completes.
++        with self._status_lock:
++            if self.status_type == EngineStatusType.DEAD or getattr(
++                engine.model_executor, "is_failed", False
++            ):
++                self.status_type = EngineStatusType.DEAD
++            else:
++                self.status_type = EngineStatusType.DIAGNOSING
++            self._push_status()
++
+         # Evict the KV blocks that the failed step may have partially written.
+         self._clear_contaminated_blocks()
+
+@@ -177,17 +257,9 @@
+                 request.num_stale_output_tokens = 0
+         else:
+             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+-            engine._send_abort_outputs(aborted)
+-
+-        with self._status_lock:
+-            if self.status_type == EngineStatusType.DEAD or getattr(
+-                engine.model_executor, "is_failed", False
+-            ):
+-                self.status_type = EngineStatusType.DEAD
+-            else:
+-                # Push DIAGNOSING first. Commands are rejected until UNHEALTHY.
+-                self.status_type = EngineStatusType.DIAGNOSING
+-                self._push_status()
++            self._fail_pending_adds(aborted)
++        self._publish_scheduler_stats()
++
+         mask = None
+         if self.status_type == EngineStatusType.DIAGNOSING and not isinstance(
+             exc, FaultTolerancePause
+@@ -369,6 +441,7 @@
+                 None, RequestStatus.FINISHED_ABORTED
+             )
+             self.engine._send_abort_outputs(aborted)
++            self._publish_scheduler_stats()
+         self._recover_and_vote(ft_request, terminal=False)
+         return self._mark_healthy(ft_request)
+
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -2404,7 +2404,13 @@
+                             self.aborts_queue.put_nowait(request)
+
+                     # Push to input queue for core busy loop.
+-                    self.input_queue.put_nowait((request_type, request))
++                    if (
++                        request_type == EngineCoreRequestType.ADD
++                        and self.enable_fault_tolerance
++                    ):
++                        self.ft_sentinel.enqueue_add(request)
++                    else:
++                        self.input_queue.put_nowait((request_type, request))
+
+     def process_output_sockets(
+         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
+--- a/tests/v1/fault_tolerance/test_engine_core_sentinel.py
++++ b/tests/v1/fault_tolerance/test_engine_core_sentinel.py
+@@ -4,11 +4,14 @@
+
+ from collections import deque
+ from concurrent.futures import Future
++from queue import Queue
+ from types import SimpleNamespace
+ from unittest.mock import MagicMock
+
+ from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
+ from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.engine import EngineCoreRequestType as Message
++from vllm.v1.engine import EngineStatusType, FinishReason
+ from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
+ from vllm.v1.outputs import ModelRunnerOutput
+
+@@ -99,3 +102,214 @@
+
+     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
+     kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
++
++
++def _request_sentinel(policy="fail"):
++    engine = MagicMock(engine_index=1)
++    engine.model_executor.is_failed = False
++    engine.vllm_config.aux_output_config.enabled = False
++    engine.scheduler.finish_requests.return_value = []
++    parallel = MagicMock(data_parallel_size=2)
++    parallel.fault_tolerance_config.request_failure_policy = policy
++    sentinel = EngineCoreSentinel(engine, parallel)
++    sentinel._clear_contaminated_blocks = MagicMock()
++    sentinel._query_mask = MagicMock(return_value=[0, 1])
++    engine.input_queue = Queue()
++    engine._deferred_inputs = deque()
++    engine.scheduler.running = []
++    engine.scheduler.requests = {}
++    return sentinel, engine
++
++
++def test_abort_publishes_final_scheduler_stats_before_parking():
++    sentinel, engine = _request_sentinel()
++    scheduler = engine.scheduler
++    aborted = [_add("request")[0]]
++    scheduler.finish_requests.return_value = aborted
++    stats = MagicMock(num_running_reqs=0, num_waiting_reqs=0)
++
++    def after_abort():
++        assert _errors(engine) == [("request", 0, True)]
++        return stats
++
++    scheduler.make_stats.side_effect = after_abort
++    sentinel.on_fault(RuntimeError("lost worker"))
++
++    outputs = [c.args[0] for c in engine.output_queue.put_nowait.call_args_list]
++    assert [
++        (idx, out.scheduler_stats) for idx, out in outputs if out.scheduler_stats
++    ] == [(0, stats)]
++    assert outputs[-1][1].utility_output.result.result["status"] == "unhealthy"
++
++
++def test_stats_failure_preserves_fault_notification():
++    for stats in (None, RuntimeError("stats failed")):
++        sentinel, engine = _request_sentinel()
++        engine.scheduler.make_stats.return_value = None
++        engine.scheduler.make_stats.side_effect = stats
++        sentinel.on_fault(RuntimeError("lost worker"))
++        outputs = [c.args[0][1] for c in engine.output_queue.put_nowait.call_args_list]
++        assert all(out.scheduler_stats is None for out in outputs)
++        assert outputs[-1].utility_output.result.result["status"] == "unhealthy"
++
++
++def test_recompute_publishes_waiting_requests():
++    sentinel, engine = _request_sentinel("recompute")
++    stats = MagicMock(num_running_reqs=0, num_waiting_reqs=1)
++    engine.scheduler.make_stats.return_value = stats
++    sentinel.on_fault(RuntimeError("lost worker"))
++    first = next(
++        c.args[0][1]
++        for c in engine.output_queue.put_nowait.call_args_list
++        if c.args[0][1].scheduler_stats is not None
++    )
++    assert first.scheduler_stats is stats
++    engine._send_finish_outputs_to_client.assert_not_called()
++
++
++def _add(name, idx=0):
++    return SimpleNamespace(
++        request_id=name,
++        client_index=idx,
++        num_output_tokens=0,
++        aux_objects=None,
++        kv_transfer_params=None,
++        abort_immediately=False,
++        resumable=False,
++    ), 0
++
++
++def _errors(engine):
++    errors = []
++    for c in engine._send_finish_outputs_to_client.call_args_list:
++        ids, idx, reason, error = c.args
++        assert reason == FinishReason.ERROR and error.code == "engine_faulted"
++        errors.extend((key, idx, error.retryable) for key in ids)
++    engine._send_abort_outputs_to_client.assert_not_called()
++    return sorted(errors)
++
++
++def test_fail_policy_aborts_pending_and_late_requests():
++    sentinel, engine = _request_sentinel()
++    deferred = (Message.ABORT, ["older"])
++    control = (Message.WAKEUP, None)
++    engine._deferred_inputs.extend([(Message.ADD, _add("old")), deferred])
++    engine.input_queue.put_nowait((Message.ADD, _add("queued", 1)))
++    engine.input_queue.put_nowait(control)
++    sentinel.on_fault(RuntimeError("lost worker"))
++    sentinel.enqueue_add(_add("late", 2))
++
++    assert _errors(engine) == [("late", 2, True), ("old", 0, True), ("queued", 1, True)]
++    assert list(engine._deferred_inputs) == [deferred, control]
++    assert engine.input_queue.empty()
++    sentinel.status_type = EngineStatusType.HEALTHY
++    sentinel.enqueue_add(_add("new"))
++    assert engine.input_queue.get_nowait() == (Message.ADD, _add("new"))
++
++
++def test_recompute_preserves_queued_inputs():
++    sentinel, engine = _request_sentinel("recompute")
++    engine.input_queue.put_nowait((Message.ADD, _add("queued")))
++    sentinel.on_fault(RuntimeError("lost worker"))
++    sentinel.enqueue_add(_add("late"))
++    assert engine.input_queue.get_nowait() == (Message.ADD, _add("queued"))
++    assert engine.input_queue.get_nowait() == (Message.ADD, _add("late"))
++    engine._send_finish_outputs_to_client.assert_not_called()
++
++
++def test_cleanup_failure_keeps_admission_closed():
++    import pytest
++
++    sentinel, engine = _request_sentinel()
++    engine.scheduler.finish_requests.side_effect = RuntimeError("cleanup failed")
++    with pytest.raises(RuntimeError, match="cleanup failed"):
++        sentinel.on_fault(RuntimeError("lost worker"))
++    assert sentinel.status_type == EngineStatusType.DIAGNOSING
++    sentinel.enqueue_add(_add("late"))
++    assert _errors(engine) == [("late", 0, True)]
++    assert engine.input_queue.empty()
++
++
++def test_add_racing_fault_is_aborted_once():
++    import threading
++
++    sentinel, engine = _request_sentinel()
++    started = threading.Event()
++    release = threading.Event()
++    put = engine.input_queue.put_nowait
++
++    def send(item):
++        started.set()
++        assert release.wait(5)
++        put(item)
++
++    engine.input_queue.put_nowait = send
++    producer = threading.Thread(target=sentinel.enqueue_add, args=(_add("racing"),))
++    producer.start()
++    assert started.wait(5)
++    fault = threading.Thread(target=sentinel.on_fault, args=(RuntimeError("lost"),))
++    fault.start()
++    release.set()
++    producer.join(5)
++    fault.join(5)
++    assert not producer.is_alive() and not fault.is_alive()
++    assert engine.input_queue.empty()
++    assert sentinel.status_type == EngineStatusType.UNHEALTHY
++    assert _errors(engine) == [("racing", 0, True)]
++
++
++def test_fault_response_preserves_clients_and_partial_output():
++    sentinel, engine = _request_sentinel()
++    partial, _ = _add("partial", 1)
++    partial.num_output_tokens = 1
++    engine.scheduler.finish_requests.return_value = [
++        _add("fresh", 1)[0],
++        partial,
++        _add("another", 2)[0],
++    ]
++    engine.input_queue.put_nowait((Message.ADD, _add("partial", 1)))
++    sentinel.on_fault(RuntimeError("lost"))
++    assert _errors(engine) == [
++        ("another", 2, True),
++        ("fresh", 1, True),
++        ("partial", 1, False),
++    ]
++
++
++def test_fault_keeps_kv_cleanup_markers_and_control_order():
++    sentinel, engine = _request_sentinel()
++    mark = _add("cleanup")
++    mark[0].abort_immediately = True
++    transfer = _add("kv")
++    transfer[0].kv_transfer_params = {"do_remote_prefill": True}
++    late = _add("late")
++    late[0].kv_transfer_params = {"do_remote_prefill": True}
++    control = (Message.WAKEUP, None)
++    engine.input_queue.put_nowait((Message.ADD, mark))
++    engine.input_queue.put_nowait(control)
++    engine.input_queue.put_nowait((Message.ADD, transfer))
++    sentinel.on_fault(RuntimeError("lost"))
++    sentinel.enqueue_add(late)
++    assert _errors(engine) == [("kv", 0, True), ("late", 0, True)]
++    assert list(engine._deferred_inputs) == [
++        (Message.ADD, mark),
++        control,
++        (Message.ADD, transfer),
++    ]
++    assert transfer[0].abort_immediately and late[0].abort_immediately
++    assert engine.input_queue.get_nowait() == (Message.ADD, late)
++    sentinel.enqueue_add(mark)
++    assert engine.input_queue.get_nowait() == (Message.ADD, mark)
++    assert len(_errors(engine)) == 2
++
++
++def test_listed_aux_output_keeps_its_cleanup_path():
++    sentinel, engine = _request_sentinel()
++    engine.vllm_config.aux_output_config.enabled = True
++    listed = _add("listed")[0]
++    listed.aux_objects = []
++    engine.scheduler.finish_requests.return_value = [listed, _add("regular")[0]]
++    sentinel.on_fault(RuntimeError("lost"))
++    assert _errors(engine) == [("regular", 0, True)]
++    rows = [c.args[0][1] for c in engine.output_queue.put_nowait.call_args_list]
++    assert [o.request_id for row in rows for o in row.outputs] == ["listed"]
