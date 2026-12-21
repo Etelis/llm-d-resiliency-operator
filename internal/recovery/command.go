@@ -169,6 +169,12 @@ func resize(action *api.Action, snap *Snapshot, peers []api.Member, joined bool,
 	if !slices.Equal(done, action.Completed) {
 		return Decision{Step: Record, Completed: done}
 	}
+	if len(done) == len(peers) && joined {
+		if !now.Before(action.Deadline.Time) {
+			return hold("UnhealthyAfterResize")
+		}
+		return Decision{Step: Wait, Reason: "AwaitingHealthyMembers"}
+	}
 	if allAccepted && action.Kind == ScaleUp && now.Before(action.Deadline.Time) {
 		for _, m := range action.Target {
 			if snap.Samples[m.Slot].State == Standby {

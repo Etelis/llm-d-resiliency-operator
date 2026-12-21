@@ -133,6 +133,13 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	original := obs.Snapshot
 	snap := effective(status, original)
 	obs.Snapshot = snap
+	reason := terminalLoss(status, snap)
+	confirmedLoss := reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow))
+	// Closing our exact offer only needs proof of the terminal losses.
+	// An unrelated peer may be unreachable. Repairs still need the full roster.
+	if confirmedLoss && canWithdraw(status) {
+		return Decision{Step: Withdraw, Reason: reason}
+	}
 	if !snap.valid(status) {
 		return hold("UnprovenMembership")
 	}
@@ -157,14 +164,8 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if !snap.matches(status.Admitted) || status.Admitted[0].Slot != 0 {
 		return hold("MemberChanged")
 	}
-	reason := terminalLoss(status, snap)
-	if reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow)) {
-		if canWithdraw(status) {
-			return Decision{Step: Withdraw, Reason: reason}
-		}
-		if canStop(status) {
-			return Decision{Step: StopRepair, Reason: reason}
-		}
+	if confirmedLoss && canStop(status) {
+		return Decision{Step: StopRepair, Reason: reason}
 	}
 	if status.Pending != nil {
 		return progress(status, &obs, cfg, now)
@@ -206,7 +207,7 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 func canStop(status *api.GroupStatus) bool {
 	a := status.Pending
 	return status.RouteID == "" && status.DrainID != "" && a != nil && a.ID != "" &&
-		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp))
+		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp || a.Kind == Verify))
 }
 
 func canWithdraw(status *api.GroupStatus) bool {
@@ -217,12 +218,17 @@ func canWithdraw(status *api.GroupStatus) bool {
 
 // The current membership cannot shrink past a lost leader or a second loss.
 func terminalLoss(status *api.GroupStatus, snap *Snapshot) string {
-	if !snap.matches(status.Admitted, Serving, Waiting, Paused, Diagnosing, Terminal) {
+	if snap == nil || len(snap.Samples) != snap.Expected || len(status.Admitted) == 0 || status.Admitted[0].Slot != 0 {
 		return ""
 	}
 	lost := status.Excluded != nil
-	for _, member := range status.Admitted {
-		if snap.Samples[member.Slot].State != Terminal {
+	for i, member := range status.Admitted {
+		if member.Slot < 0 || int(member.Slot) >= snap.Expected || i > 0 && status.Admitted[i-1].Slot >= member.Slot {
+			return ""
+		}
+		sample := &snap.Samples[member.Slot]
+		if sample.State != Terminal || !sample.LayoutVerified || sample.Member != member ||
+			member.Pod.UID == "" || member.ContainerID == "" || member.Instance == "" {
 			continue
 		}
 		if member.Slot == 0 {

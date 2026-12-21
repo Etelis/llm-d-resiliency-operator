@@ -114,7 +114,7 @@ A replica serving at reduced capacity keeps serving until it has a permit to gro
 | Confirm | The same terminal worker remains visible across the confirmation window |
 | Drain | Gates acknowledge the close, in-flight requests reach zero and survivor engine gauges report idle |
 | Pause | Each survivor acknowledges pause or finishes fault cleanup. A conflicting diagnosis blocks the command |
-| Shrink | All survivors report completion for the same resize ID |
+| Shrink | All survivors report completion for the same resize ID and return to serving |
 | Serve on three | Direct and pinned eight-token completions verify each survivor. `Available=True` and `FullCapacity=False` |
 | Replace | The reduced route is verified again before deleting the original worker by UID and resource version |
 | Grow | A new standby appears. IRO reserves another slot and drains again. Survivors accept one scale-up ID before launch |
@@ -127,9 +127,13 @@ finish reason even when HTTP headers report success.
 
 After confirmed leader loss or a second terminal loss, IRO withdraws the admitted route and blocks the
 group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
-partway through a drain. A closed route alone cannot authorize a resize. Changed identities and unproven
+partway through a drain. An unreachable peer cannot veto a close when the exact terminal members
+are independently confirmed. A closed route alone cannot authorize a resize. Changed identities and unproven
 command outcomes block automatic repair. Inspect `status.reason`, `pendingAction` and the conditions
-before intervening. A second confirmed loss before resize releases the permit and keeps the group closed.
+before intervening. A second confirmed loss before resize or during verification releases the permit
+and keeps the group closed. If the resize receipts are complete but peers have yet to recover,
+the reason is `AwaitingHealthyMembers`. After the deadline it becomes `UnhealthyAfterResize` and
+the controller continues checking for recovery without replaying the command.
 An issued resize with an unknown outcome retains its checkpoint and permit until the outcome is known
 or the original participants have been removed.
 

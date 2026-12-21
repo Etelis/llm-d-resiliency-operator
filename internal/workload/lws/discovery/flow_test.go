@@ -1025,3 +1025,39 @@ func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
 		run.until("AllMembersServing")
 	})
 }
+
+func TestSecondLossDuringServiceCheck(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{r.Verify, r.Resume} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				run.until("AllMembersServing")
+				run.fail()
+				before := run.until(stage)
+				calls := len(run.calls)
+				if before.Status.LastCommandID == "" || before.Status.Excluded == nil || before.Status.Reservation == nil {
+					t.Fatal("expected a committed shrink with a held permit")
+				}
+				run.state[1], run.since = "dead", time.Now()
+				if stage == r.Resume {
+					run.until("OfferWithdrawn")
+				}
+				run.until("MultipleFailures")
+				after := run.tick()
+				if after.Status.Pending != nil || after.Status.Reservation != nil || after.Status.RouteID != "" ||
+					after.Status.DrainID == "" || after.Status.LastCommandID != before.Status.LastCommandID || len(run.calls) != calls {
+					t.Fatal("second loss during verification retained a permit or attempted a repair")
+				}
+				for _, member := range after.Status.Admitted {
+					pod := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[member.Slot]), pod))
+					if pod.Annotations[d.Ports] != "" || !gate.ClosedFor(pod.Annotations[d.GateID], after.UID, pod.UID) {
+						t.Fatal("left a provisional route open")
+					}
+				}
+			})
+		})
+	}
+}
