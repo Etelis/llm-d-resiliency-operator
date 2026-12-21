@@ -52,6 +52,12 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.DrainID = id
 		status.Admitted = slices.Clone(decision.Target)
 		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+	case StopRepair:
+		if !canStop(status) {
+			return ErrCheckpoint
+		}
+		status.Pending, status.Confirming = nil, nil
+		Release(status)
 	case Withdraw:
 		if !canWithdraw(status) || len(status.Admitted) == 0 {
 			return ErrCheckpoint

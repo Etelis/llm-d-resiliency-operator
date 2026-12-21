@@ -598,7 +598,7 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		syncGroups(t, binder, set)
 		held := run.tick()
 		if held.DeletionTimestamp != nil || held.Status.Reason != "TopologyUnavailable" || held.Status.Pending == nil ||
-			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Reservation == nil {
+			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Confirming == nil {
 			t.Fatal("checkpoint lost on opt-out")
 		}
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
@@ -892,4 +892,136 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBlockedRepairClosesBeforeAdmission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		initial := run.until("AllMembersServing")
+		ctx := t.Context()
+		release := run.occupy(initial)
+		run.fail()
+		held := run.until("RepairBudgetExhausted")
+		if held.Status.RouteID != "" || held.Status.DrainID == "" || held.Status.Pending == nil ||
+			held.Status.Pending.Issued || len(run.calls) != 0 {
+			t.Fatal("confirmed worker failure remained routed or issued a command")
+		}
+		for _, p := range run.pods {
+			current := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(p), current))
+			if current.Annotations[d.Ports] != "" ||
+				current.Annotations[d.GateID] != gate.Stamp(initial.UID, held.Status.DrainID, p.UID, false) {
+				t.Fatal("waiting replica retained a route", p.Name)
+			}
+		}
+		for range 4 {
+			run.tick()
+		}
+		if len(run.calls) != 0 {
+			t.Fatal("dispatched without a permit")
+		}
+		release()
+		resumed := run.until("ServiceVerified")
+		if len(resumed.Status.Admitted) != 3 || len(run.calls) != 6 {
+			t.Fatal("waiting replica could not resume")
+		}
+	})
+}
+
+func TestSecondLossDuringPause(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"RequestRepairSlot", r.Pause, "CommandIssued", r.ScaleDown} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				run.until("AllMembersServing")
+				run.fail()
+				before := run.until(stage)
+				n := len(run.calls)
+				run.state[1], run.since = "dead", time.Now()
+				run.until("MultipleFailures")
+				after := run.tick()
+				if after.Status.Reservation != nil || after.Status.Pending != nil || after.Status.RouteID != "" ||
+					after.Status.DrainID == "" || after.Status.DrainID != before.Status.DrainID || len(run.calls) != n {
+					t.Fatal("failed to release a drained group before resize", after.Status)
+				}
+				run.state[1], run.state[3] = "healthy", "healthy"
+				for range 4 {
+					g := run.tick()
+					if g.Status.RouteID != "" || g.Status.Pending != nil || len(run.calls) != n {
+						t.Fatal("reopened revoked replica")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAmbiguousResizeKeepsPermit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		run.until(r.ScaleDown)
+		run.inhibit = true
+		issued := run.tick()
+		if !issued.Status.Pending.Issued || issued.Status.Pending.Kind != r.ScaleDown {
+			t.Fatal("expected an issued shrink")
+		}
+		n := len(run.calls)
+		run.state[1], run.since = "dead", time.Now()
+		time.Sleep(2 * time.Minute)
+		for range 4 {
+			held := run.tick()
+			if held.Status.Pending == nil || held.Status.Pending.ID != issued.Status.Pending.ID || !held.Status.Pending.Issued ||
+				held.Status.RouteID != "" || len(run.calls) != n || run.rec.Budget.Check(t.Context(), held) != nil {
+				t.Fatal("forgot ambiguous shrink")
+			}
+		}
+	})
+}
+
+func (run *flow) occupy(initial *api.EngineGroup) func() {
+	t := run.t
+	t.Helper()
+	ctx := t.Context()
+	view, err := run.rec.Source.Inspect(ctx, initial)
+	must(t, err)
+	other := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: initial.Namespace}, Spec: initial.Spec}
+	must(t, run.rec.Client.Create(ctx, other))
+	other.Status.Reservation = &api.Reservation{ID: "first"}
+	must(t, run.rec.Client.Status().Update(ctx, other))
+	id, err := run.rec.Budget.Claim(ctx, other, &view.Owner, 1)
+	must(t, err)
+	other.Status.Reservation.LeaseUID = id
+	must(t, run.rec.Client.Status().Update(ctx, other))
+	_, err = run.rec.Budget.Claim(ctx, other, &view.Owner, 1)
+	must(t, err)
+	return func() {
+		r.Release(&other.Status)
+		must(t, run.rec.Client.Status().Update(ctx, other))
+		must(t, run.rec.Budget.Release(ctx, other))
+	}
+}
+
+func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		serving := run.until("ReplacingWorker")
+		release := run.occupy(serving)
+		run.addStandby("ready")
+		held := run.until("RepairBudgetExhausted")
+		if held.Status.RouteID == "" || held.Status.RouteID != serving.Status.RouteID || held.Status.DrainID != "" ||
+			!meta.IsStatusConditionTrue(held.Status.Conditions, "Available") || len(run.calls) != 6 {
+			t.Fatal("interrupted service before growth admission", held.Status)
+		}
+		release()
+		run.until("AllMembersServing")
+	})
 }

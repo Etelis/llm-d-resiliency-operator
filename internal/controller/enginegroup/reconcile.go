@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/events"
@@ -180,6 +181,14 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
 	phase, reason, delay := "Recovering", decision.Step, cfg.ProgressInterval
+	if decision.Step == r.Execute || decision.Step == r.Commit {
+		if err := rec.armPause(ctx, group, &topology.Owner, cfg); err != nil {
+			if errors.Is(err, repairbudget.ErrLost) {
+				return rec.hold(ctx, group, before, "ReservationLost")
+			}
+			return ctrl.Result{}, err
+		}
+	}
 	switch decision.Step {
 	case r.Execute, r.Launch:
 		return rec.execute(ctx, group, before, cfg, topology, decision.Step)
@@ -198,6 +207,8 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		reason = decision.Reason
 	case r.Confirm:
 		phase, reason = "Confirming", decision.Reason
+	case r.StopRepair:
+		phase, reason = "Blocked", decision.Reason
 	case r.Reserve, r.Drain:
 		if status.Reservation != nil {
 			uid, err := rec.Budget.Claim(ctx, group, &topology.Owner, cfg.MaxRepairsPerSet)
@@ -211,7 +222,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 			}
 			status.Reservation.LeaseUID = uid
 		}
-		if decision.Step == r.Drain {
+		if decision.Step == r.Drain && (status.Excluded != nil || status.Reservation != nil) {
 			if err := rec.Budget.Check(ctx, group); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -225,4 +236,17 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	}
 	summarize(group, obs.Snapshot, true)
 	return rec.save(ctx, group, before, phase, reason, delay)
+}
+
+// Claim first records an unarmed entry. Arm it only after the group has
+// persisted the Lease UID, even if all survivors already parked themselves.
+func (rec *Reconciler) armPause(ctx context.Context, group *api.EngineGroup, owner *metav1.OwnerReference, cfg *r.Config) error {
+	a := group.Status.Pending
+	if a == nil || a.Kind != r.Pause || a.Issued {
+		return nil
+	}
+	if _, err := rec.Budget.Claim(ctx, group, owner, cfg.MaxRepairsPerSet); err != nil {
+		return err
+	}
+	return rec.Budget.Check(ctx, group)
 }

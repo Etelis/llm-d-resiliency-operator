@@ -47,7 +47,7 @@ func TestConfirmDistinctSamples(t *testing.T) {
 		t.Fatal("timer certified old sample", got)
 	}
 	obs.Started = obs.Started.Add(3 * time.Second)
-	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Reserve {
+	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Drain {
 		t.Fatal(got)
 	}
 	obs.Since = obs.Started
@@ -178,10 +178,14 @@ func TestInPlaceRecovery(t *testing.T) {
 				}
 			}
 			next(r.Confirm)
-			next(r.Reserve)
-			status.Reservation.LeaseUID = "lease-one"
 			next(r.Drain)
 			next(r.Execute)
+			if status.RouteID != "" || status.DrainID == "" || status.Reservation != nil {
+				t.Fatal("failed group waited for admission before closing")
+			}
+			next(r.Reserve)
+			next(r.Reserve)
+			status.Reservation.LeaseUID = "lease-one"
 			samples[1].State = r.Waiting
 			next(r.Retarget)
 			next(r.Execute)
