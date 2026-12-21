@@ -6,12 +6,13 @@ This Linux amd64 profile combines the Python source from
 with native extensions from the pinned 0.35.0 image. [The build](Dockerfile) checks the source
 and wheel hashes. Requalify the Python and native interfaces together before changing any pin.
 
-From the repository root, build the image and run the fault-handler tests.
+From the repository root, build the image and run the fault-handler and elastic EP tests.
 
 ```sh
 docker build --platform linux/amd64 -t vllm-ft:local deploy/enginegroups/vllm
 docker run --rm --entrypoint python3 -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 vllm-ft:local \
-  -m pytest -q -p no:cacheprovider /opt/iro-ft/test_engine_core_sentinel.py
+  -m pytest -q -p no:cacheprovider /opt/iro-ft/test_engine_core_sentinel.py \
+  /opt/iro-ft/test_elastic_ep_executor.py
 ```
 
 [The downstream patch](fault-tolerance.patch) applies to that source revision. It closes request
@@ -30,3 +31,19 @@ The example uses NIXL EP for expert dispatch and PyNCCL for expert transfers. Co
 fabric and memory-lock limit for the actual devices assigned to each Pod. Confirm peer
 connectivity in both directions. A replacement must have the same connectivity as its peers.
 The image supplies neither a model checkpoint nor cluster networking.
+
+## Reconnecting NIXL EP after a Pod replacement
+
+Set `IRO_NIXL_REBUILD_ON_REJOIN=1` on every decode rank before starting the group. The
+[example](../examples/decode.yaml) uses this profile. Each survivor registers a fresh buffer
+for the new Pod addresses on the new coordination store. Peers keep their metadata until all
+ranks finish connecting. The old buffer remains active until the local configuration switches.
+An old dispatch handle cannot complete against the new buffer.
+
+This opt-in path only restores the original external load balancing layout. Use one EP rank
+per DP worker, eager execution, synchronous scheduling and no dual batch overlap. Reserve
+enough GPU and registered memory for a second EP buffer on each survivor during rejoin.
+Rebuilding does not repair missing devices or an unreachable peer. A local mask check
+only confirms mask programming. IRO must wait for the engine acknowledgments and successful
+generation on every rank before publishing the group. An unresolved reconfiguration keeps
+the route closed and requires investigation.

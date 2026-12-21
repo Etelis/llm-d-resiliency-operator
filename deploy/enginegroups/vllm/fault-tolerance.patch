@@ -407,3 +407,351 @@
 +    assert _errors(engine) == [("regular", 0, True)]
 +    rows = [c.args[0][1] for c in engine.output_queue.put_nowait.call_args_list]
 +    assert [o.request_id for row in rows for o in row.outputs] == ["listed"]
+--- a/vllm/distributed/device_communicators/all2all.py
++++ b/vllm/distributed/device_communicators/all2all.py
+@@ -430,6 +430,42 @@
+         DeepEPLLAll2AllManager._last_mask[rank] = int(masked)
+
+
++class _NixlEPExchange:
++    """Hold metadata until every peer has connected on this epoch's TCPStore."""
++
++    def __init__(self, store):
++        self.store = store
++        self.keys: list[str] = []
++
++    def __getattr__(self, name):
++        return getattr(self.store, name)
++
++    def delete_key(self, key: str) -> bool:
++        # nixl_ep deletes its key immediately after its own multi_get and connect.
++        # A slower peer may have completed wait() but not multi_get() yet.
++        self.keys.append(key)
++        return True
++
++    @classmethod
++    def connect(cls, buffer, size: int, activate: bool) -> None:
++        from datetime import timedelta
++
++        store = buffer.tcp_store_group
++        exchange = cls(store)
++        ranks = list(range(size))
++        buffer.set_tcp_store_group(exchange)
++        try:
++            buffer.connect_ranks(ranks, activate=activate)
++            # External elastic EP supplies a new store for every configuration.
++            keys = [f"iro/nixl/connected/{rank}" for rank in ranks]
++            store.set(keys[buffer.rank], b"1")
++            store.wait(keys, timedelta(seconds=300))
++        finally:
++            buffer.set_tcp_store_group(store)
++            for key in exchange.keys:
++                store.delete_key(key)
++
++
+ @dataclass(slots=True)
+ class _NixlEPBufferState:
+     buffer: Any
+@@ -438,6 +474,74 @@
+     active_ep_size: int
+     # Standby connections stay masked until the topology is committed.
+     pending_activation_ranks: set[int] = field(default_factory=set)
++    rebuild_experts: int = 0
++    standby: Any = None
++    generation: int = 0
++
++    # Eager MoE layers cache this handle. A dispatch from a retired topology
++    # cannot be combined against the next buffer.
++    def dispatch(self, *args, **kwargs):
++        data, counts, handle, event, hook = self.buffer.dispatch(*args, **kwargs)
++        return data, counts, (self.generation, handle), event, hook
++
++    def combine(self, x, ids, weights, handle, **kwargs):
++        generation, inner = handle
++        if generation != self.generation:
++            raise RuntimeError("stale NIXL EP dispatch")
++        return self.buffer.combine(x, ids, weights, inner, **kwargs)
++
++    def stage_rejoin(self, store, rank: int, size: int) -> None:
++        from nixl_ep import Buffer  # type: ignore[import-not-found]
++
++        if (
++            size != self.max_num_ep_ranks
++            or self.active_ep_size != size
++            or rank != self.buffer.rank
++        ):
++            raise RuntimeError("NIXL EP rejoin requires the original rank layout")
++        if self.standby is not None:
++            if self.standby.tcp_store_group is not store:
++                raise RuntimeError("another NIXL EP rejoin is pending")
++            return
++        if torch.accelerator.get_memory_info()[0] < self.buffer.num_rdma_bytes:
++            raise RuntimeError("insufficient free memory for NIXL EP rejoin")
++        prepared = Buffer(
++            rank=rank, tcp_store_group=store, timeout_ms=self.buffer.timeout_ms
++        )
++        prepared.update_memory_buffers(
++            num_ranks=size,
++            num_experts_per_rank=self.rebuild_experts,
++            num_rdma_bytes=self.buffer.num_rdma_bytes,
++        )
++        _NixlEPExchange.connect(prepared, size, activate=False)
++        self.standby = prepared
++
++    def commit_rejoin(self, store, rank: int, size: int) -> None:
++        staged = self.standby
++        self.standby = None
++        if (
++            staged is None
++            or staged.tcp_store_group is not store
++            or size != self.active_ep_size
++            or rank != self.buffer.rank
++        ):
++            raise RuntimeError("missing or stale staged NIXL EP buffer")
++        torch.accelerator.synchronize()
++        for peer in range(size):
++            if peer != rank:
++                staged.update_mask_buffer(peer, mask=False)
++        # Check mask programming only. Reopening traffic still requires all FT
++        # receipts and successful generation against every rank through IRO.
++        mask = torch.zeros(self.max_num_ep_ranks, device="cuda", dtype=torch.int32)
++        staged.query_mask_buffer(mask)
++        torch.accelerator.synchronize()
++        if mask.any().item():
++            raise RuntimeError("faulted peer in staged NIXL EP buffer")
++        self.generation += 1
++        self.buffer = staged
++        self.connected_ranks = set(range(size))
++        self.pending_activation_ranks.clear()
++        logger.info("NIXL EP rejoin committed, generation %d", self.generation)
+
+
+ class NixlEPAll2AllManager(All2AllManagerBase):
+@@ -491,6 +595,20 @@
+         assert NixlEPAll2AllManager._buffer is None, (
+             "NIXL EP buffer already initialized"
+         )
++        rebuild = os.getenv("IRO_NIXL_REBUILD_ON_REJOIN") == "1"
++        if rebuild and not (
++            parallel_config.enable_fault_tolerance
++            and parallel_config.enable_elastic_ep
++            and get_current_vllm_config().model_config.enforce_eager
++            and not parallel_config.enable_dbo
++            and not get_current_vllm_config().scheduler_config.async_scheduling
++            and max_num_ep_ranks == self.world_size
++            and parallel_config.data_parallel_size == self.world_size
++        ):
++            raise RuntimeError(
++                "NIXL EP rejoin requires eager FT with one rank per DP worker, "
++                "fixed capacity, async scheduling and DBO disabled"
++            )
+         timeout_s = parallel_config.all2all_timeout_seconds
+         buffer = Buffer(
+             rank=self.rank,
+@@ -503,12 +621,16 @@
+             num_rdma_bytes=num_rdma_bytes,
+         )
+         ranks_to_connect = list(range(self.world_size))
+-        buffer.connect_ranks(ranks_to_connect)
++        if rebuild:
++            _NixlEPExchange.connect(buffer, self.world_size, activate=True)
++        else:
++            buffer.connect_ranks(ranks_to_connect)
+         NixlEPAll2AllManager._buffer = _NixlEPBufferState(
+             buffer=buffer,
+             max_num_ep_ranks=max_num_ep_ranks,
+             connected_ranks=set(ranks_to_connect),
+             active_ep_size=self.world_size,
++            rebuild_experts=num_experts_per_rank if rebuild else 0,
+         )
+
+     def disconnect_failed_ranks(self, ranks: list[int]) -> None:
+@@ -536,6 +658,13 @@
+             state = NixlEPAll2AllManager._buffer
+             assert state is not None
+             joining = set(range(self.world_size)) - state.connected_ranks
++            if state.rebuild_experts:
++                # The epoch belongs to all ranks, even if a survivor did not
++                # observe the disconnect in its local peer set.
++                state.stage_rejoin(
++                    self.tcp_store_group.store, self.rank, self.world_size
++                )
++                return
+             if joining:
+                 state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+                 state.buffer.connect_ranks(sorted(joining), activate=False)
+@@ -548,6 +677,12 @@
+         with NixlEPAll2AllManager._lock:
+             assert NixlEPAll2AllManager._buffer is not None
+             state = NixlEPAll2AllManager._buffer
++            if state.rebuild_experts:
++                state.commit_rejoin(
++                    self.tcp_store_group.store, self.rank, self.world_size
++                )
++                NixlEPAll2AllManager._last_mask = None
++                return
+             state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+             self._disconnect_ranks(state.connected_ranks - set(range(self.world_size)))
+             self.stage_ep_size()
+@@ -586,8 +721,8 @@
+                 )
+
+             assert NixlEPAll2AllManager._buffer is not None
+-            handle = NixlEPAll2AllManager._buffer.buffer
+-            return handle
++            state = NixlEPAll2AllManager._buffer
++            return state if state.rebuild_experts else state.buffer
+
+     def dispatch(
+         self,
+--- a/tests/distributed/test_elastic_ep_executor.py
++++ b/tests/distributed/test_elastic_ep_executor.py
+@@ -9,6 +9,7 @@
+ from vllm.distributed.device_communicators.all2all import (
+     NixlEPAll2AllManager,
+     _NixlEPBufferState,
++    _NixlEPExchange,
+ )
+ from vllm.distributed.elastic_ep import elastic_execute
+
+@@ -63,3 +64,140 @@
+     else:
+         executor.commit_scale_up(is_existing_worker=True)
+         assert not runner.eep_eplb_suppressed
++
++
++def fresh_manager(monkeypatch):
++    active = MagicMock()
++    active.rank = 0
++    active.num_rdma_bytes = 1024
++    active.timeout_ms = 30000
++    active.dispatch.return_value = (None, None, "call", None, None)
++    state = _NixlEPBufferState(active, 4, {0, 2, 3}, 4)
++    monkeypatch.setattr(NixlEPAll2AllManager, "_buffer", state)
++    manager = object.__new__(NixlEPAll2AllManager)
++    manager.world_size = 4
++    manager.rank = 0
++    manager.tcp_store_group = SimpleNamespace(store=MagicMock())
++    state.rebuild_experts = 8
++    staged = MagicMock()
++    staged.rank = 0
++    staged.tcp_store_group = manager.tcp_store_group.store
++    staged.query_mask_buffer.side_effect = lambda m: m.zero_()
++    monkeypatch.setattr("nixl_ep.Buffer", MagicMock(return_value=staged))
++    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (2048, 8192))
++    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
++    monkeypatch.setattr(
++        NixlEPAll2AllManager, "_mask", torch.zeros(4, dtype=torch.int32)
++    )
++    zeros = torch.zeros
++
++    def zeros_on_cpu(*args, **kwargs):
++        return zeros(*args, **{**kwargs, "device": "cpu"})
++
++    monkeypatch.setattr(torch, "zeros", zeros_on_cpu)
++    return manager, state, active, staged
++
++
++def test_fresh_buffer_is_committed_once(monkeypatch):
++    manager, state, active, staged = fresh_manager(monkeypatch)
++    proxy = manager.get_handle({})
++    manager.stage_ep_size()
++    manager.stage_ep_size()
++    previous = proxy.dispatch()[2]
++    active.connect_ranks.assert_not_called()
++    active.dispatch.assert_called_once()
++    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=False)
++    assert state.buffer is active
++    assert state.connected_ranks == {0, 2, 3}
++    manager.commit_ep_size()
++    assert state.buffer is staged
++    assert state.connected_ranks == set(range(4))
++    assert state.standby is None
++    with pytest.raises(RuntimeError, match="stale"):
++        proxy.combine(None, None, None, previous)
++    staged.dispatch.return_value = (None, None, "fresh", None, None)
++    proxy.combine(None, None, None, proxy.dispatch()[2])
++    staged.combine.assert_called_once_with(None, None, None, "fresh")
++    assert all(
++        c.kwargs == {"mask": False} for c in staged.update_mask_buffer.call_args_list
++    )
++    assert [c.args for c in staged.update_mask_buffer.call_args_list] == [
++        (1,),
++        (2,),
++        (3,),
++    ]
++
++
++@pytest.mark.parametrize(
++    "fault",
++    ["memory", "connect", "barrier", "store", "mask", "unstaged", "size", "activate"],
++)
++def test_failed_rejoin_preserves_buffer(monkeypatch, fault):
++    manager, state, active, staged = fresh_manager(monkeypatch)
++    if fault == "memory":
++        monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (512, 8192))
++    if fault == "connect":
++        staged.connect_ranks.side_effect = RuntimeError("connect")
++    if fault == "activate":
++        staged.update_mask_buffer.side_effect = RuntimeError("activate")
++    if fault == "barrier":
++        staged.tcp_store_group.wait.side_effect = RuntimeError("barrier")
++    if fault == "size":
++        manager.world_size = 3
++    with pytest.raises(RuntimeError):
++        if fault != "unstaged":
++            manager.stage_ep_size()
++        if fault == "mask":
++            staged.query_mask_buffer.side_effect = lambda m: m.fill_(1)
++        if fault == "store":
++            manager.tcp_store_group.store = object()
++        manager.commit_ep_size()
++    assert state.buffer is active and state.connected_ranks == {0, 2, 3}
++    active.connect_ranks.assert_not_called()
++    active.update_mask_buffer.assert_not_called()
++
++    assert state.standby is None
++    assert state.generation == 0
++
++
++def test_rejoin_includes_survivor_without_disconnect(monkeypatch):
++    manager, state, active, staged = fresh_manager(monkeypatch)
++    state.connected_ranks = set(range(4))
++    manager.stage_ep_size()
++    manager.commit_ep_size()
++    assert state.buffer is staged and state.generation == 1
++    staged.connect_ranks.assert_called_once_with([0, 1, 2, 3], activate=False)
++    with pytest.raises(RuntimeError, match="missing"):
++        manager.commit_ep_size()
++
++
++def test_rejoin_new_epoch_after_local_failure(monkeypatch):
++    manager, state, active, staged = fresh_manager(monkeypatch)
++    manager.stage_ep_size()
++    staged.query_mask_buffer.side_effect = lambda m: m.fill_(1)
++    with pytest.raises(RuntimeError, match="faulted"):
++        manager.commit_ep_size()
++    assert state.standby is None
++    manager.tcp_store_group.store = staged.tcp_store_group = MagicMock()
++    staged.query_mask_buffer.side_effect = lambda m: m.zero_()
++    manager.stage_ep_size()
++    manager.commit_ep_size()
++    assert state.buffer is staged and state.generation == 1
++
++
++def test_metadata_is_retained_until_every_rank_connects():
++    buffer = MagicMock(rank=1)
++    store = buffer.tcp_store_group
++
++    def connect(ranks, activate):
++        assert ranks == [0, 1] and activate
++        exchange = buffer.set_tcp_store_group.call_args.args[0]
++        exchange.set("NIXL_EP/1", b"metadata")
++        exchange.delete_key("NIXL_EP/1")
++        store.delete_key.assert_not_called()
++
++    buffer.connect_ranks.side_effect = connect
++    _NixlEPExchange.connect(buffer, 2, activate=True)
++    buffer.set_tcp_store_group.assert_called_with(store)
++    assert [c[0] for c in store.mock_calls] == ["set", "set", "wait", "delete_key"]
++    store.delete_key.assert_called_once_with("NIXL_EP/1")
