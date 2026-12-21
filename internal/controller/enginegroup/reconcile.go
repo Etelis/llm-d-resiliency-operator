@@ -125,7 +125,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		if status.Pending != nil && status.Pending.Kind == r.Resume && !time.Now().Before(status.Pending.Deadline.Time) {
 			return rec.hold(ctx, group, before, "OfferTimedOut")
 		}
-		return rec.save(ctx, group, before, "Observing", "AwaitingObservation", delay)
+		return rec.save(ctx, group, before, false, "AwaitingObservation", delay)
 	}
 	enabled := rec.Enabled && topology.Mode == api.Recover
 	summarize(group, obs.Snapshot, enabled)
@@ -137,7 +137,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		if topology.Mode == api.Recover {
 			reason = "RecoveryDisabled"
 		}
-		return rec.save(ctx, group, before, "Observing", reason, backstop)
+		return rec.save(ctx, group, before, false, reason, backstop)
 	}
 	if !eligible(group, topology, obs.Snapshot) {
 		return rec.hold(ctx, group, before, "RecoveryUnsupported")
@@ -165,7 +165,7 @@ func (rec *Reconciler) hold(ctx context.Context, group *api.EngineGroup, before 
 		r.Retract(status, string(uuid.NewUUID()), time.Now())
 	}
 	clearObservation(group, reason)
-	return rec.save(ctx, group, before, "Blocked", reason, 5*time.Second)
+	return rec.save(ctx, group, before, true, reason, 5*time.Second)
 }
 
 func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
@@ -174,7 +174,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	status := &group.Status
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
-	phase, reason, delay := "Recovering", decision.Step, cfg.ProgressInterval
+	blocked, reason, delay := false, decision.Step, cfg.ProgressInterval
 	switch decision.Step {
 	case r.Execute, r.Launch:
 		return rec.execute(ctx, group, before, cfg, topology, decision.Step)
@@ -182,13 +182,13 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		if status.Pending != nil && status.Pending.Kind == r.Resume {
 			return rec.hold(ctx, group, before, decision.Reason)
 		}
-		phase, reason, delay = "Blocked", decision.Reason, cfg.ObservationInterval
+		blocked, reason, delay = true, decision.Reason, cfg.ObservationInterval
 	case r.Ready:
-		phase, reason, delay = "Serving", decision.Reason, backstop
+		reason, delay = decision.Reason, backstop
 	case r.Wait:
 		reason = decision.Reason
 	case r.StopRepair:
-		phase, reason = "Blocked", decision.Reason
+		blocked, reason = true, decision.Reason
 	case r.Reserve, r.Drain:
 		if status.Excluded != nil {
 			available, err := rec.canGrow(ctx, group, cfg.MaxConcurrentGrowthPerSet)
@@ -197,7 +197,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 			}
 			if !available {
 				r.CancelClaim(status)
-				return rec.save(ctx, group, before, "Waiting", "GrowthLimitReached", wait.Jitter(cfg.ObservationInterval, 0.5))
+				return rec.save(ctx, group, before, false, "GrowthLimitReached", wait.Jitter(cfg.ObservationInterval, 0.5))
 			}
 		}
 	}
@@ -208,7 +208,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		reason = status.Pending.Kind
 	}
 	summarize(group, obs.Snapshot, true)
-	return rec.save(ctx, group, before, phase, reason, delay)
+	return rec.save(ctx, group, before, blocked, reason, delay)
 }
 
 // canGrow is a preflight before claiming and a mandatory check after the

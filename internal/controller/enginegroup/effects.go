@@ -100,7 +100,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		}
 		if action.Kind == r.Resume {
 			if err := rec.Traffic.Opened(bounded, group, &view.Target, action.ID); err != nil {
-				return rec.save(ctx, group, before, "Recovering", "WaitingForGates", cfg.ProgressInterval)
+				return rec.save(ctx, group, before, false, "WaitingForGates", cfg.ProgressInterval)
 			}
 			if err := rec.fence(bounded, group, cfg, view); err != nil {
 				return retry(cfg, err)
@@ -115,7 +115,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		return ctrl.Result{}, r.ErrCheckpoint
 	}
 	if reason := rec.prove(bounded, run); reason != "" {
-		return rec.save(ctx, group, before, "Recovering", reason, cfg.ProgressInterval)
+		return rec.save(ctx, group, before, false, reason, cfg.ProgressInterval)
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
 	snapshot, err := rec.refresh(bounded, run)
@@ -138,7 +138,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 	if group.Status.Pending != nil {
 		reason = group.Status.Pending.Kind
 	}
-	return rec.save(ctx, group, before, "Recovering", reason, cfg.ProgressInterval)
+	return rec.save(ctx, group, before, false, reason, cfg.ProgressInterval)
 }
 
 func retry(cfg *r.Config, err error) (ctrl.Result, error) {
@@ -200,7 +200,7 @@ func (rec *Reconciler) command(ctx, bounded context.Context, run *attempt,
 	status := &group.Status
 	if run.step == r.Launch {
 		if err := rec.Engine.Launch(bounded, &run.view.Target, status); err != nil {
-			return rec.save(ctx, group, before, "Recovering", "LaunchUnconfirmed", cfg.ProgressInterval)
+			return rec.save(ctx, group, before, false, "LaunchUnconfirmed", cfg.ProgressInterval)
 		}
 		return retry(cfg, nil)
 	}
@@ -208,19 +208,19 @@ func (rec *Reconciler) command(ctx, bounded context.Context, run *attempt,
 		return ctrl.Result{}, r.ErrCheckpoint
 	}
 	status.Pending.Issued = true
-	if _, err := rec.save(ctx, group, before, "Recovering", "CommandIssued", cfg.ProgressInterval); err != nil {
+	if _, err := rec.save(ctx, group, before, false, "CommandIssued", cfg.ProgressInterval); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := rec.fence(bounded, group, cfg, run.view); err != nil {
 		// The issuer can positively record that nothing was sent, under its own RV.
 		prior := group.Status.DeepCopy()
 		group.Status.Pending.Issued = false
-		return rec.save(ctx, group, prior, "Recovering", "DispatchDeferred", cfg.ProgressInterval)
+		return rec.save(ctx, group, prior, false, "DispatchDeferred", cfg.ProgressInterval)
 	}
 	// Only the winner of the issued status CAS can send. A dropped response,
 	// including a lost CAS acknowledgement, is resolved by observation.
 	if err := rec.Engine.Dispatch(bounded, &run.view.Target, &group.Status); err != nil {
-		return rec.save(ctx, group, group.Status.DeepCopy(), "Recovering", "CommandUnconfirmed", cfg.ProgressInterval)
+		return rec.save(ctx, group, group.Status.DeepCopy(), false, "CommandUnconfirmed", cfg.ProgressInterval)
 	}
 	return retry(cfg, nil)
 }

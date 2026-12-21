@@ -311,17 +311,23 @@ func (run *flow) tick() *api.EngineGroup {
 	return group
 }
 
+func why(group *api.EngineGroup, kind string) string {
+	if c := meta.FindStatusCondition(group.Status.Conditions, kind); c != nil {
+		return c.Reason
+	}
+	return ""
+}
+
 func (run *flow) until(reason string) *api.EngineGroup {
 	run.t.Helper()
 	var group *api.EngineGroup
 	for range 120 {
 		group = run.tick()
-		if group.Status.Reason == reason {
+		if why(group, "Blocked") == reason {
 			return group
 		}
 	}
-	run.t.Fatalf("waiting for %s: phase=%s reason=%s action=%+v", reason,
-		group.Status.Phase, group.Status.Reason, group.Status.Pending)
+	run.t.Fatalf("waiting for %s: conditions=%v action=%+v", reason, group.Status.Conditions, group.Status.Pending)
 	return nil
 }
 
@@ -462,7 +468,7 @@ func TestDisabledAndUnknownAreReadOnly(t *testing.T) {
 		run.rec.Enabled = false
 		run.fail()
 		held := run.until("RecoveryDisabled")
-		if held.Status.Health != "Unhealthy" || !slices.Equal(held.Status.Faulted, []int32{3}) || held.Status.Pending != nil {
+		if why(held, "Available") != "Unhealthy" || !slices.Equal(held.Status.Faulted, []int32{3}) || held.Status.Pending != nil {
 			t.Fatal("disabled manager did not report fault")
 		}
 		run.rec.Enabled = true
@@ -592,7 +598,7 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		must(t, store.Update(ctx, parent))
 		syncGroups(t, binder, set)
 		held := run.tick()
-		if held.DeletionTimestamp != nil || held.Status.Reason != "TopologyUnavailable" || held.Status.Pending == nil ||
+		if held.DeletionTimestamp != nil || why(held, "Blocked") != "TopologyUnavailable" || held.Status.Pending == nil ||
 			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Pending.Removing != 3 {
 			t.Fatal("checkpoint lost on opt-out")
 		}
@@ -634,7 +640,7 @@ func TestRouteDriftCannotReportServing(t *testing.T) {
 		worker.Annotations[d.Ports] = ""
 		must(t, run.rec.Client.Update(t.Context(), worker))
 		changed := run.tick()
-		if changed.Status.Reason != "RoutingChanged" || meta.IsStatusConditionTrue(changed.Status.Conditions, "Available") {
+		if why(changed, "Blocked") != "RoutingChanged" || meta.IsStatusConditionTrue(changed.Status.Conditions, "Available") {
 			t.Fatal("outdated service proof")
 		}
 	})
@@ -764,15 +770,16 @@ func TestReducedServiceWhileWorkerIsReplaced(t *testing.T) {
 					t.Fatal("changed the route or started growth")
 				}
 				if stage == "advertised" || stage == "survivor" {
-					if group.Status.Phase != "Blocked" || meta.IsStatusConditionTrue(group.Status.Conditions, "Available") {
+					if !meta.IsStatusConditionTrue(group.Status.Conditions, "Blocked") ||
+						meta.IsStatusConditionTrue(group.Status.Conditions, "Available") {
 						t.Fatal("unsafe topology reported as serving")
 					}
 					return
 				}
-				if group.Status.Reason != "ReplacingWorker" || group.Status.Health != "Degraded" ||
+				if why(group, "Blocked") != "ReplacingWorker" || why(group, "Available") != "Degraded" ||
 					!meta.IsStatusConditionTrue(group.Status.Conditions, "Available") ||
 					!meta.IsStatusConditionFalse(group.Status.Conditions, "FullCapacity") {
-					t.Fatalf("lost service during %s: %s %s", stage, group.Status.Reason, group.Status.Health)
+					t.Fatalf("lost service during %s: %s %s", stage, why(group, "Blocked"), why(group, "Available"))
 				}
 			})
 		})
@@ -823,11 +830,11 @@ func TestWithdrawUnrecoverableGroup(t *testing.T) {
 					group = run.tick()
 				}
 				status := &group.Status
-				if status.Phase != "Blocked" || status.Reason != reason || status.RouteID != "" ||
+				if !meta.IsStatusConditionTrue(status.Conditions, "Blocked") || why(group, "Blocked") != reason || status.RouteID != "" ||
 					status.Pending != nil || status.GrowthClaim != "" || len(run.calls) != 0 ||
 					!meta.IsStatusConditionFalse(status.Conditions, "Available") ||
 					!slices.Equal(status.Admitted, before.Status.Admitted) {
-					t.Fatalf("unsafe hold: %s %s route=%q calls=%v", status.Phase, status.Reason, status.RouteID, run.calls)
+					t.Fatalf("unsafe hold: %v route=%q calls=%v", status.Conditions, status.RouteID, run.calls)
 				}
 				for _, old := range run.pods {
 					pod := &corev1.Pod{}
@@ -1097,7 +1104,7 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
 		must(t, run.rec.Client.Update(ctx, parent))
 		healthy := run.until("ObserveOnly")
-		if healthy.Status.Health != "Healthy" || healthy.Status.RouteID != initial.Status.RouteID {
+		if why(healthy, "Available") != "Healthy" || healthy.Status.RouteID != initial.Status.RouteID {
 			t.Fatal("lost access to the admitted ranks")
 		}
 		prior, err := run.rec.Source.Inspect(ctx, healthy)
@@ -1124,6 +1131,40 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		resumed := run.until("ServiceVerified")
 		if resumed.UID != initial.UID || resumed.Status.Mode != api.Recover || len(resumed.Status.Admitted) != 3 {
 			t.Fatal("live enrollment did not recover the same replica")
+		}
+	})
+}
+
+func TestConditionSummary(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		group := &api.EngineGroup{}
+		must(t, run.rec.Reader.Get(t.Context(), run.key, group))
+		group.Generation = 1
+		must(t, run.rec.Client.Update(t.Context(), group))
+		first := run.until("ServiceVerified")
+		ready := run.until("AllMembersServing")
+		a, b := first.Status.Conditions, ready.Status.Conditions
+		for _, kind := range []string{"Available", "FullCapacity", "Blocked"} {
+			initial, current := meta.FindStatusCondition(a, kind), meta.FindStatusCondition(b, kind)
+			if initial == nil || current == nil || current.ObservedGeneration != 1 ||
+				initial.Status != current.Status || !initial.LastTransitionTime.Equal(&current.LastTransitionTime) {
+				t.Fatalf("spurious transition or stale condition %s: %v -> %v", kind, initial, current)
+			}
+		}
+		if !meta.IsStatusConditionTrue(b, "Available") || !meta.IsStatusConditionTrue(b, "FullCapacity") ||
+			!meta.IsStatusConditionFalse(b, "Blocked") {
+			t.Fatal("verified replica missing a serving condition")
+		}
+		var status map[string]any
+		data, err := json.Marshal(ready.Status)
+		must(t, err)
+		must(t, json.Unmarshal(data, &status))
+		for _, field := range []string{"phase", "reason", "health", "observedGeneration"} {
+			if _, duplicate := status[field]; duplicate {
+				t.Errorf("duplicate status field %s", field)
+			}
 		}
 	})
 }

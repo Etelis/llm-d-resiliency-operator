@@ -18,9 +18,11 @@ spec:
     - additionalPrinterColumns:
         - jsonPath: .spec.setRef.name
           name: Set
+          priority: 1
           type: string
         - jsonPath: .spec.role
           name: Role
+          priority: 1
           type: string
         - jsonPath: .spec.lwsRef.name
           name: LWS
@@ -31,16 +33,19 @@ spec:
         - jsonPath: .status.mode
           name: Mode
           type: string
-        - jsonPath: .status.health
-          name: Health
+        - jsonPath: .status.conditions[?(@.type=="Available")].status
+          name: Available
           type: string
-        - jsonPath: .status.phase
-          name: Phase
+        - jsonPath: .status.conditions[?(@.type=="FullCapacity")].status
+          name: FullCapacity
+          type: string
+        - jsonPath: .status.conditions[?(@.type=="Blocked")].status
+          name: Blocked
           type: string
         - jsonPath: .status.pendingAction.kind
           name: Action
           type: string
-        - jsonPath: .status.reason
+        - jsonPath: .status.conditions[?(@.type=="Blocked")].reason
           name: Reason
           type: string
       name: v1alpha1
@@ -288,8 +293,6 @@ spec:
                     - Pending
                     - Admitted
                   type: string
-                health:
-                  type: string
                 lastCommandID:
                   type: string
                 mode:
@@ -298,9 +301,6 @@ spec:
                     - Observe
                     - Recover
                   type: string
-                observedGeneration:
-                  format: int64
-                  type: integer
                 pendingAction:
                   properties:
                     completed:
@@ -387,10 +387,6 @@ spec:
                     - kind
                     - startedAt
                   type: object
-                phase:
-                  type: string
-                reason:
-                  type: string
                 routeID:
                   description: RouteID identifies the last verified admission of the current members.
                   type: string

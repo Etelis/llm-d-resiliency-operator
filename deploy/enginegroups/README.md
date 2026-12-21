@@ -58,6 +58,14 @@ Other observation targets get unauthenticated probes. An inaccessible rank repor
 Pausing recovery does not undo a drain or a dispatched command. IRO can still withdraw a provisional route.
 Re-enable `Recover` on the same owner to continue from the checkpoint. Keep the live Role until cleanup finishes.
 
+### Read the group
+
+`kubectl get eg` displays the conditions and current action. `Available=True` with `FullCapacity=False`
+means verified service on fewer ranks. `Blocked=True` means the operator cannot safely advance.
+The reason on `Blocked` describes the hold or the current progress when unblocked. The reason on
+`Available` summarizes engine health. In observation mode the manager makes no routing guarantee,
+so both capacity and availability are unknown. Each condition carries its observed generation.
+
 ### Live recovery prerequisites
 
 The [decode example](examples/decode.yaml) is a standalone template with two four-Pod replicas.
@@ -143,8 +151,8 @@ After confirmed leader loss or a second terminal loss, IRO withdraws the admitte
 group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
 partway through a drain. An unreachable peer cannot veto a close when the exact terminal members
 are independently confirmed. A closed route alone cannot authorize a resize. Changed identities and unproven
-command outcomes block automatic repair. Inspect `status.reason`, `pendingAction` and the conditions
-before intervening. A second confirmed loss before resize or during verification releases any growth claim
+command outcomes block automatic repair. Check `status.pendingAction` and the `Blocked` condition's
+reason before intervening. A second confirmed loss before resize or during verification releases any growth claim
 and keeps the group closed. If the resize receipts are complete but peers have yet to recover,
 the reason is `AwaitingHealthyMembers`. After the deadline it becomes `UnhealthyAfterResize` and
 the controller continues checking for recovery without replaying the command.
