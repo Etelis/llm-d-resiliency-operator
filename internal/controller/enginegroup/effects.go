@@ -41,7 +41,9 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 		!slices.Equal(live.Target.Endpoints, expected.Target.Endpoints) || live.Owner.UID != group.Spec.Set.UID {
 		return errStale
 	}
-	if group.Status.Reservation != nil {
+	kind := group.Status.Pending.Kind
+	if group.Status.Reservation != nil || kind == r.Pause || kind == r.ScaleDown || kind == r.ScaleUp ||
+		kind == r.Drain && group.Status.Excluded != nil {
 		if err := rec.Budget.Check(ctx, group); err != nil {
 			return err
 		}

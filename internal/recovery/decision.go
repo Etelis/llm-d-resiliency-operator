@@ -13,28 +13,29 @@ import (
 )
 
 const (
-	Hold      = "Hold"
-	Wait      = "Wait"
-	Confirm   = "Confirm"
-	Reserve   = "Reserve"
-	Ready     = "Ready"
-	Adopt     = "Adopt"
-	Bootstrap = "Bootstrap"
-	Drain     = "Drain"
-	Pause     = "Pause"
-	ScaleDown = "ScaleDown"
-	ScaleUp   = "ScaleUp"
-	Verify    = "Verify"
-	Resume    = "Resume"
-	Replace   = "Replace"
-	Withdraw  = "Withdraw"
-	Retarget  = "Retarget"
-	Renew     = "Renew"
-	Restore   = "RestoreReduced"
-	Commit    = "Commit"
-	Execute   = "Execute"
-	Record    = "Record"
-	Launch    = "Launch"
+	Hold       = "Hold"
+	Wait       = "Wait"
+	Confirm    = "Confirm"
+	Reserve    = "Reserve"
+	Ready      = "Ready"
+	Adopt      = "Adopt"
+	Bootstrap  = "Bootstrap"
+	Drain      = "Drain"
+	Pause      = "Pause"
+	ScaleDown  = "ScaleDown"
+	ScaleUp    = "ScaleUp"
+	Verify     = "Verify"
+	Resume     = "Resume"
+	Replace    = "Replace"
+	Withdraw   = "Withdraw"
+	StopRepair = "StopRepair"
+	Retarget   = "Retarget"
+	Renew      = "Renew"
+	Restore    = "RestoreReduced"
+	Commit     = "Commit"
+	Execute    = "Execute"
+	Record     = "Record"
+	Launch     = "Launch"
 )
 
 type Decision struct {
@@ -157,8 +158,13 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 		return hold("MemberChanged")
 	}
 	reason := terminalLoss(status, snap)
-	if canWithdraw(status) && reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow)) {
-		return Decision{Step: Withdraw, Reason: reason}
+	if reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow)) {
+		if canWithdraw(status) {
+			return Decision{Step: Withdraw, Reason: reason}
+		}
+		if canStop(status) {
+			return Decision{Step: StopRepair, Reason: reason}
+		}
 	}
 	if status.Pending != nil {
 		return progress(status, &obs, cfg, now)
@@ -188,7 +194,19 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if original == snap && !confirmed(status, &obs, cfg, fault) {
 		return confirming(fault)
 	}
+	// Confirmed faults close their gates even if another replica is growing.
+	if status.Reservation == nil {
+		return Decision{Step: Drain, Target: survivors}
+	}
 	return disruption(status, survivors)
+}
+
+// A late pause cannot reopen a closed route. An issued resize can still
+// change membership and keeps its permit until its outcome is known.
+func canStop(status *api.GroupStatus) bool {
+	a := status.Pending
+	return status.RouteID == "" && status.DrainID != "" && a != nil && a.ID != "" &&
+		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp))
 }
 
 func canWithdraw(status *api.GroupStatus) bool {
@@ -292,15 +310,13 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	if obs.Started.Before(action.StartedAt.Time) {
 		return Decision{Step: Wait, Reason: "AwaitingFreshSample"}
 	}
-	if action.Kind == ScaleUp || action.Kind == ScaleDown || action.Kind == Pause || action.Kind == Drain {
-		if status.Reservation == nil || status.Reservation.LeaseUID == "" || status.Reservation.Releasing {
-			return hold("MissingReservation")
-		}
-	}
 	if action.Kind == Pause || action.Kind == ScaleDown && !action.Issued {
 		if d := diagnosis(status, obs.Snapshot, now); d.Step != "" {
 			return d
 		}
+	}
+	if d := admission(status); d.Step != "" {
+		return d
 	}
 	if !now.Before(action.Deadline.Time) && renewable(action) {
 		return Decision{Step: Renew, Reason: "RecheckingProof"}
@@ -322,7 +338,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 				return hold("StandbyChanged")
 			}
 		} else if target, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||
-			lost == nil || !slices.Equal(target, action.Target) {
+			lost == nil || status.Confirming == nil || *lost != status.Confirming.Member || !slices.Equal(target, action.Target) {
 			return hold("FaultChanged")
 		}
 	case Verify, Resume:
@@ -366,12 +382,40 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	return Decision{Step: Execute}
 }
 
+func admission(status *api.GroupStatus) Decision {
+	a, req := status.Pending, status.Reservation
+	switch a.Kind {
+	case Drain:
+		if status.Excluded == nil && req == nil {
+			return Decision{}
+		}
+	case Pause:
+		if !a.Issued && status.RouteID == "" && status.DrainID != "" && status.Confirming != nil &&
+			(req == nil || req.ID != "" && !req.Releasing && req.LeaseUID == "") {
+			return Decision{Step: Reserve, Reason: "RequestRepairSlot"}
+		}
+	case ScaleDown, ScaleUp:
+	default:
+		return Decision{}
+	}
+	if req == nil || req.LeaseUID == "" || req.ID == "" || req.Releasing {
+		return hold("MissingReservation")
+	}
+	return Decision{}
+}
+
 // UnavailableMember identifies the only slot that may be proven absent.
 func UnavailableMember(status *api.GroupStatus) *api.Member {
 	if status.Excluded != nil {
 		return status.Excluded
 	}
-	if status.Confirming == nil || status.Reservation == nil || status.Reservation.ID == "" || status.Reservation.Releasing {
+	if status.Confirming == nil {
+		return nil
+	}
+	if a := status.Pending; a != nil && a.ID != "" && !a.Issued && (a.Kind == Drain || a.Kind == Pause) {
+		return &status.Confirming.Member
+	}
+	if status.Reservation == nil || status.Reservation.ID == "" || status.Reservation.Releasing {
 		return nil
 	}
 	if status.Pending == nil {

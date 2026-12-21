@@ -105,12 +105,15 @@ The spec binds the parent and LWS UIDs, group index and key, template revision, 
 Status records the admitted roster, exclusion, fault confirmation and one pending action with its identity
 and deadline. The controller persists intent before changing routes, launching, issuing FT commands or deleting
 a worker. A per-set Lease serializes admission to the repair budget across leader handoffs.
+A confirmed failure closes the group before it waits for a permit. The permit gates pause and resize.
+A replica serving at reduced capacity keeps serving until it has a permit to grow.
 
 | Stage for a failed worker | Evidence required to advance |
 | --- | --- |
 | Confirm | The same terminal worker remains visible across the confirmation window |
 | Drain | Gates acknowledge the close, in-flight requests reach zero and survivor engine gauges report idle |
-| Pause and shrink | Healthy peers acknowledge pause. All survivors report completion for the same resize ID |
+| Pause | Each survivor acknowledges pause or finishes fault cleanup. A conflicting diagnosis blocks the command |
+| Shrink | All survivors report completion for the same resize ID |
 | Serve on three | Direct and pinned eight-token completions verify each survivor. `Available=True` and `FullCapacity=False` |
 | Replace | The reduced route is verified again before deleting the original worker by UID and resource version |
 | Grow | A new standby appears. IRO reserves another slot and drains again. Survivors accept one scale-up ID before launch |
@@ -125,7 +128,9 @@ After confirmed leader loss or a second terminal loss, IRO withdraws the admitte
 group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
 partway through a drain. A closed route alone cannot authorize a resize. Changed identities and unproven
 command outcomes block automatic repair. Inspect `status.reason`, `pendingAction` and the conditions
-before intervening. Retain the checkpoint and its Lease while any disputed participant can still be active.
+before intervening. A second confirmed loss before resize releases the permit and keeps the group closed.
+An issued resize with an unknown outcome retains its checkpoint and permit until the outcome is known
+or the original participants have been removed.
 
 Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
 Keep the action timeout above the route projection and drain times. Changes revalidate pending work.
