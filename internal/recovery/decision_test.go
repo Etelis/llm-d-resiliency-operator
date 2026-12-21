@@ -441,3 +441,25 @@ func TestWithdrawWithIncompletePeerStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalSlotDuringGrowthPreflight(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	status.Excluded = &status.Admitted[3]
+	status.Admitted = status.Admitted[:3]
+	status.GrowthClaim = api.GrowthPending
+	cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute, GrowthTimeout: 2 * time.Minute}
+	decision := r.Decide(status, obs, cfg, obs.Started)
+	if decision.Step != r.Replace {
+		t.Fatal(decision)
+	}
+	if err := r.Stage(status, obs, &decision, cfg, "replace", obs.Started); err != nil {
+		t.Fatal(err)
+	}
+	if status.GrowthClaim != "" {
+		t.Fatal("the replacement held a provisional growth claim")
+	}
+	if got := r.Decide(status, obs, cfg, obs.Started); got.Step != r.Execute {
+		t.Fatal(got)
+	}
+}

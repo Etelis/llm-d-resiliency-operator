@@ -30,6 +30,9 @@ func (run *flow) interceptStatus(fault string) {
 		SubResourceUpdate: func(ctx context.Context, writer client.Client, name string, obj client.Object,
 			options ...client.SubResourceUpdateOption,
 		) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			group, ok := obj.(*api.EngineGroup)
 			issued := ok && group.Status.Pending != nil && group.Status.Pending.Issued
 			if issued && fault == "before" {
@@ -37,6 +40,9 @@ func (run *flow) interceptStatus(fault string) {
 			}
 			if err := writer.SubResource(name).Update(ctx, obj, options...); err != nil {
 				return err
+			}
+			if issued && fault == "deadline" {
+				time.Sleep(2 * time.Minute)
 			}
 			if issued && fault == "after" {
 				return errInterrupted
@@ -56,7 +62,7 @@ func (run *flow) interceptStatus(fault string) {
 
 func TestIssueStatusWriteBoundary(t *testing.T) {
 	t.Parallel()
-	for _, fault := range []string{"before", "after", "policy"} {
+	for _, fault := range []string{"before", "after", "policy", "deadline"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -68,7 +74,8 @@ func TestIssueStatusWriteBoundary(t *testing.T) {
 				run.interceptStatus(fault)
 				time.Sleep(time.Second)
 				_, err := run.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: run.key})
-				if (fault == "policy" && err != nil) || (fault != "policy" && !errors.Is(err, errInterrupted)) {
+				interrupted := fault == "before" || fault == "after"
+				if !interrupted && err != nil || interrupted && !errors.Is(err, errInterrupted) {
 					t.Fatal(err)
 				}
 				run.rec.Client = original

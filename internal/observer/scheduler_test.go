@@ -6,6 +6,7 @@ package observer_test
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -143,4 +144,29 @@ func TestConfirmTerminalIdentityIndependently(t *testing.T) {
 	if replaced.Since != replaced.Started || !replaced.Since.After(first.Since) {
 		t.Fatal("a replacement inherited terminal evidence")
 	}
+}
+
+func TestFasterPollingKeepsPriorObservation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		seq := make(samples, 2)
+		key := types.NamespacedName{Name: "group", Namespace: "serving"}
+		target := &r.Target{Endpoints: make([]r.Endpoint, 2)}
+		scheduler := observer.New(seq, time.Second)
+		start(t, scheduler)
+		scheduler.Watch(key, "group-id", target, 20*time.Second)
+		seq <- &r.Snapshot{Expected: 2, Samples: []r.Sample{{State: r.Diagnosing}, {State: r.Terminal}}}
+		receive(t, scheduler.Events)
+		time.Sleep(4 * time.Second)
+		before := scheduler.Watch(key, "group-id", target, 100*time.Millisecond)
+		if before.Snapshot == nil {
+			t.Fatal("shorter interval discarded a valid observation")
+		}
+		seq <- &r.Snapshot{Expected: 2, Samples: []r.Sample{{State: r.Waiting}, {State: r.Terminal}}}
+		receive(t, scheduler.Events)
+		after := scheduler.Watch(key, "group-id", target, 100*time.Millisecond)
+		if after.Since != before.Since || !after.Started.After(before.Started) {
+			t.Fatal("faster polling reset confirmation")
+		}
+	})
 }

@@ -126,7 +126,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 	case r.Replace:
 		return retry(cfg, client.IgnoreNotFound(rec.Ops.Replace(bounded, group, view)))
 	case r.Pause, r.ScaleUp, r.ScaleDown:
-		return rec.command(bounded, run, before)
+		return rec.command(ctx, bounded, run, before)
 	}
 	if err := r.Finish(&group.Status, snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
 		return ctrl.Result{}, err
@@ -188,12 +188,16 @@ func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	return ""
 }
 
-func (rec *Reconciler) command(ctx context.Context, run *attempt, before *api.GroupStatus) (ctrl.Result, error) {
+// The action deadline bounds engine calls. A known-unsent command can
+// still be cleared by its original issuer under the status resource version.
+func (rec *Reconciler) command(ctx, bounded context.Context, run *attempt,
+	before *api.GroupStatus,
+) (ctrl.Result, error) {
 	group := run.group
 	cfg := run.cfg
 	status := &group.Status
 	if run.step == r.Launch {
-		if err := rec.Engine.Launch(ctx, &run.view.Target, status); err != nil {
+		if err := rec.Engine.Launch(bounded, &run.view.Target, status); err != nil {
 			return rec.save(ctx, group, before, "Recovering", "LaunchUnconfirmed", cfg.ProgressInterval)
 		}
 		return retry(cfg, nil)
@@ -205,7 +209,7 @@ func (rec *Reconciler) command(ctx context.Context, run *attempt, before *api.Gr
 	if _, err := rec.save(ctx, group, before, "Recovering", "CommandIssued", cfg.ProgressInterval); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := rec.fence(ctx, group, cfg, run.view); err != nil {
+	if err := rec.fence(bounded, group, cfg, run.view); err != nil {
 		// The issuer can positively record that nothing was sent, under its own RV.
 		prior := group.Status.DeepCopy()
 		group.Status.Pending.Issued = false
@@ -213,7 +217,7 @@ func (rec *Reconciler) command(ctx context.Context, run *attempt, before *api.Gr
 	}
 	// Only the winner of the issued status CAS can send. A dropped response,
 	// including a lost CAS acknowledgement, is resolved by observation.
-	if err := rec.Engine.Dispatch(ctx, &run.view.Target, &group.Status); err != nil {
+	if err := rec.Engine.Dispatch(bounded, &run.view.Target, &group.Status); err != nil {
 		return rec.save(ctx, group, group.Status.DeepCopy(), "Recovering", "CommandUnconfirmed", cfg.ProgressInterval)
 	}
 	return retry(cfg, nil)

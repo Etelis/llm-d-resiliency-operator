@@ -30,8 +30,6 @@ func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) 
 // that successfully changes its intent from unissued to issued.
 func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Config, id string, now time.Time) error {
 	switch decision.Step {
-	case Ready:
-		CancelClaim(status)
 	case Reserve:
 		if status.Pending != nil || status.GrowthClaim != "" || status.Excluded == nil || status.RouteID == "" {
 			return ErrCheckpoint
@@ -59,8 +57,11 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		}
 		status.Pending = intent(Withdraw, id, cfg, now)
 		status.Pending.OfferID = status.RouteID
-	case Drain, Replace:
-		if decision.Step == Drain && status.Excluded != nil {
+	case Replace:
+		CancelClaim(status)
+		status.Pending = intent(Replace, id, cfg, now)
+	case Drain:
+		if status.Excluded != nil {
 			if status.GrowthClaim != api.GrowthPending || len(decision.Target) != 1 {
 				return ErrCheckpoint
 			}
@@ -93,10 +94,8 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.Pending.Completed = slices.Clone(decision.Completed)
 	case Commit:
 		return Finish(status, obs.Snapshot, cfg, id, now)
-	case Hold, Wait:
-		if status.Pending == nil {
-			CancelClaim(status)
-		}
+	case Ready, Hold, Wait:
+		CancelClaim(status)
 	default:
 		return ErrCheckpoint
 	}
