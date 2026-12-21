@@ -91,9 +91,9 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 	target := &topology.Target
 	members := status.Admitted
 	if action.Kind == r.Bootstrap {
-		members = action.Target
+		members = action.Joining
 	}
-	if open && !slices.Equal(action.Target, status.Admitted) {
+	if open && len(status.Admitted) == 0 {
 		return false, ErrUnsafe
 	}
 	for i := range target.Endpoints {
@@ -115,7 +115,7 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 			continue
 		}
 		if !admitted && action.Kind == r.Drain && ep.Stamp == "" &&
-			(i >= len(action.Target) || !matches(&action.Target[i], ep)) {
+			(len(action.Joining) != 1 || !matches(&action.Joining[0], ep)) {
 			continue
 		}
 		desired := gate.Stamp(group.UID, action.ID, ep.Member.Pod.UID, open)
@@ -163,7 +163,7 @@ func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view
 	endpoints := view.Target.Endpoints
 	if !view.Isolated || !view.Stable || !view.Gated || group.Spec.Mode != api.Recover || group.DeletionTimestamp != nil ||
 		status.RouteID == "" || status.Reservation != nil || action == nil || action.Kind != r.Replace || lost == nil ||
-		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) || len(action.Target) != 1 || action.Target[0] != *lost ||
+		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) ||
 		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.Spec.LeaderPodUID {
 		return ErrUnsafe
 	}
@@ -189,12 +189,12 @@ func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bo
 	action := group.Status.Pending
 	if action == nil || action.Kind != r.Withdraw || action.OfferID == "" || action.ID == "" ||
 		group.Status.RouteID != "" && group.Status.RouteID != action.OfferID ||
-		len(action.Target) == 0 || !slices.Equal(action.Target, group.Status.Admitted) {
+		len(group.Status.Admitted) == 0 {
 		return false, ErrUnsafe
 	}
 	var blocked error
 	changed := false
-	for _, member := range action.Target {
+	for _, member := range group.Status.Admitted {
 		if member.Pod.UID == "" || member.Pod.Name == "" {
 			blocked = ErrUnsafe
 			continue

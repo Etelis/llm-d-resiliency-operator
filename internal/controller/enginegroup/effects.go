@@ -30,7 +30,7 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 	if err != nil {
 		return err
 	}
-	if current.Version != cfg.Version || group.Status.Pending.ConfigVersion != cfg.Version {
+	if current.Version != cfg.Version || group.Status.ConfigVersion != cfg.Version {
 		return errStale
 	}
 	live, err := rec.Source.Inspect(ctx, group)
@@ -169,7 +169,10 @@ func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	}
 	peers := status.Admitted
 	if status.Excluded == nil && (action.Kind == r.Drain || action.Kind == r.Pause || action.Kind == r.ScaleDown) {
-		peers = action.Target
+		peers = r.Survivors(status)
+		if len(peers) == 0 {
+			return "FaultChanged"
+		}
 	}
 	idle := func() error {
 		if action.Kind == r.Bootstrap {

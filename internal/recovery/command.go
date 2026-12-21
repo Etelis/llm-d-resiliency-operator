@@ -12,7 +12,7 @@ import (
 
 func diagnosis(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	peers, lost, reason := split(snap, status.Admitted)
-	if reason != "" || lost == nil || !slices.Equal(peers, status.Pending.Target) {
+	if reason != "" || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
 		return hold("FaultChanged")
 	}
 	for _, member := range peers {
@@ -36,7 +36,7 @@ func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 		return grow(status, snap, now)
 	}
 	peers, lost, reason := split(snap, status.Admitted)
-	if reason != "" || status.Excluded != nil || lost == nil || !slices.Equal(peers, action.Target) {
+	if reason != "" || status.Excluded != nil || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
 		return hold("FaultChanged")
 	}
 	if action.Kind == ScaleDown {
@@ -85,24 +85,12 @@ func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 
 func grow(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	action, lost := status.Pending, status.Excluded
-	if lost == nil || lost.Slot <= 0 || int(lost.Slot) >= len(action.Target) || len(action.Target) != len(snap.Samples) ||
-		len(status.Admitted)+1 != len(action.Target) {
+	if lost == nil || lost.Slot <= 0 || int(lost.Slot) >= len(snap.Samples) || len(status.Admitted)+1 != len(snap.Samples) ||
+		len(action.Joining) != 1 || action.Joining[0].Slot != lost.Slot ||
+		slices.ContainsFunc(status.Admitted, func(m api.Member) bool { return m.Slot == lost.Slot }) {
 		return hold("InvalidGrowth")
 	}
-	cursor := 0
-	for i, m := range action.Target {
-		if int(m.Slot) != i {
-			return hold("InvalidGrowth")
-		}
-		if m.Slot == lost.Slot {
-			continue
-		}
-		if cursor >= len(status.Admitted) || m != status.Admitted[cursor] {
-			return hold("SurvivorsChanged")
-		}
-		cursor++
-	}
-	candidate := action.Target[lost.Slot]
+	candidate := action.Joining[0]
 	current := snap.Samples[lost.Slot]
 	if !action.Issued && candidate != current.Member {
 		if next := reduced(status, snap); next.Step == Wait || next.Step == Drain {
@@ -175,12 +163,9 @@ func resize(action *api.Action, snap *Snapshot, peers []api.Member, joined bool,
 		}
 		return Decision{Step: Wait, Reason: "AwaitingHealthyMembers"}
 	}
-	if allAccepted && action.Kind == ScaleUp && now.Before(action.Deadline.Time) {
-		for _, m := range action.Target {
-			if snap.Samples[m.Slot].State == Standby {
-				return Decision{Step: Launch}
-			}
-		}
+	if allAccepted && action.Kind == ScaleUp && now.Before(action.Deadline.Time) &&
+		snap.Samples[action.Joining[0].Slot].State == Standby {
+		return Decision{Step: Launch}
 	}
 	return waiting(action, now)
 }

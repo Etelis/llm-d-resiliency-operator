@@ -120,12 +120,12 @@ type Action struct {
 	OfferID string `json:"offerID,omitempty"`
 	ID      string `json:"id"`
 	// +kubebuilder:validation:Enum=Bootstrap;Drain;Pause;ScaleDown;Verify;Resume;Replace;ScaleUp;Withdraw
-	Kind          string           `json:"kind"`
-	ConfigVersion string           `json:"configVersion"`
-	StartedAt     metav1.MicroTime `json:"startedAt"`
-	Deadline      metav1.MicroTime `json:"deadline"`
-	Target        []Member         `json:"target"`
-	Participants  []int32          `json:"participants,omitempty"`
+	Kind      string           `json:"kind"`
+	StartedAt metav1.MicroTime `json:"startedAt"`
+	Deadline  metav1.MicroTime `json:"deadline"`
+	// Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.
+	Joining      []Member `json:"joining,omitempty"`
+	Participants []int32  `json:"participants,omitempty"`
 	// Issued is written before non-repeatable dispatch. An ambiguous send requires evidence.
 	Issued    bool    `json:"issued,omitempty"`
 	Completed []int32 `json:"completed,omitempty"`
@@ -137,7 +137,6 @@ type GroupStatus struct {
 	Health             string       `json:"health,omitempty"`
 	Phase              string       `json:"phase,omitempty"`
 	Reason             string       `json:"reason,omitempty"`
-	Members            []int32      `json:"members,omitempty"`
 	Faulted            []int32      `json:"faulted,omitempty"`
 	Unknown            []int32      `json:"unknown,omitempty"`
 	Admitted           []Member     `json:"admitted,omitempty"`

@@ -34,15 +34,15 @@ func bootProgress(status *api.GroupStatus, obs *Observation, now time.Time) Deci
 	action := status.Pending
 	if !emptyHistory(status) || status.DrainID != action.ID || action.ID == "" || action.Issued ||
 		!action.Deadline.After(action.StartedAt.Time) || action.StartedAt.IsZero() ||
-		len(action.Target) != len(obs.Snapshot.Samples) {
+		len(action.Joining) != len(obs.Snapshot.Samples) {
 		return hold("InvalidBootstrap")
 	}
 	if obs.Started.Before(action.StartedAt.Time) {
 		return Decision{Step: Wait, Reason: "AwaitingFreshSample"}
 	}
 	ready, launch := true, false
-	for i := range action.Target {
-		member := action.Target[i]
+	for i := range action.Joining {
+		member := action.Joining[i]
 		sample := &obs.Snapshot.Samples[i]
 		if member.Instance != "" || member.Address == "" || member.RestartCount != 0 || !sample.CanBootstrap {
 			return hold("BootstrapDisabled")

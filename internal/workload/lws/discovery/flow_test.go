@@ -516,7 +516,7 @@ func TestReloadBeforeDrain(t *testing.T) {
 		must(t, run.rec.Client.Update(ctx, cm))
 		next := run.tick()
 		if next.Status.Reason != "RecheckingConfiguration" || next.Status.Pending.ID != drain.Status.Pending.ID ||
-			next.Status.Pending.ConfigVersion == drain.Status.Pending.ConfigVersion {
+			next.Status.ConfigVersion == drain.Status.ConfigVersion {
 			t.Fatal("stale policy version")
 		}
 		for _, original := range run.pods {
