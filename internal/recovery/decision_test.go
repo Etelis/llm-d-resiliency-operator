@@ -1,0 +1,255 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package recovery_test
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
+	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+)
+
+func member(index int32) api.Member {
+	name := fmt.Sprintf("pod-%d", index)
+	return api.Member{Slot: index, Pod: api.Ref{Name: name, UID: types.UID(name)}, ContainerID: "c-" + name, Instance: "start"}
+}
+
+func incident() (*api.GroupStatus, r.Observation) {
+	status := &api.GroupStatus{RouteID: "initial"}
+	snap := &r.Snapshot{Expected: 4}
+	for i := range int32(4) {
+		current := member(i)
+		status.Admitted = append(status.Admitted, current)
+		snap.Samples = append(snap.Samples, r.Sample{State: r.Serving, Member: current, LayoutVerified: true})
+	}
+	since := time.Unix(100, 0)
+	snap.Samples[3].State = r.Terminal
+	return status, r.Observation{Snapshot: snap, Since: since, Started: since.Add(5 * time.Second)}
+}
+
+func TestConfirmDistinctSamples(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	cfg := r.Config{ConfirmWindow: 2 * time.Second, Version: "v1"}
+	decision := r.Decide(status, obs, &cfg, obs.Started)
+	if decision.Step != r.Confirm {
+		t.Fatal(decision)
+	}
+	status.Confirming = &api.Fault{Member: member(3), Since: metav1.NewMicroTime(obs.Started)}
+	if got := r.Decide(status, obs, &cfg, obs.Started.Add(time.Minute)); got.Step != r.Confirm {
+		t.Fatal("timer certified old sample", got)
+	}
+	obs.Started = obs.Started.Add(3 * time.Second)
+	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Reserve {
+		t.Fatal(got)
+	}
+	obs.Since = obs.Started
+	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Confirm {
+		t.Fatal("lost continuous window", got)
+	}
+}
+
+func TestNoDisruptionOnInsufficientProof(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{
+		"unknown", "leader", "two losses", "process", "layout", "foreign", "partial",
+		"duplicate", "no baseline",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			t.Parallel()
+			status, obs := incident()
+			samples := obs.Snapshot.Samples
+			switch tc {
+			case "unknown":
+				samples[3].State = r.Unknown
+			case "leader":
+				samples[3].State = r.Serving
+				samples[0].State = r.Terminal
+			case "two losses":
+				samples[1].State = r.Terminal
+			case "process":
+				samples[1].Member.RestartCount++
+			case "layout":
+				samples[3].LayoutVerified = false
+			case "foreign":
+				samples[1].CommandID = "external"
+				samples[1].CommandState = r.Succeeded
+			case "partial":
+				obs.Snapshot.Samples = samples[:3]
+			case "duplicate":
+				samples[3].Member.Pod = samples[1].Member.Pod
+			case "no baseline":
+				status = &api.GroupStatus{}
+			}
+			if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Hold {
+				t.Fatalf("unsafe action %+v", got)
+			}
+		})
+	}
+}
+
+func TestPartialAndLateResult(t *testing.T) {
+	t.Parallel()
+	status, obs := incident()
+	action := &api.Action{
+		Kind: r.ScaleDown, ID: "op", Target: slices.Clone(status.Admitted[:3]), Issued: true,
+		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
+	}
+	status.Pending = action
+	status.RouteID = ""
+	status.DrainID = "closed"
+	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+	samples := obs.Snapshot.Samples
+	for i := range 3 {
+		samples[i].State = r.Waiting
+	}
+	now := obs.Started
+	cfg := &r.Config{}
+	if got := r.Decide(status, obs, cfg, now); got.Step != r.Wait {
+		t.Fatal("resend", got)
+	}
+	for i := range 3 {
+		samples[i].State = r.Serving
+	}
+	if got := r.Decide(status, obs, cfg, now.Add(time.Hour)); got.Step != r.Hold {
+		t.Fatal("healthy is not proof", got)
+	}
+	samples[0].CommandID, samples[0].CommandState = "op", r.Succeeded
+	got := r.Decide(status, obs, cfg, now)
+	if got.Step != r.Record || !slices.Equal(got.Completed, []int32{0}) {
+		t.Fatal(got)
+	}
+	action.Completed = got.Completed
+	samples[0].CommandID, samples[0].CommandState = "", ""
+	for i := 1; i < 3; i++ {
+		samples[i].CommandID, samples[i].CommandState = "op", r.Succeeded
+	}
+	if step := r.Decide(status, obs, cfg, now.Add(time.Hour)).Step; step != r.Commit {
+		t.Fatal(step)
+	}
+	samples[1].Member.ContainerID = "other"
+	if step := r.Decide(status, obs, cfg, now).Step; step != r.Hold {
+		t.Fatal("new container received credit", step)
+	}
+}
+
+func TestInPlaceRecovery(t *testing.T) {
+	t.Parallel()
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standby-early-%v", early), func(t *testing.T) {
+			t.Parallel()
+			status, obs := incident()
+			cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute, GrowthTimeout: 5 * time.Minute, Version: "a"}
+			samples := obs.Snapshot.Samples
+			counter := 0
+			next := func(want string) {
+				t.Helper()
+				counter++
+				obs.Started = obs.Started.Add(2 * time.Second)
+				status = status.DeepCopy()
+				got := r.Decide(status, obs, cfg, obs.Started)
+				if got.Step != want {
+					t.Fatalf("step %d want %s got %+v checkpoint %+v", counter, want, got, status)
+				}
+				nextID := fmt.Sprintf("op-%d", counter)
+				switch got.Step {
+				case r.Execute:
+					kind := status.Pending.Kind
+					if kind == r.Pause || kind == r.ScaleDown || kind == r.ScaleUp {
+						status.Pending.Issued = true
+						return
+					}
+					if err := r.Finish(status, obs.Snapshot, cfg, nextID, obs.Started); err != nil {
+						t.Fatal(err)
+					}
+				case r.Launch:
+					return
+				default:
+					if err := r.Stage(status, obs, &got, cfg, nextID, obs.Started); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			next(r.Confirm)
+			next(r.Reserve)
+			status.Reservation.LeaseUID = "lease-one"
+			next(r.Drain)
+			next(r.Execute)
+			samples[1].State = r.Waiting
+			next(r.Retarget)
+			next(r.Execute)
+			samples[0].State, samples[2].State = r.Paused, r.Paused
+			next(r.Commit)
+			next(r.Execute)
+			down := status.Pending.ID
+			next(r.Wait)
+			for i := range 3 {
+				samples[i].CommandID = down
+				samples[i].CommandState = r.Succeeded
+				samples[i].State = r.Serving
+			}
+			standby := r.Sample{Member: member(3), State: r.Standby, LayoutVerified: true}
+			standby.Member.Pod.UID = "replacement"
+			standby.Member.ContainerID = "container-2"
+			standby.Member.Instance = ""
+			if early {
+				samples[3] = standby
+			}
+			next(r.Commit)
+			if status.RouteID != "" || status.Pending.Kind != r.Verify || status.Excluded.Pod.UID != "pod-3" {
+				t.Fatal("unverified admission")
+			}
+			next(r.Execute)
+			next(r.Execute)
+			if status.RouteID == "" || !status.Reservation.Releasing || len(status.Admitted) != 3 {
+				t.Fatal("service not restored")
+			}
+			status.Reservation = nil
+			if !early {
+				next(r.Replace)
+				samples[3] = r.Sample{State: r.Missing, Member: api.Member{Slot: 3}}
+				next(r.Wait)
+				samples[3] = standby
+				next(r.Commit)
+			}
+			next(r.Reserve)
+			if status.RouteID == "" {
+				t.Fatal("traffic interrupted before growth admission")
+			}
+			status.Reservation.LeaseUID = "lease-two"
+			next(r.Drain)
+			next(r.Execute)
+			next(r.Execute)
+			up := status.Pending.ID
+			if up == down || status.Pending.Kind != r.ScaleUp {
+				t.Fatal("reused shrink request")
+			}
+			for i := range 3 {
+				samples[i].CommandID = up
+				samples[i].CommandState = r.Running
+			}
+			next(r.Launch)
+			samples[3].Member.Instance = up
+			samples[3].State = r.Serving
+			for i := range 3 {
+				samples[i].CommandState = r.Succeeded
+			}
+			next(r.Commit)
+			next(r.Execute)
+			next(r.Execute)
+			if status.RouteID == "" || status.Excluded != nil || len(status.Admitted) != 4 ||
+				status.Admitted[3].Pod.UID != "replacement" || status.LastCommandID != up {
+				t.Fatal("missing full capacity")
+			}
+			status.Reservation = nil
+			next(r.Ready)
+		})
+	}
+}

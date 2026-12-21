@@ -1,0 +1,482 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: enginegroups.iro.llm-d.ai
+spec:
+  group: iro.llm-d.ai
+  names:
+    kind: EngineGroup
+    listKind: EngineGroupList
+    plural: enginegroups
+    shortNames:
+      - eg
+    singular: enginegroup
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.setRef.name
+          name: Set
+          type: string
+        - jsonPath: .spec.role
+          name: Role
+          type: string
+        - jsonPath: .spec.lwsRef.name
+          name: LWS
+          type: string
+        - jsonPath: .spec.groupIndex
+          name: Index
+          type: string
+        - jsonPath: .spec.mode
+          name: Mode
+          type: string
+        - jsonPath: .status.health
+          name: Health
+          type: string
+        - jsonPath: .status.phase
+          name: Phase
+          type: string
+        - jsonPath: .status.pendingAction.kind
+          name: Action
+          type: string
+        - jsonPath: .status.reason
+          name: Reason
+          type: string
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                engine:
+                  enum:
+                    - vllm
+                  type: string
+                groupIndex:
+                  anyOf:
+                    - type: integer
+                    - type: string
+                  description: Ordinal LWS groups use an integer. Hash groups use their group key.
+                  x-kubernetes-int-or-string: true
+                groupKey:
+                  minLength: 1
+                  type: string
+                leaderPodName:
+                  minLength: 1
+                  type: string
+                leaderPodUID:
+                  description: |-
+                    UID is a type that holds unique ID values, including UUIDs.  Because we
+                    don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                    intent and helps make sure that UIDs and names do not get conflated.
+                  minLength: 1
+                  type: string
+                lwsRef:
+                  properties:
+                    name:
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - uid
+                  type: object
+                mode:
+                  enum:
+                    - Observe
+                    - Recover
+                  type: string
+                model:
+                  maxLength: 256
+                  type: string
+                revision:
+                  minLength: 1
+                  type: string
+                role:
+                  minLength: 1
+                  type: string
+                setRef:
+                  description: Set is the owning DisaggregatedSet, or the LWS itself for standalone deployments.
+                  properties:
+                    name:
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - uid
+                  type: object
+                size:
+                  format: int32
+                  maximum: 256
+                  minimum: 1
+                  type: integer
+              required:
+                - engine
+                - groupIndex
+                - groupKey
+                - leaderPodName
+                - leaderPodUID
+                - lwsRef
+                - mode
+                - model
+                - revision
+                - role
+                - setRef
+                - size
+              type: object
+              x-kubernetes-validations:
+                - message: Set identity is immutable
+                  rule: self.setRef == oldSelf.setRef && self.lwsRef == oldSelf.lwsRef
+                - message: Leader identity is immutable
+                  rule: self.leaderPodUID == oldSelf.leaderPodUID && self.leaderPodName == oldSelf.leaderPodName
+                - message: Group identity is immutable
+                  rule: self.groupKey == oldSelf.groupKey && self.groupIndex == oldSelf.groupIndex
+                - message: Layout is immutable
+                  rule: self.revision == oldSelf.revision && self.size == oldSelf.size && self.role == oldSelf.role && self.engine == oldSelf.engine && self.model == oldSelf.model
+            status:
+              properties:
+                admitted:
+                  items:
+                    properties:
+                      address:
+                        type: string
+                      containerID:
+                        type: string
+                      instance:
+                        type: string
+                      pod:
+                        properties:
+                          name:
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            minLength: 1
+                            type: string
+                        required:
+                          - name
+                          - uid
+                        type: object
+                      restartCount:
+                        format: int32
+                        type: integer
+                      slot:
+                        format: int32
+                        type: integer
+                    required:
+                      - containerID
+                      - pod
+                      - slot
+                    type: object
+                  type: array
+                conditions:
+                  items:
+                    description: Condition contains details for one aspect of the current state of this API Resource.
+                    properties:
+                      lastTransitionTime:
+                        description: |-
+                          lastTransitionTime is the last time the condition transitioned from one status to another.
+                          This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                        format: date-time
+                        type: string
+                      message:
+                        description: |-
+                          message is a human readable message indicating details about the transition.
+                          This may be an empty string.
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        description: |-
+                          observedGeneration represents the .metadata.generation that the condition was set based upon.
+                          For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                          with respect to the current state of the instance.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        description: |-
+                          reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                          Producers of specific condition types may define expected values and meanings for this field,
+                          and whether the values are considered a guaranteed API.
+                          The value should be a CamelCase string.
+                          This field may not be empty.
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        description: status of the condition, one of True, False, Unknown.
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                configVersion:
+                  type: string
+                confirming:
+                  properties:
+                    member:
+                      properties:
+                        address:
+                          type: string
+                        containerID:
+                          type: string
+                        instance:
+                          type: string
+                        pod:
+                          properties:
+                            name:
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              minLength: 1
+                              type: string
+                          required:
+                            - name
+                            - uid
+                          type: object
+                        restartCount:
+                          format: int32
+                          type: integer
+                        slot:
+                          format: int32
+                          type: integer
+                      required:
+                        - containerID
+                        - pod
+                        - slot
+                      type: object
+                    since:
+                      format: date-time
+                      type: string
+                  required:
+                    - member
+                    - since
+                  type: object
+                drainID:
+                  type: string
+                excluded:
+                  properties:
+                    address:
+                      type: string
+                    containerID:
+                      type: string
+                    instance:
+                      type: string
+                    pod:
+                      properties:
+                        name:
+                          minLength: 1
+                          type: string
+                        uid:
+                          description: |-
+                            UID is a type that holds unique ID values, including UUIDs.  Because we
+                            don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                            intent and helps make sure that UIDs and names do not get conflated.
+                          minLength: 1
+                          type: string
+                      required:
+                        - name
+                        - uid
+                      type: object
+                    restartCount:
+                      format: int32
+                      type: integer
+                    slot:
+                      format: int32
+                      type: integer
+                  required:
+                    - containerID
+                    - pod
+                    - slot
+                  type: object
+                faulted:
+                  items:
+                    format: int32
+                    type: integer
+                  type: array
+                health:
+                  type: string
+                lastCommandID:
+                  type: string
+                members:
+                  items:
+                    format: int32
+                    type: integer
+                  type: array
+                observedGeneration:
+                  format: int64
+                  type: integer
+                pendingAction:
+                  properties:
+                    completed:
+                      items:
+                        format: int32
+                        type: integer
+                      type: array
+                    configVersion:
+                      type: string
+                    deadline:
+                      format: date-time
+                      type: string
+                    id:
+                      type: string
+                    issued:
+                      description: Issued is written before non-repeatable dispatch. An ambiguous send requires evidence.
+                      type: boolean
+                    kind:
+                      enum:
+                        - Bootstrap
+                        - Drain
+                        - Pause
+                        - ScaleDown
+                        - Verify
+                        - Resume
+                        - Replace
+                        - ScaleUp
+                        - Withdraw
+                      type: string
+                    offerID:
+                      type: string
+                    participants:
+                      items:
+                        format: int32
+                        type: integer
+                      type: array
+                    startedAt:
+                      format: date-time
+                      type: string
+                    target:
+                      items:
+                        properties:
+                          address:
+                            type: string
+                          containerID:
+                            type: string
+                          instance:
+                            type: string
+                          pod:
+                            properties:
+                              name:
+                                minLength: 1
+                                type: string
+                              uid:
+                                description: |-
+                                  UID is a type that holds unique ID values, including UUIDs.  Because we
+                                  don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                  intent and helps make sure that UIDs and names do not get conflated.
+                                minLength: 1
+                                type: string
+                            required:
+                              - name
+                              - uid
+                            type: object
+                          restartCount:
+                            format: int32
+                            type: integer
+                          slot:
+                            format: int32
+                            type: integer
+                        required:
+                          - containerID
+                          - pod
+                          - slot
+                        type: object
+                      type: array
+                  required:
+                    - configVersion
+                    - deadline
+                    - id
+                    - kind
+                    - startedAt
+                    - target
+                  type: object
+                phase:
+                  type: string
+                reason:
+                  type: string
+                reservation:
+                  properties:
+                    id:
+                      type: string
+                    leaseUID:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      type: string
+                    releasing:
+                      type: boolean
+                  required:
+                    - id
+                  type: object
+                routeID:
+                  description: RouteID identifies the last verified admission of the current members.
+                  type: string
+                unknown:
+                  items:
+                    format: int32
+                    type: integer
+                  type: array
+              type: object
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
