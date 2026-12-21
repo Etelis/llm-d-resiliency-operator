@@ -35,6 +35,8 @@ type Endpoint struct {
 	Ports           string
 	Stamp           string
 	Absent          bool
+	// ReadInstance permits authenticated reads of an admitted rank in Observe mode.
+	ReadInstance string
 }
 
 type Topology struct {
@@ -58,7 +60,7 @@ func (target *Target) Same(other *Target) bool {
 		return false
 	}
 	return slices.EqualFunc(target.Endpoints, other.Endpoints, func(a, b Endpoint) bool {
-		return a.IP == b.IP && a.Member == b.Member
+		return a.IP == b.IP && a.Member == b.Member && a.ReadInstance == b.ReadInstance
 	})
 }
 

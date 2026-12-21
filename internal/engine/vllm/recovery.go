@@ -123,35 +123,37 @@ func (driver *Runtime) observe(ctx context.Context, target *r.Target, index int)
 		sample.State = r.Missing
 		return sample
 	}
-	var launcher launcherStatus
-	if driver.enabled && target.Recover {
+	authenticated := target.Recover || ep.ReadInstance != ""
+	if driver.enabled && authenticated {
+		var launcher launcherStatus
 		addr := net.JoinHostPort(ep.IP, strconv.Itoa(driver.launcherPort))
 		data, code, err := driver.launcher.call(ctx, http.MethodGet, addr, "/ranks/"+strconv.Itoa(index), nil)
-		if err == nil && code == http.StatusOK && json.Unmarshal(data, &launcher) == nil && launcher.Protocol == 1 &&
-			launcher.UID == ep.Member.Pod.UID &&
-			launcher.Rank != nil && *launcher.Rank == ep.Member.Slot && launcher.Size == len(target.Endpoints) && launcher.Local == 1 {
-			switch {
-			case launcher.State == "standby" && launcher.ID == "":
-				sample.State, sample.LayoutVerified = r.Standby, true
-				sample.CanBootstrap = driver.bootstrap
-				return sample
-			case (launcher.State == "dead" || launcher.State == "started") && launcher.ID != "" && len(launcher.ID) <= 128:
-				sample.Member.Instance = launcher.ID
-				sample.CanBootstrap = driver.bootstrap
-				sample.LayoutVerified = true
-				if launcher.State == "dead" {
-					sample.State = r.Terminal
-					return sample
-				}
-			}
+		if err != nil || code != http.StatusOK || json.Unmarshal(data, &launcher) != nil || launcher.Protocol != 1 ||
+			launcher.UID != ep.Member.Pod.UID || launcher.Rank == nil || *launcher.Rank != ep.Member.Slot ||
+			launcher.Size != len(target.Endpoints) || launcher.Local != 1 ||
+			ep.ReadInstance != "" && ep.ReadInstance != launcher.ID {
+			return sample
 		}
-	}
-	if driver.enabled && target.Recover && !sample.LayoutVerified {
-		return sample
+		switch {
+		case launcher.State == "standby" && launcher.ID == "":
+			sample.State = r.Standby
+		case (launcher.State == "dead" || launcher.State == "started") && launcher.ID != "" && len(launcher.ID) <= 128:
+			sample.Member.Instance = launcher.ID
+			if launcher.State == "dead" {
+				sample.State = r.Terminal
+			}
+		default:
+			return sample
+		}
+		sample.LayoutVerified = true
+		sample.CanBootstrap = driver.bootstrap && target.Recover
+		if launcher.State != "started" {
+			return sample
+		}
 	}
 	current := &rank{Rank: index, Address: driver.address(ep)}
 	probe := *driver.engine
-	if driver.enabled && !target.Recover {
+	if driver.enabled && !authenticated {
 		probe.apiKey = ""
 	}
 	probe.read(ctx, current)
