@@ -14,11 +14,14 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /workspace/app ./cmd
 
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /workspace/iro-gate ./cmd/iro-gate
+
 # --- Runtime stage ---
 FROM gcr.io/distroless/static:nonroot
 
 WORKDIR /
 COPY --from=builder /workspace/app .
+COPY --from=builder /workspace/iro-gate .
 
 USER 65532:65532
 
