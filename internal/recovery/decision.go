@@ -199,7 +199,7 @@ func canWithdraw(status *api.GroupStatus) bool {
 
 // The current membership cannot shrink past a lost leader or a second loss.
 func terminalLoss(status *api.GroupStatus, snap *Snapshot) string {
-	if !snap.matches(status.Admitted, Serving, Waiting, Paused, Terminal) {
+	if !snap.matches(status.Admitted, Serving, Waiting, Paused, Diagnosing, Terminal) {
 		return ""
 	}
 	lost := status.Excluded != nil
@@ -230,7 +230,7 @@ func confirming(fault *api.Member) Decision {
 
 //nolint:gocritic // Return the survivors, the terminal member and any policy veto.
 func split(snap *Snapshot, admitted []api.Member) ([]api.Member, *api.Member, string) {
-	if len(admitted) != len(snap.Samples) || !snap.matches(admitted, Serving, Waiting, Paused, Terminal) {
+	if len(admitted) != len(snap.Samples) || !snap.matches(admitted, Serving, Waiting, Paused, Diagnosing, Terminal) {
 		return nil, nil, "IncompleteRoster"
 	}
 	survivors := make([]api.Member, 0, len(admitted))
@@ -295,6 +295,11 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	if action.Kind == ScaleUp || action.Kind == ScaleDown || action.Kind == Pause || action.Kind == Drain {
 		if status.Reservation == nil || status.Reservation.LeaseUID == "" || status.Reservation.Releasing {
 			return hold("MissingReservation")
+		}
+	}
+	if action.Kind == Pause || action.Kind == ScaleDown && !action.Issued {
+		if d := diagnosis(status, obs.Snapshot, now); d.Step != "" {
+			return d
 		}
 	}
 	if !now.Before(action.Deadline.Time) && renewable(action) {

@@ -10,6 +10,26 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
 
+func diagnosis(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
+	peers, lost, reason := split(snap, status.Admitted)
+	if reason != "" || lost == nil || !slices.Equal(peers, status.Pending.Target) {
+		return hold("FaultChanged")
+	}
+	for _, member := range peers {
+		sample := &snap.Samples[member.Slot]
+		if sample.SuspectWorker != 0 && sample.SuspectWorker != int(lost.Slot) {
+			return hold("ConflictingDiagnosis")
+		}
+		if sample.State == Diagnosing {
+			if !now.Before(status.Pending.Deadline.Time) {
+				return hold("DiagnosisTimedOut")
+			}
+			return Decision{Step: Wait, Reason: "AwaitingDiagnosis"}
+		}
+	}
+	return Decision{}
+}
+
 func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	action := status.Pending
 	if action.Kind == ScaleUp {

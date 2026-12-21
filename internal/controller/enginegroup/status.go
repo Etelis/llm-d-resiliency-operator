@@ -27,7 +27,7 @@ func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		switch sample.State {
-		case r.Terminal, r.Waiting, r.Paused:
+		case r.Terminal, r.Waiting, r.Paused, r.Diagnosing:
 			status.Faulted = append(status.Faulted, sample.Member.Slot)
 		case r.Serving:
 		default:
