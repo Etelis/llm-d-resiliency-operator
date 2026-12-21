@@ -287,3 +287,51 @@ func TestObservationReportsConflictingFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveAdmittedRanks(t *testing.T) {
+	t.Parallel()
+	driver, target := runtimeFor(t, func(req *http.Request) (int, string) {
+		key := req.Header.Get("Authorization")
+		if req.Method != http.MethodGet {
+			t.Error("observer requested a mutation")
+		}
+		index, err := strconv.Atoi(strings.TrimPrefix(req.URL.Hostname(), "192.0.2."))
+		if err != nil {
+			t.Error(err)
+			return 400, ""
+		}
+		if index > 1 {
+			if key != "" || req.URL.Port() == "9256" {
+				t.Error("unadmitted target received private access")
+			}
+			return 401, ""
+		}
+		if req.URL.Port() == "9256" {
+			if key != "Bearer launcher-only" {
+				t.Error("wrong launcher key")
+			}
+			return 200, fmt.Sprintf(`{"protocol":1,"rank":%d,"pod_uid":"pod-%d","local_dp_size":1,`+
+				`"size":4,"state":"started","request_id":"first"}`, index, index)
+		}
+		if index != 0 || key != "Bearer test-only" {
+			t.Error("engine key used outside the admitted instance")
+		}
+		if req.URL.Path == "/health" {
+			return 200, ""
+		}
+		return 200, `{"schema_version":1,"total_engines":1,"engines":[{"id":0,"status":"healthy"}]}`
+	})
+	target.Recover = false
+	target.Endpoints[0].ReadInstance = "first"
+	target.Endpoints[1].ReadInstance = "stale"
+	snap := driver.Observe(t.Context(), target)
+	for i, sample := range snap.Samples {
+		want := r.Unknown
+		if i == 0 {
+			want = r.Serving
+		}
+		if sample.State != want || sample.CanBootstrap {
+			t.Errorf("unexpected observation at rank %d: %+v", i, sample)
+		}
+	}
+}

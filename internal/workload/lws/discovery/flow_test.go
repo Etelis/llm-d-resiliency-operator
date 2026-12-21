@@ -192,6 +192,9 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 	case "/health":
 		return 200, ""
 	case "/v1/fault_tolerance/status":
+		if req.Header.Get("Authorization") != "Bearer test-only" {
+			return http.StatusUnauthorized, ""
+		}
 		fault := ""
 		if run.state[index] == "unhealthy" {
 			fault = "FaultTolerancePause"
@@ -1093,10 +1096,27 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: initial.Spec.Set.Name}, parent))
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
 		must(t, run.rec.Client.Update(ctx, parent))
+		healthy := run.until("ObserveOnly")
+		if healthy.Status.Health != "Healthy" || healthy.Status.RouteID != initial.Status.RouteID {
+			t.Fatal("lost access to the admitted ranks")
+		}
+		prior, err := run.rec.Source.Inspect(ctx, healthy)
+		must(t, err)
+		if prior.Target.Recover || prior.Target.Endpoints[3].ReadInstance == "" {
+			t.Fatal("admitted observations must be read only")
+		}
+		changed := healthy.DeepCopy()
+		changed.Status.Admitted[3].RestartCount++
+		fresh, err := run.rec.Source.Inspect(ctx, changed)
+		must(t, err)
+		if fresh.Target.Same(&prior.Target) || fresh.Target.Endpoints[3].ReadInstance != "" ||
+			fresh.Target.Endpoints[0].ReadInstance == "" {
+			t.Fatal("read access followed a changed container")
+		}
 		run.fail()
 		observed := run.until("ObserveOnly")
 		if observed.Status.Mode != api.Observe || observed.Spec != initial.Spec ||
-			len(run.calls) > 0 || observed.Status.Pending != nil {
+			!slices.Equal(observed.Status.Faulted, []int32{3}) || len(run.calls) > 0 || observed.Status.Pending != nil {
 			t.Fatal("prior mode authorized a repair")
 		}
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})

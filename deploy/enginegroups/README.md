@@ -53,6 +53,10 @@ Manual and automatic scaling stay with the workload controllers. With two leader
 leader, the settled EngineGroup count follows 2, 4, 1. IRO never changes the desired replicas or group size.
 A replacement leader UID creates a new group. A replacement worker rejoins the existing group.
 Removing enrollment suspends an active checkpoint. Set `Observe` to pause recovery while retaining visibility.
+A live manager keeps authenticated reads only for matching, previously admitted gated decode ranks.
+Other observation targets get unauthenticated probes. An inaccessible rank reports unknown.
+Pausing recovery does not undo a drain or a dispatched command. IRO can still withdraw a provisional route.
+Re-enable `Recover` on the same owner to continue from the checkpoint. Keep the live Role until cleanup finishes.
 
 ### Live recovery prerequisites
 

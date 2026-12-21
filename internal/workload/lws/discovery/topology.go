@@ -427,6 +427,14 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		ep.Member.Slot = missing.Slot
 		ep.Absent = true
 	}
-	topology.Target.Recover = topology.Target.Recover && topology.Gated && topology.Isolated
+	managed := topology.Gated && topology.Isolated && spec.Role == "decode"
+	topology.Target.Recover = topology.Target.Recover && managed
+	if managed && scope.mode == api.Observe {
+		for _, member := range group.Status.Admitted {
+			if member.Slot >= 0 && member.Slot < spec.Size && matches(&member, &topology.Target.Endpoints[member.Slot]) {
+				topology.Target.Endpoints[member.Slot].ReadInstance = member.Instance
+			}
+		}
+	}
 	return topology, nil
 }
