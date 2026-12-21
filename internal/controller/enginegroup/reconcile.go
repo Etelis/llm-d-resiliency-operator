@@ -180,9 +180,6 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		if status.Pending != nil && status.Pending.Kind == r.Resume {
 			return rec.hold(ctx, group, before, decision.Reason)
 		}
-		if status.Pending == nil {
-			r.CancelClaim(status)
-		}
 		phase, reason, delay = "Blocked", decision.Reason, cfg.ObservationInterval
 	case r.Ready:
 		phase, reason, delay = "Serving", decision.Reason, backstop
@@ -194,7 +191,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 		if status.Excluded != nil {
 			available, err := rec.canGrow(ctx, group, cfg.MaxConcurrentGrowthPerSet)
 			if err != nil {
-				return ctrl.Result{}, err
+				return retry(cfg, err)
 			}
 			if !available {
 				r.CancelClaim(status)

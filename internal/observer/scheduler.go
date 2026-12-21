@@ -26,6 +26,7 @@ type entry struct {
 	sample   *r.Snapshot
 	at       time.Time
 	since    time.Time
+	expires  time.Time
 	interval time.Duration
 }
 
@@ -87,7 +88,7 @@ func (s *Scheduler) Watch(key types.NamespacedName, uid types.UID, target *r.Tar
 		s.queue.Add(key)
 	}
 	item.interval = interval
-	if !item.at.IsZero() && time.Since(item.at) > s.timeout+2*interval {
+	if !item.expires.IsZero() && time.Now().After(item.expires) {
 		s.queue.Add(key)
 		return r.Observation{}
 	}
@@ -111,12 +112,13 @@ func (s *Scheduler) poll(ctx context.Context, key types.NamespacedName) {
 		return
 	}
 	delay := item.interval
-	gap := item.sample == nil || sample == nil || start.Sub(item.at) > s.timeout+2*delay
+	gap := item.sample == nil || sample == nil || start.After(item.expires)
 	changed := gap || !slices.Equal(item.sample.Samples, sample.Samples)
 	if gap || changed && !sameLosses(item.sample.Samples, sample.Samples) {
 		item.since = start
 	}
 	item.sample, item.at = sample, start
+	item.expires = start.Add(s.timeout + 2*delay)
 	s.mu.Unlock()
 	if changed {
 		group := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: item.uid}}
