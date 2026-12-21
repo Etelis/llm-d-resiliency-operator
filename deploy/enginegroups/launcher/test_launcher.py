@@ -57,7 +57,8 @@ class TestLauncher(unittest.TestCase):
         self.spawn.assert_called_once()
         self.assertEqual(self.spawn.call_args.kwargs["env"]["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"], "1")
         self.spawn.return_value.poll.return_value = 1
-        self.assertEqual(self.launcher.status()["state"], "dead")
+        with patch("launcher.os.getpid", return_value=1), patch("launcher.os.waitpid", side_effect=ChildProcessError):
+            self.assertEqual(self.launcher.status()["state"], "dead")
         self.launcher.launch(self.request)
         self.spawn.assert_called_once()
         for change in ({"master_ip": "192.0.2.11"}, {"request_id": "other"}, {"initial": True}):
@@ -110,3 +111,19 @@ class TestLauncher(unittest.TestCase):
             conn.request("POST", "/ranks/3", json.dumps(self.request), {"Authorization": f"Bearer {token}"})
             self.assertEqual(conn.getresponse().status, status)
         self.spawn.assert_called_once()
+
+    def test_dead_requires_all_descendants_to_exit(self):
+        self.launcher.launch(self.request)
+        self.spawn.return_value.poll.return_value = 1
+        with patch("launcher.os.getpid", return_value=1), patch("launcher.os.waitpid") as wait:
+            wait.side_effect = [(41, 0), (0, 0), (42, 0), ChildProcessError()]
+            self.assertEqual(self.launcher.status()["state"], "unknown")
+            self.assertEqual(self.launcher.status()["state"], "dead")
+            self.assertEqual(wait.call_count, 4)
+
+    def test_no_terminal_proof_outside_pid_one(self):
+        self.launcher.launch(self.request)
+        self.spawn.return_value.poll.return_value = 1
+        with patch("launcher.os.getpid", return_value=42), patch("launcher.os.waitpid") as wait:
+            self.assertEqual(self.launcher.status()["state"], "unknown")
+            wait.assert_not_called()

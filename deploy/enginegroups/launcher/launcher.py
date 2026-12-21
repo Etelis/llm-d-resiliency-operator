@@ -54,12 +54,29 @@ class Launcher:
                 pass
         self.stopping = False
 
+    @staticmethod
+    def descendants_gone():
+        # PID 1 adopts orphaned engine workers, including new process groups.
+        if os.getpid() != 1:
+            return False
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return True
+            except OSError:
+                return False
+            if pid == 0:
+                return False
+
     def status(self):
         with self.lock:
             if self.process is None:
                 state = "unknown" if self.stamp.exists() else "standby"
+            elif self.process.poll() is None:
+                state = "started"
             else:
-                state = "started" if self.process.poll() is None else "dead"
+                state = "dead" if self.descendants_gone() else "unknown"
             return {
                 "protocol": 1,
                 "pod_uid": self.uid,
