@@ -369,13 +369,7 @@ func TestRecoveryThroughController(t *testing.T) {
 		if err := run.rec.Reader.Get(ctx, key, pod); !apierrors.IsNotFound(err) {
 			t.Fatalf("victim still exists: %v", err)
 		}
-		worker := run.pods[3].DeepCopy()
-		worker.UID = "new-pod"
-		worker.ResourceVersion = ""
-		worker.Status.ContainerStatuses[0].ContainerID = "new-container"
-		must(t, run.rec.Client.Create(ctx, worker))
-		run.standby = true
-		run.instance[3] = ""
+		run.addStandby("new-pod")
 		full := run.until("AllMembersServing")
 		if !meta.IsStatusConditionTrue(full.Status.Conditions, "FullCapacity") || len(full.Status.Admitted) != 4 ||
 			full.Status.Admitted[3].Pod.UID != "new-pod" || full.Status.GrowthClaim != "" || full.Status.Excluded != nil ||
@@ -1090,6 +1084,42 @@ func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
 	})
 }
 
+func (run *flow) setMode(group *api.EngineGroup, mode string) {
+	run.t.Helper()
+	parent, ctx := d.Parent(), run.t.Context()
+	key := client.ObjectKey{Namespace: run.key.Namespace, Name: group.Spec.Set.Name}
+	must(run.t, run.rec.Reader.Get(ctx, key, parent))
+	parent.SetAnnotations(map[string]string{d.ModeKey: mode, d.ModelKey: "model"})
+	must(run.t, run.rec.Client.Update(ctx, parent))
+}
+
+func TestSuspendAfterLaunch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newGrowth(t)
+		start := run.until(r.ScaleUp)
+		id := start.Status.Pending.ID
+		run.until("CommandIssued")
+		run.tick()
+		if run.standby || run.instance[3] != id {
+			t.Fatal("expected a launched replacement")
+		}
+		calls := len(run.calls)
+		run.setMode(start, api.Observe)
+		run.until("RecoveryPaused")
+		held := run.tick().Status
+		if held.Pending == nil || held.Pending.ID != id || !held.Pending.Issued || held.GrowthClaim != api.GrowthAdmitted ||
+			held.RouteID != "" || !meta.IsStatusConditionTrue(held.Conditions, "Blocked") || len(run.calls) != calls {
+			t.Fatal("suspended growth lost its claim or changed traffic")
+		}
+		run.setMode(start, api.Recover)
+		after := run.until("AllMembersServing")
+		if after.Status.LastCommandID != id || after.Status.GrowthClaim != "" || len(run.calls) != calls {
+			t.Fatal("resuming a completed launch must consume its receipt without replay")
+		}
+	})
+}
+
 func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -1098,11 +1128,8 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		if initial.Status.Mode != api.Recover {
 			t.Fatal("missing recovery mode")
 		}
-		parent := d.Parent()
 		ctx := t.Context()
-		must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: initial.Spec.Set.Name}, parent))
-		parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
-		must(t, run.rec.Client.Update(ctx, parent))
+		run.setMode(initial, api.Observe)
 		healthy := run.until("ObserveOnly")
 		if why(healthy, "Available") != "Healthy" || healthy.Status.RouteID != initial.Status.RouteID {
 			t.Fatal("lost access to the admitted ranks")
@@ -1126,8 +1153,7 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 			!slices.Equal(observed.Status.Faulted, []int32{3}) || len(run.calls) > 0 || observed.Status.Pending != nil {
 			t.Fatal("prior mode authorized a repair")
 		}
-		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
-		must(t, run.rec.Client.Update(ctx, parent))
+		run.setMode(initial, api.Recover)
 		resumed := run.until("ServiceVerified")
 		if resumed.UID != initial.UID || resumed.Status.Mode != api.Recover || len(resumed.Status.Admitted) != 3 {
 			t.Fatal("live enrollment did not recover the same replica")
