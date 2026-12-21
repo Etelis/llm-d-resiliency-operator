@@ -5,6 +5,7 @@
 package gate
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httputil"
@@ -18,6 +19,7 @@ import (
 )
 
 const (
+	ReadyPath   = "/iro/ready"
 	StatusPath  = "/iro/routing"
 	UIDHeader   = "X-Iro-Pod-Uid"
 	RouteHeader = "X-Iro-Route"
@@ -39,6 +41,7 @@ type Gate struct {
 	last     string
 	retired  map[string]bool
 	next     http.Handler
+	ready    func(context.Context) bool
 }
 
 func Stamp(uid types.UID, action string, pod types.UID, open bool) string {
@@ -54,7 +57,7 @@ func ClosedFor(token string, group, pod types.UID) bool {
 	return group != "" && pod != "" && len(parts) == 4 && parts[2] != "" && token == Stamp(group, parts[2], pod, false)
 }
 
-func New(uid types.UID, path string, upstream *url.URL, token string) *Gate {
+func New(uid types.UID, path string, upstream *url.URL, token string, ready func(context.Context) bool) *Gate {
 	proxy := &httputil.ReverseProxy{Rewrite: func(req *httputil.ProxyRequest) {
 		req.SetURL(upstream)
 		req.Out.Header.Del(RouteHeader)
@@ -68,7 +71,7 @@ func New(uid types.UID, path string, upstream *url.URL, token string) *Gate {
 		resp.Header.Del(UIDHeader)
 		return nil
 	}}
-	return &Gate{uid: uid, path: path, next: proxy, boot: uuid.NewUUID(), retired: map[string]bool{}}
+	return &Gate{uid: uid, path: path, next: proxy, ready: ready, boot: uuid.NewUUID(), retired: map[string]bool{}}
 }
 
 // Read the single Downward API item under the same lock used for admission.
@@ -100,6 +103,18 @@ func (g *Gate) enter(probe bool) (Report, bool) {
 
 func (g *Gate) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path := req.URL.Path
+	if req.Method == http.MethodGet && path == ReadyPath {
+		w.Header().Set("Cache-Control", "no-store")
+		before, open := g.enter(true)
+		if open && g.ready != nil && g.ready(req.Context()) {
+			if after, stillOpen := g.enter(true); stillOpen && after.Route == before.Route {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if req.Method == http.MethodGet && path == StatusPath {
 		report, _ := g.enter(true)
 		w.Header().Set("Content-Type", "application/json")

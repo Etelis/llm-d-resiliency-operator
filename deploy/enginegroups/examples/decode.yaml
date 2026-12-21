@@ -100,8 +100,10 @@ spec:
             readinessProbe:
               httpGet:
                 port: inference
-                path: /health
-              periodSeconds: 5
+                path: /iro/ready
+              periodSeconds: 2
+              timeoutSeconds: 2
+              failureThreshold: 1
             volumeMounts:
               - name: route
                 mountPath: /etc/iro

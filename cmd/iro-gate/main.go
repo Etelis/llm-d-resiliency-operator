@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 )
 
@@ -40,9 +42,14 @@ func main() {
 	if uid == "" || *port < 1 || *port > 65535 || *upstream < 1 || *upstream > 65535 || *port == *upstream {
 		log.Fatal("invalid Pod UID or ports")
 	}
+	slot, err := strconv.Atoi(os.Getenv("LWS_WORKER_INDEX"))
+	if err != nil || slot < 0 || slot > 255 {
+		log.Fatal("invalid LWS_WORKER_INDEX")
+	}
+	ready := vllm.LocalReadiness(slot, *upstream, token)
 	address := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", *upstream)}
 	server := http.Server{
-		Addr: fmt.Sprintf(":%d", *port), Handler: gate.New(uid, *path, address, token),
+		Addr: fmt.Sprintf(":%d", *port), Handler: gate.New(uid, *path, address, token, ready),
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
 	}
 	log.Fatal(server.ListenAndServe())

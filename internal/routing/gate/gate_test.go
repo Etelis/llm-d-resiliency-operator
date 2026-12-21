@@ -4,6 +4,7 @@
 package gate_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,7 @@ func TestCloseWithActiveRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "token")
-	proxy := gate.New("pod", path, upstream, "")
+	proxy := gate.New("pod", path, upstream, "", nil)
 	set := func(value string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
@@ -95,7 +96,7 @@ func TestSupersededStampAndPrivateUpstream(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "token")
-	proxy := gate.New("pod", path, upstream, "private")
+	proxy := gate.New("pod", path, upstream, "private", nil)
 	check := func(token, method, endpoint string, want int) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
@@ -116,4 +117,48 @@ func TestSupersededStampAndPrivateUpstream(t *testing.T) {
 	check(gate.Stamp("group", "two", "pod", false), http.MethodGet, gate.StatusPath, 200)
 	check(old, http.MethodPost, "/v1/completions", 503)
 	check(gate.Stamp("group", "three", "pod", true), http.MethodPost, "/v1/completions", 200)
+}
+
+func TestReadinessRequiresOpenRouteAndLocalRead(t *testing.T) {
+	t.Parallel()
+	token := filepath.Join(t.TempDir(), "route")
+	set := func(stamp string) {
+		t.Helper()
+		if err := os.WriteFile(token, []byte(stamp), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := gate.Stamp("group", "offer", "pod", true)
+	closed := gate.Stamp("group", "withdraw", "pod", false)
+	healthy, revoke, calls := false, false, 0
+	proxy := gate.New("pod", token, &url.URL{}, "", func(context.Context) bool {
+		calls++
+		if revoke {
+			set(closed)
+		}
+		return healthy
+	})
+	check := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/iro/ready", http.NoBody))
+		if w.Code != want {
+			t.Fatalf("readiness HTTP %d, want %d", w.Code, want)
+		}
+	}
+	check(503)
+
+	set(closed)
+	check(503)
+	if calls != 0 {
+		t.Fatal("probe touched closed engine")
+	}
+	set(open)
+	check(503)
+	healthy = true
+	check(200)
+	revoke = true
+	check(503)
+	set(open)
+	check(503)
 }
