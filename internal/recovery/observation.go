@@ -14,17 +14,18 @@ import (
 )
 
 const (
-	Serving   = "Serving"
-	Waiting   = "Waiting"
-	Paused    = "Paused"
-	Succeeded = "Succeeded"
-	Running   = "Running"
-	Failed    = "Failed"
-	Missing   = "Missing"
-	Terminal  = "Terminal"
-	Unknown   = "Unknown"
-	Standby   = "Standby"
-	Starting  = "Starting"
+	Serving    = "Serving"
+	Waiting    = "Waiting"
+	Diagnosing = "Diagnosing"
+	Paused     = "Paused"
+	Succeeded  = "Succeeded"
+	Running    = "Running"
+	Failed     = "Failed"
+	Missing    = "Missing"
+	Terminal   = "Terminal"
+	Unknown    = "Unknown"
+	Standby    = "Standby"
+	Starting   = "Starting"
 )
 
 type Endpoint struct {
@@ -67,6 +68,9 @@ type Sample struct {
 	CommandState   string
 	LayoutVerified bool
 	CanBootstrap   bool
+	// SuspectWorker is a reported worker slot, zero for no report and
+	// negative for an inconsistent report. Only Terminal proves a loss.
+	SuspectWorker int
 }
 
 type Snapshot struct {

@@ -311,3 +311,53 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 		t.Fatal("resumed unpaused survivor", got)
 	}
 }
+
+func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{r.Pause, r.ScaleDown} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			status, obs := incident()
+			status.RouteID, status.DrainID = "", "drain"
+			status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+			status.Pending = &api.Action{
+				Kind: kind, ID: "action", Target: slices.Clone(status.Admitted[:3]),
+				StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
+			}
+			for i := range 3 {
+				obs.Snapshot.Samples[i].State = r.Waiting
+			}
+			sample := &obs.Snapshot.Samples[1]
+			sample.State = r.Diagnosing
+			if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Wait || got.Reason != "AwaitingDiagnosis" {
+				t.Fatalf("unissued %s: %+v", kind, got)
+			}
+			got := r.Decide(status, obs, &r.Config{}, status.Pending.Deadline.Time)
+			if got.Step != r.Hold || got.Reason != "DiagnosisTimedOut" {
+				t.Fatal(got)
+			}
+			if kind == r.Pause {
+				status.Pending.Issued = true
+				status.Pending.Participants = []int32{0}
+				if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Wait || got.Reason != "AwaitingDiagnosis" {
+					t.Fatalf("issued pause: %+v", got)
+				}
+			}
+			sample.State = r.Waiting
+			for _, slot := range []int{1, 2, -1} {
+				sample.SuspectWorker = slot
+				if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Hold || got.Reason != "ConflictingDiagnosis" {
+					t.Fatalf("suspect %d: %+v", slot, got)
+				}
+			}
+			sample.SuspectWorker = 3
+			want := r.Execute
+			if kind == r.Pause {
+				want = r.Commit
+			}
+			if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != want {
+				t.Fatal(got)
+			}
+		})
+	}
+}

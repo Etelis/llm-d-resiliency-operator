@@ -62,7 +62,7 @@ func TestRuntimeIdentities(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []string{
 		"valid", "unsupported", "foreign", "missing", "wrong-rank", "shared-pod",
-		"standby", "stale-health",
+		"standby", "stale-health", "diagnosing",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			t.Parallel()
@@ -88,6 +88,9 @@ func TestRuntimeIdentities(t *testing.T) {
 						index++
 					}
 					state := "healthy"
+					if tc == "diagnosing" {
+						state = tc
+					}
 					if tc == "valid" && index == 3 {
 						state = "dead"
 					}
@@ -128,6 +131,8 @@ func TestRuntimeIdentities(t *testing.T) {
 					expect = r.Starting
 				case "standby":
 					expect = r.Standby
+				case "diagnosing":
+					expect = r.Diagnosing
 				case "stale-health":
 					expect = r.Unknown
 				case "valid":
@@ -239,6 +244,44 @@ func TestIdleRequiresBothGauges(t *testing.T) {
 			peer.Instance = "first"
 			if err := driver.Idle(t.Context(), target, []api.Member{peer}); (err == nil) != (name == "idle") {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestObservationReportsConflictingFailures(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mask string
+		want int
+	}{
+		{"null", 0},
+		{"[0,0,0,0]", 0},
+		{"[0,0,1,0]", 2},
+		{"[1,0,0,0]", -1},
+		{"[0,0,1,1]", -1},
+		{"[0,0,2,0]", -1},
+		{"[0,0]", -1},
+	} {
+		t.Run(tc.mask, func(t *testing.T) {
+			t.Parallel()
+			driver, target := runtimeFor(t, func(req *http.Request) (int, string) {
+				if req.URL.Hostname() != "192.0.2.0" {
+					return 404, ""
+				}
+				switch req.URL.Path {
+				case "/ranks/0":
+					return 200, `{"protocol":1,"rank":0,"pod_uid":"pod-0","local_dp_size":1,"size":4,"state":"started","request_id":"initial"}`
+				case "/health":
+					return 200, ""
+				case "/v1/fault_tolerance/status":
+					return 200, fmt.Sprintf(`{"schema_version":1,"engines":[{"id":0,"status":"unhealthy","mask":%s}]}`, tc.mask)
+				}
+				return 404, ""
+			})
+			sample := driver.Observe(t.Context(), target).Samples[0]
+			if sample.State != r.Waiting || sample.SuspectWorker != tc.want {
+				t.Fatal(sample)
 			}
 		})
 	}

@@ -181,13 +181,36 @@ func (driver *Runtime) observe(ctx context.Context, target *r.Target, index int)
 		sample.State = r.Terminal
 	case current.serving():
 		sample.State = r.Serving
+	case current.Status == "diagnosing":
+		sample.State = r.Diagnosing
 	case current.Status == "unhealthy" && current.Health == http.StatusOK:
+		sample.SuspectWorker = suspect(current.Mask, len(target.Endpoints))
 		sample.State = r.Waiting
 		if current.FaultInfo == "FaultTolerancePause" {
 			sample.State = r.Paused
 		}
 	}
 	return sample
+}
+
+func suspect(mask []int, size int) int {
+	if mask == nil {
+		return 0
+	}
+	if len(mask) != size {
+		return -1
+	}
+	var slot int
+	for i, bit := range mask {
+		if bit == 0 {
+			continue
+		}
+		if bit != 1 || i == 0 || slot != 0 {
+			return -1
+		}
+		slot = i
+	}
+	return slot
 }
 
 func (driver *Runtime) address(ep *r.Endpoint) string {
