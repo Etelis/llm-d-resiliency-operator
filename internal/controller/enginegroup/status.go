@@ -48,21 +48,20 @@ func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 			verified = false
 		}
 	}
+	health := "Unavailable"
 	capacity := metav1.ConditionFalse
 	switch {
 	case full && (!managed || verified) && status.Excluded == nil:
-		status.Health = "Healthy"
+		health = "Healthy"
 		if managed {
 			capacity = metav1.ConditionTrue
 		}
 	case verified && status.Excluded != nil:
-		status.Health = "Degraded"
+		health = "Degraded"
 	case len(status.Unknown) > 0 && len(status.Faulted) == 0:
-		status.Health = r.Unknown
+		health = r.Unknown
 	case !managed || len(status.Faulted) > 0:
-		status.Health = "Unhealthy"
-	default:
-		status.Health = "Unavailable"
+		health = "Unhealthy"
 	}
 	available := metav1.ConditionFalse
 	if verified {
@@ -71,8 +70,8 @@ func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 	if !managed {
 		available, capacity = metav1.ConditionUnknown, metav1.ConditionUnknown
 	}
-	condition(group, "Available", available, status.Health)
-	condition(group, "FullCapacity", capacity, status.Health)
+	condition(group, "Available", available, health)
+	condition(group, "FullCapacity", capacity, health)
 }
 
 func condition(group *api.EngineGroup, kind string, state metav1.ConditionStatus, reason string) {
@@ -82,23 +81,21 @@ func condition(group *api.EngineGroup, kind string, state metav1.ConditionStatus
 }
 
 func clearObservation(group *api.EngineGroup, reason string) {
-	group.Status.Health = r.Unknown
+	group.Status.Faulted = nil
 	group.Status.Unknown = nil
 	condition(group, "Available", metav1.ConditionUnknown, reason)
 	condition(group, "FullCapacity", metav1.ConditionUnknown, reason)
 }
 
 func (rec *Reconciler) save(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
-	phase, reason string, delay time.Duration,
+	blocked bool, reason string, delay time.Duration,
 ) (ctrl.Result, error) {
 	status := &group.Status
-	status.ObservedGeneration = group.Generation
-	status.Phase, status.Reason = phase, reason
-	blocked := metav1.ConditionFalse
-	if phase == "Blocked" {
-		blocked = metav1.ConditionTrue
+	state := metav1.ConditionFalse
+	if blocked {
+		state = metav1.ConditionTrue
 	}
-	condition(group, "Blocked", blocked, reason)
+	condition(group, "Blocked", state, reason)
 	for i := range status.Conditions {
 		current := &status.Conditions[i]
 		prior := meta.FindStatusCondition(before.Conditions, current.Type)
@@ -113,7 +110,8 @@ func (rec *Reconciler) save(ctx context.Context, group *api.EngineGroup, before 
 		return ctrl.Result{}, err
 	}
 	if rec.Recorder != nil {
-		if status.Phase == "Blocked" && (before.Phase != status.Phase || before.Reason != reason) {
+		if prior := meta.FindStatusCondition(before.Conditions, "Blocked"); blocked &&
+			(prior == nil || prior.Status != state || prior.Reason != reason) {
 			rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "RecoveryBlocked", "Reconcile", "Recovery held: %s", reason)
 		}
 		if !slices.Equal(status.Faulted, before.Faulted) && len(status.Faulted) > 0 {

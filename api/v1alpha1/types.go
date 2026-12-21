@@ -33,15 +33,16 @@ const (
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:shortName=eg,scope=Namespaced
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="Set",type=string,JSONPath=`.spec.setRef.name`
-// +kubebuilder:printcolumn:name="Role",type=string,JSONPath=`.spec.role`
+// +kubebuilder:printcolumn:name="Set",type=string,priority=1,JSONPath=`.spec.setRef.name`
+// +kubebuilder:printcolumn:name="Role",type=string,priority=1,JSONPath=`.spec.role`
 // +kubebuilder:printcolumn:name="LWS",type=string,JSONPath=`.spec.lwsRef.name`
 // +kubebuilder:printcolumn:name="Index",type=string,JSONPath=`.spec.groupIndex`
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.mode`
-// +kubebuilder:printcolumn:name="Health",type=string,JSONPath=`.status.health`
-// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
+// +kubebuilder:printcolumn:name="FullCapacity",type=string,JSONPath=`.status.conditions[?(@.type=="FullCapacity")].status`
+// +kubebuilder:printcolumn:name="Blocked",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].status`
 // +kubebuilder:printcolumn:name="Action",type=string,JSONPath=`.status.pendingAction.kind`
-// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.reason`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].reason`
 type EngineGroup struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -117,15 +118,11 @@ type Action struct {
 type GroupStatus struct {
 	// Mode reflects enrollment on the live owner and role.
 	// +kubebuilder:validation:Enum=Observe;Recover
-	Mode               string   `json:"mode,omitempty"`
-	ObservedGeneration int64    `json:"observedGeneration,omitempty"`
-	Health             string   `json:"health,omitempty"`
-	Phase              string   `json:"phase,omitempty"`
-	Reason             string   `json:"reason,omitempty"`
-	Faulted            []int32  `json:"faulted,omitempty"`
-	Unknown            []int32  `json:"unknown,omitempty"`
-	Admitted           []Member `json:"admitted,omitempty"`
-	Excluded           *Member  `json:"excluded,omitempty"`
+	Mode     string   `json:"mode,omitempty"`
+	Faulted  []int32  `json:"faulted,omitempty"`
+	Unknown  []int32  `json:"unknown,omitempty"`
+	Admitted []Member `json:"admitted,omitempty"`
+	Excluded *Member  `json:"excluded,omitempty"`
 	// GrowthClaim counts planned disruptions only. A pending claim never closes gates.
 	// +kubebuilder:validation:Enum=Pending;Admitted
 	GrowthClaim   string  `json:"growthClaim,omitempty"`

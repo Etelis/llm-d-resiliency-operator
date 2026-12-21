@@ -49,7 +49,7 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 		if err := r.Finish(&group.Status, nil, nil, string(uuid.NewUUID()), time.Now()); err != nil {
 			return ctrl.Result{}, err
 		}
-		return rec.save(ctx, group, before, "Blocked", "RouteRevoked", time.Second)
+		return rec.save(ctx, group, before, true, "RouteRevoked", time.Second)
 	}
 	cfg, err := rec.config(ctx)
 	if err != nil || !rec.Enabled {
@@ -58,7 +58,7 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 	if err := r.Finish(&group.Status, nil, &cfg, string(uuid.NewUUID()), time.Now()); err != nil {
 		return ctrl.Result{}, err
 	}
-	return rec.save(ctx, group, before, "Recovering", "OfferWithdrawn", cfg.ProgressInterval)
+	return rec.save(ctx, group, before, false, "OfferWithdrawn", cfg.ProgressInterval)
 }
 
 func (rec *Reconciler) retire(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus) (ctrl.Result, error) {
@@ -77,7 +77,7 @@ func (rec *Reconciler) retire(ctx context.Context, group *api.EngineGroup, befor
 		}
 		if !gone {
 			clearObservation(group, "Retiring")
-			return rec.save(ctx, group, before, "Retiring", "WaitingForPodRemoval", 5*time.Second)
+			return rec.save(ctx, group, before, false, "WaitingForPodRemoval", 5*time.Second)
 		}
 	}
 	return rec.finalize(ctx, group)
