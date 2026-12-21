@@ -156,8 +156,18 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if !snap.matches(status.Admitted) || status.Admitted[0].Slot != 0 {
 		return hold("MemberChanged")
 	}
+	reason := terminalLoss(status, snap)
+	if canWithdraw(status) && reason != "" && cfg.ConfirmWindow > 0 && !obs.Started.Before(obs.Since.Add(cfg.ConfirmWindow)) {
+		return Decision{Step: Withdraw, Reason: reason}
+	}
 	if status.Pending != nil {
 		return progress(status, &obs, cfg, now)
+	}
+	if status.DrainID != "" && status.RouteID == "" {
+		if reason != "" {
+			return hold(reason)
+		}
+		return hold("RouteRevoked")
 	}
 	if status.DrainID != "" || status.RouteID == "" {
 		return hold("IncompleteCheckpoint")
@@ -179,6 +189,33 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 		return confirming(fault)
 	}
 	return disruption(status, survivors)
+}
+
+func canWithdraw(status *api.GroupStatus) bool {
+	action := status.Pending
+	return status.RouteID != "" && status.DrainID == "" &&
+		(action == nil || !action.Issued && action.ID != "" && (action.Kind == Drain || action.Kind == Replace))
+}
+
+// The current membership cannot shrink past a lost leader or a second loss.
+func terminalLoss(status *api.GroupStatus, snap *Snapshot) string {
+	if !snap.matches(status.Admitted, Serving, Waiting, Paused, Terminal) {
+		return ""
+	}
+	lost := status.Excluded != nil
+	for _, member := range status.Admitted {
+		if snap.Samples[member.Slot].State != Terminal {
+			continue
+		}
+		if member.Slot == 0 {
+			return "LeaderLost"
+		}
+		if lost {
+			return "MultipleFailures"
+		}
+		lost = true
+	}
+	return ""
 }
 
 func confirmed(status *api.GroupStatus, obs *Observation, cfg *Config, fault *api.Member) bool {
