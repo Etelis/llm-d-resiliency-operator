@@ -73,10 +73,11 @@ Provision the following before enrolling the example.
   The gate's `/iro/ready` requires a current open route and a healthy local rank with no unresolved command.
   Use it for readiness only. A parked rank can return 200 on `/health`.
 - Provide the gateway at `http://iro-gateway:8080` or override `--recovery-router`. Mark trusted gateway
-  and picker Pods with `iro.llm-d.ai/gateway: "true"`. Configure the InferencePool to use only port 8200 and
+  and picker Pods with `iro.llm-d.ai/gateway: "true"`. Configure a decode-only pool for port 8200 and
   respect `llm-d.ai/active-ports`. The picker must restrict the probe to the requested eligible endpoint
   using `X-Llm-D-Pin-Host-Port` and preserve `X-Iro-Pod-Uid` and `X-Iro-Route` on responses to IRO.
-  Strip pin headers from external clients and isolate `/iro/routing`. Verify this integration separately.
+  Strip pin headers from external clients and isolate `/iro/routing`. For a gateway serving
+  disaggregated requests, use the [PD routing profile](router/README.md) to pin only decode.
 - Use `restartPolicy: None`, `startupPolicy: LeaderCreated` and one externally balanced DP rank per Pod.
   Apply the example's gate, launcher, labels and closed annotations to both templates if they differ.
   Mount the Downward API as a directory so the kubelet can refresh the route file.

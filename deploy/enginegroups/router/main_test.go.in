@@ -1,0 +1,49 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+)
+
+func TestDecodePin(t *testing.T) {
+	p, err := newFilter("verify", nil, nil)
+	require.NoError(t, err)
+	_, global := p.(requesthandling.Screener)
+	require.False(t, global)
+	f := p.(scheduling.Filter)
+	ep := func(ip, port, role string) scheduling.Endpoint {
+		return scheduling.NewEndpoint(&datalayer.EndpointMetadata{Address: ip, Port: port, Labels: map[string]string{bylabel.RoleLabel: role}}, nil, nil)
+	}
+	pre := ep("192.0.2.1", "8000", bylabel.RolePrefill)
+	first := ep("192.0.2.2", "8200", bylabel.RoleDecode)
+	second := ep("192.0.2.3", "8200", bylabel.RoleDecode)
+	all := []scheduling.Endpoint{pre, first, second}
+	for _, tc := range []struct {
+		name, pin string
+		want      []scheduling.Endpoint
+	}{
+		{"no_pin", "", []scheduling.Endpoint{first, second}},
+		{"chosen_decode", "192.0.2.3:8200", []scheduling.Endpoint{second}},
+		{"absent", "192.0.2.100:8200", nil},
+		{"wrong_port", "192.0.2.2:8000", nil},
+		{"prefill", "192.0.2.1:8000", nil},
+		{"malformed", "192.0.2.2", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &scheduling.InferenceRequest{Headers: map[string]string{routing.EndpointPinHeader: tc.pin}}
+			decodes := bylabel.NewDecodeRole().Filter(t.Context(), req, all)
+			require.Equal(t, tc.want, f.Filter(t.Context(), req, decodes))
+			require.Equal(t, []scheduling.Endpoint{pre}, bylabel.NewPrefillRole().Filter(t.Context(), req, all))
+		})
+	}
+}

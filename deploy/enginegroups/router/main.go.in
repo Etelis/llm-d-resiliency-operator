@@ -1,0 +1,46 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Command iro-epp adds a scheduling filter to the llm-d endpoint picker.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/llm-d/llm-d-router/cmd/epp/runner"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/endpointpin"
+)
+
+const pinType = "endpoint-pin-filter"
+
+type pinFilter struct {
+	name plugin.TypedName
+	pin  *endpointpin.Screener
+}
+
+var _ scheduling.Filter = (*pinFilter)(nil)
+
+func newFilter(name string, _ *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
+	return &pinFilter{name: plugin.TypedName{Type: pinType, Name: name}, pin: endpointpin.New()}, nil
+}
+
+func (f *pinFilter) TypedName() plugin.TypedName { return f.name }
+
+// Only the decode profile uses the pin. Registering the screener globally
+// would also remove the prefill endpoints needed for a disaggregated probe.
+func (f *pinFilter) Filter(ctx context.Context, req *scheduling.InferenceRequest, endpoints []scheduling.Endpoint) []scheduling.Endpoint {
+	return f.pin.Screen(ctx, req, endpoints)
+}
+
+func main() {
+	plugin.Register(pinType, plugin.StabilityAlpha, newFilter)
+	if err := runner.NewRunner().Run(ctrl.SetupSignalHandler()); err != nil {
+		os.Exit(1)
+	}
+}
