@@ -1,0 +1,129 @@
+# Opt-in example. The inference pool and network isolation are external.
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: deepseek-decode
+  annotations:
+    iro.llm-d.ai/mode: Recover
+    iro.llm-d.ai/role: decode
+    iro.llm-d.ai/model: deepseek
+spec:
+  replicas: 2
+  startupPolicy: LeaderCreated
+  leaderWorkerTemplate:
+    size: 4
+    restartPolicy: None
+    workerTemplate:
+      metadata:
+        labels:
+          app.kubernetes.io/name: deepseek-decode
+          iro.llm-d.ai/runtime: gated
+        annotations:
+          llm-d.ai/active-ports: ""
+      spec:
+        automountServiceAccountToken: false
+        terminationGracePeriodSeconds: 30
+        containers:
+          - name: engine
+            image: vllm-ft:local
+            imagePullPolicy: IfNotPresent
+            command: ["python3", "-B", "/iro/launcher.py"]
+            args:
+              - deepseek-ai/DeepSeek-V2-Lite
+              - --revision
+              - 604d5664dddd88a0433dbae533b7fe9472482de0
+              - --served-model-name
+              - deepseek
+              - --all2all-backend
+              - nixl_ep
+              - --enable-eplb
+              - --eplb-config.num_redundant_experts
+              - "64"
+              - --eplb-config.use_async
+              - "false"
+              - --disable-nccl-for-dp-synchronization
+              - --no-async-scheduling
+              - --enforce-eager
+              - --max-model-len
+              - "2048"
+              - --fault-tolerance-config
+              - '{"engine_recovery_timeout_sec":600}'
+            env:
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: IRO_STATE_DIR
+                value: /work
+              - name: IRO_ENGINE_KEY_FILE
+                value: /auth/engine/token
+              - name: IRO_LAUNCHER_KEY_FILE
+                value: /auth/launcher/token
+            resources:
+              limits:
+                nvidia.com/gpu: 1
+            volumeMounts:
+              - name: launcher
+                mountPath: /iro
+                readOnly: true
+              - name: launch-state
+                mountPath: /work
+              - name: engine-key
+                mountPath: /auth/engine
+                readOnly: true
+              - name: launcher-key
+                mountPath: /auth/launcher
+                readOnly: true
+          - name: iro-gate
+            image: iro:local
+            imagePullPolicy: IfNotPresent
+            command: ["/iro-gate"]
+            args: ["--engine-key-file=/auth/engine/token"]
+            ports:
+              - name: inference
+                containerPort: 8200
+            env:
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              runAsNonRoot: true
+              capabilities:
+                drop: ["ALL"]
+            readinessProbe:
+              httpGet:
+                port: inference
+                path: /health
+              periodSeconds: 5
+            volumeMounts:
+              - name: route
+                mountPath: /etc/iro
+                readOnly: true
+              - name: engine-key
+                mountPath: /auth/engine
+                readOnly: true
+        volumes:
+          - name: launcher
+            configMap:
+              name: iro-launcher
+          - name: launch-state
+            emptyDir: {}
+          - name: route
+            downwardAPI:
+              items:
+                - path: route
+                  fieldRef:
+                    fieldPath: metadata.annotations['iro.llm-d.ai/route-id']
+          - name: engine-key
+            secret:
+              secretName: iro-engine-key
+          - name: launcher-key
+            secret:
+              secretName: iro-launcher-key

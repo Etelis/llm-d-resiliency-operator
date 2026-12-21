@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iro-config
+data:
+  confirmWindow: "2s"
+  maxRepairsPerSet: "1"
+  observationInterval: "3s"
+  progressInterval: "500ms"
+  actionTimeout: "3m"
+  growthTimeout: "15m"
