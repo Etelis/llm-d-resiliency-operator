@@ -1,0 +1,408 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package discovery resolves owned LeaderWorkerSet collectives and guards individual Pod writes.
+package discovery
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+
+	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
+)
+
+const (
+	Prefix        = "leaderworkerset.sigs.k8s.io/"
+	SetLabel      = Prefix + "name"
+	KeyLabel      = Prefix + "group-key"
+	IndexLabel    = Prefix + "worker-index"
+	RevisionLabel = Prefix + "template-revision-hash"
+	Ports         = "llm-d.ai/active-ports"
+	GateID        = "iro.llm-d.ai/route-id"
+	GroupLabel    = Prefix + "group-index"
+	RuntimeLabel  = "iro.llm-d.ai/runtime"
+	ModeKey       = "iro.llm-d.ai/mode"
+	ModelKey      = "iro.llm-d.ai/model"
+	RoleKey       = "iro.llm-d.ai/role"
+	ParentLabel   = "disaggregatedset.x-k8s.io/name"
+	RoleLabel     = "disaggregatedset.x-k8s.io/role"
+	SetVersion    = "leaderworkerset.x-k8s.io/v1"
+)
+
+var (
+	ErrChanging  = errors.New("group ownership, layout or lifecycle is unsettled")
+	ErrUnmanaged = errors.New("set is not enrolled")
+	ParentGVK    = schema.GroupVersionKind{Group: "disaggregatedset.x-k8s.io", Version: "v1", Kind: "DisaggregatedSet"}
+	SetGVK       = schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
+)
+
+func Set() *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(SetGVK)
+	return obj
+}
+
+func Sets() *unstructured.UnstructuredList {
+	result := &unstructured.UnstructuredList{}
+	result.SetGroupVersionKind(SetGVK.GroupVersion().WithKind("LeaderWorkerSetList"))
+	return result
+}
+
+func Ref(obj client.Object) api.Ref { return api.Ref{Name: obj.GetName(), UID: obj.GetUID()} }
+
+func Name(set, leader api.Ref) string {
+	key := sha256.Sum256([]byte(string(set.UID) + "/" + string(leader.UID)))
+	return fmt.Sprintf("eg-%x", key[:16])
+}
+
+func IsLeader(p *corev1.Pod) bool {
+	return p.Labels[SetLabel] != "" && p.Labels[KeyLabel] != "" && p.Labels[RevisionLabel] != "" &&
+		p.Labels[IndexLabel] == "0" && p.DeletionTimestamp == nil
+}
+
+func Size(set *unstructured.Unstructured) int32 {
+	size, found, err := unstructured.NestedInt64(set.Object, "spec", "leaderWorkerTemplate", "size")
+	if err != nil || !found || size < 1 || size > 256 {
+		return 0
+	}
+	return int32(size)
+}
+
+func Stable(set *unstructured.Unstructured) bool {
+	wanted, found, err := unstructured.NestedInt64(set.Object, "spec", "replicas")
+	if !found || err != nil || wanted < 1 || set.GetDeletionTimestamp() != nil {
+		return false
+	}
+	for key, expected := range map[string]int64{
+		"replicas": wanted, "updatedReplicas": wanted,
+		"observedGeneration": set.GetGeneration(),
+	} {
+		value, ok, err := unstructured.NestedInt64(set.Object, "status", key)
+		if err != nil || !ok || value != expected {
+			return false
+		}
+	}
+	return true
+}
+
+func owns(child client.Object, kind, version string, owner api.Ref) bool {
+	ref := metav1.GetControllerOf(child)
+	return ref != nil && ref.Kind == kind && ref.APIVersion == version && ref.UID == owner.UID && ref.Name == owner.Name
+}
+
+func parent(ctx context.Context, reader client.Reader, obj, owner client.Object, kind string) error {
+	ref := metav1.GetControllerOf(obj)
+	if ref == nil || ref.Kind != kind || ref.APIVersion != "apps/v1" {
+		return ErrChanging
+	}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: ref.Name}, owner); err != nil {
+		return err
+	}
+	if owner.GetUID() != ref.UID || owner.GetDeletionTimestamp() != nil {
+		return ErrChanging
+	}
+	return nil
+}
+
+func CheckLeader(ctx context.Context, reader client.Reader, pod *corev1.Pod, set *unstructured.Unstructured) error {
+	if !IsLeader(pod) || pod.Labels[SetLabel] != set.GetName() || set.GetDeletionTimestamp() != nil {
+		return ErrChanging
+	}
+	var source client.Object
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "ReplicaSet" {
+		rs := &appsv1.ReplicaSet{}
+		if err := parent(ctx, reader, pod, rs, "ReplicaSet"); err != nil {
+			return err
+		}
+		source = &appsv1.Deployment{}
+		if err := parent(ctx, reader, rs, source, "Deployment"); err != nil {
+			return err
+		}
+	} else {
+		source = &appsv1.StatefulSet{}
+		if err := parent(ctx, reader, pod, source, "StatefulSet"); err != nil {
+			return err
+		}
+	}
+	if !owns(source, SetGVK.Kind, SetVersion, Ref(set)) {
+		return ErrChanging
+	}
+	return nil
+}
+
+func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error) {
+	ip, err := netip.ParseAddr(pod.Status.PodIP)
+	if err != nil || !ip.IsGlobalUnicast() || pod.Spec.HostNetwork || pod.Status.Phase != corev1.PodRunning ||
+		pod.DeletionTimestamp != nil {
+		return r.Endpoint{}, ErrChanging
+	}
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		if status.Name == container && status.ContainerID != "" && status.State.Running != nil {
+			active := pod.Annotations[Ports]
+			return r.Endpoint{
+				Member: api.Member{
+					Slot: index, Pod: Ref(pod), ContainerID: status.ContainerID,
+					Address: pod.Status.PodIP, RestartCount: status.RestartCount,
+				},
+				IP: pod.Status.PodIP, Ports: active, ResourceVersion: pod.ResourceVersion,
+				Stamp: pod.Annotations[GateID],
+			}, nil
+		}
+	}
+	return r.Endpoint{}, ErrChanging
+}
+
+func validWorker(ctx context.Context, reader client.Reader, pod *corev1.Pod, spec *api.GroupSpec) error {
+	sts := &appsv1.StatefulSet{}
+	if err := parent(ctx, reader, pod, sts, "StatefulSet"); err != nil {
+		return err
+	}
+	if !owns(sts, "Pod", "v1", api.Ref{Name: spec.LeaderPodName, UID: spec.LeaderPodUID}) ||
+		pod.Annotations[Prefix+"leader-name"] != spec.LeaderPodName {
+		return ErrChanging
+	}
+	return nil
+}
+
+func Parent() *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(ParentGVK)
+	return obj
+}
+
+type Source struct {
+	Reader         client.Reader
+	Namespace      string
+	Container      string
+	Engine         string
+	StandaloneOnly bool
+}
+
+type binding struct {
+	owner  metav1.OwnerReference
+	model  string
+	role   string
+	mode   string
+	stable bool
+}
+
+func owner(obj *unstructured.Unstructured) metav1.OwnerReference {
+	return metav1.OwnerReference{
+		Kind: obj.GetKind(), APIVersion: obj.GetAPIVersion(), UID: obj.GetUID(), Name: obj.GetName(),
+		Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(false),
+	}
+}
+
+func hasRole(parent *unstructured.Unstructured, name string) bool {
+	roles, _, err := unstructured.NestedSlice(parent.Object, "spec", "roles")
+	if err != nil || name == "" {
+		return false
+	}
+	for _, item := range roles {
+		role, ok := item.(map[string]any)
+		if ok && role["name"] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) (binding, error) {
+	if set.GetNamespace() != src.Namespace || set.GetUID() == "" || set.GetDeletionTimestamp() != nil {
+		return binding{}, ErrChanging
+	}
+	obj := set
+	stable := Stable(set)
+	labels := set.GetLabels()
+	role := set.GetAnnotations()[RoleKey]
+	ref := metav1.GetControllerOf(set)
+	if ref != nil && src.StandaloneOnly && ref.Kind == ParentGVK.Kind {
+		return binding{}, ErrChanging
+	}
+	if ref != nil {
+		if ref.Kind != ParentGVK.Kind || ref.APIVersion != ParentGVK.GroupVersion().String() || ref.Name != labels[ParentLabel] {
+			return binding{}, ErrUnmanaged
+		}
+		obj = Parent()
+		if err := src.Reader.Get(ctx, client.ObjectKey{Namespace: src.Namespace, Name: ref.Name}, obj); err != nil {
+			return binding{}, err
+		}
+		role = labels[RoleLabel]
+		if obj.GetUID() != ref.UID || ref.UID == "" || obj.GetDeletionTimestamp() != nil || !hasRole(obj, role) {
+			return binding{}, ErrChanging
+		}
+		generation, found, err := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
+		stable = stable && err == nil && found && generation == obj.GetGeneration()
+	} else if labels[ParentLabel] != "" || labels[RoleLabel] != "" || role == "" {
+		return binding{}, ErrUnmanaged
+	}
+	mode := obj.GetAnnotations()[ModeKey]
+	if mode != api.Recover && mode != api.Observe {
+		return binding{}, ErrUnmanaged
+	}
+	if role != "decode" {
+		mode = api.Observe
+	}
+	model := obj.GetAnnotations()[ModelKey]
+	if len(model) > 256 {
+		return binding{}, ErrChanging
+	}
+	return binding{owner: owner(obj), role: role, mode: mode, model: model, stable: stable}, nil
+}
+
+func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrString, error) {
+	raw := pod.Labels[GroupLabel]
+	kind, _, err := unstructured.NestedString(set.Object, "spec", "groupIdentity")
+	if err != nil || raw == "" {
+		return intstr.IntOrString{}, ErrChanging
+	}
+	if kind == "Hash" && raw == pod.Labels[KeyLabel] {
+		return intstr.FromString(raw), nil
+	}
+	ordinal, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || ordinal < 0 || strconv.FormatInt(ordinal, 10) != raw || kind != "" && kind != "Ordinal" {
+		return intstr.IntOrString{}, ErrChanging
+	}
+	return intstr.FromInt32(int32(ordinal)), nil
+}
+
+func (src *Source) spec(ctx context.Context, set *unstructured.Unstructured, pod *corev1.Pod, b *binding) (api.GroupSpec, error) {
+	if err := CheckLeader(ctx, src.Reader, pod, set); err != nil {
+		return api.GroupSpec{}, err
+	}
+	index, err := indexOf(set, pod)
+	if err != nil || pod.UID == "" || Size(set) == 0 || pod.Namespace != src.Namespace {
+		return api.GroupSpec{}, ErrChanging
+	}
+	return api.GroupSpec{
+		Set: api.Ref{Name: b.owner.Name, UID: b.owner.UID}, LWS: Ref(set), LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
+		GroupIndex: index, GroupKey: pod.Labels[KeyLabel], Revision: pod.Labels[RevisionLabel], Size: Size(set),
+		Mode: b.mode, Role: b.role, Engine: src.Engine, Model: b.model,
+	}, nil
+}
+
+func closedTemplate(set *unstructured.Unstructured) bool {
+	for _, key := range []string{"workerTemplate", "leaderTemplate"} {
+		tmpl, found, err := unstructured.NestedMap(set.Object, "spec", "leaderWorkerTemplate", key)
+		if err != nil || !found && key == "workerTemplate" {
+			return false
+		}
+		if !found {
+			continue
+		}
+		annotations, _, err := unstructured.NestedStringMap(tmpl, "metadata", "annotations")
+		ports, has := annotations[Ports]
+		if err != nil || !has || ports != "" || annotations[GateID] != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topology, error) {
+	spec := &group.Spec
+	if group.Namespace != src.Namespace || group.UID == "" || group.DeletionTimestamp != nil || spec.Size < 1 || spec.Size > 256 ||
+		!owns(group, SetGVK.Kind, SetVersion, spec.LWS) ||
+		group.Name != Name(spec.LWS, api.Ref{UID: spec.LeaderPodUID}) || !slices.Contains(group.Finalizers, api.Finalizer) {
+		return nil, ErrChanging
+	}
+	set := Set()
+	if err := src.Reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: spec.LWS.Name}, set); err != nil {
+		return nil, err
+	}
+	scope, err := src.resolve(ctx, set)
+	if err != nil {
+		return nil, err
+	}
+	if Ref(set) != spec.LWS || Size(set) != spec.Size {
+		return nil, ErrChanging
+	}
+	restart, _, err := unstructured.NestedString(set.Object, "spec", "leaderWorkerTemplate", "restartPolicy")
+	if err != nil {
+		return nil, err
+	}
+	pods := &corev1.PodList{}
+	if err := src.Reader.List(ctx, pods, client.InNamespace(group.Namespace), client.MatchingLabels{
+		SetLabel: spec.LWS.Name, KeyLabel: spec.GroupKey,
+	}); err != nil {
+		return nil, err
+	}
+	if len(pods.Items) > int(spec.Size) || len(pods.Items) < int(spec.Size)-1 {
+		return nil, ErrChanging
+	}
+	topology := &r.Topology{
+		Owner: scope.owner, Stable: scope.stable, Isolated: restart == "None", Gated: closedTemplate(set),
+		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: spec.Model, Recover: spec.Mode == api.Recover},
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		index, err := strconv.ParseInt(pod.Labels[IndexLabel], 10, 32)
+		if err != nil || index < 0 || index >= int64(spec.Size) || topology.Target.Endpoints[index].IP != "" ||
+			pod.Labels[IndexLabel] != strconv.FormatInt(index, 10) || pod.Labels[GroupLabel] != spec.GroupIndex.String() ||
+			pod.Labels[RevisionLabel] != spec.Revision || pod.UID == "" || pod.ResourceVersion == "" {
+			return nil, ErrChanging
+		}
+		if index == 0 {
+			actual, err := src.spec(ctx, set, pod, &scope)
+			if err != nil {
+				return nil, err
+			}
+			if actual != *spec || pod.Annotations[Prefix+"group-recreate-pending"] != "" ||
+				pod.Annotations[Prefix+"group-restart-budget-exhausted"] != "" {
+				return nil, ErrChanging
+			}
+		} else if err := validWorker(ctx, src.Reader, pod, spec); err != nil {
+			return nil, err
+		}
+		ep, err := endpoint(pod, int32(index), src.Container)
+		if err != nil {
+			return nil, err
+		}
+		_, has := pod.Annotations[Ports]
+		topology.Gated = topology.Gated && has && pod.Labels[RuntimeLabel] == "gated"
+		if len(group.Status.Admitted) == 0 && group.Status.Pending == nil && (ep.Ports != "" || ep.Stamp != "") {
+			topology.Gated = false
+		}
+		topology.Target.Endpoints[index] = ep
+	}
+	for i := range topology.Target.Endpoints {
+		ep := &topology.Target.Endpoints[i]
+		if ep.IP != "" {
+			continue
+		}
+		missing := r.UnavailableMember(&group.Status)
+		if i == 0 || missing == nil || int(missing.Slot) != i || missing.Pod.UID == "" {
+			return nil, ErrChanging
+		}
+		existing := &corev1.Pod{}
+		err := src.Reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: missing.Pod.Name}, existing)
+		if err == nil {
+			return nil, ErrChanging
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		ep.Member.Slot = missing.Slot
+		ep.Absent = true
+	}
+	topology.Target.Recover = topology.Target.Recover && topology.Gated && topology.Isolated
+	return topology, nil
+}
