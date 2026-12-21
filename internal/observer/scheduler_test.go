@@ -1,0 +1,106 @@
+// Copyright 2026 The llm-d Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package observer_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/llm-d/llm-d-resiliency-operator/internal/observer"
+	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+)
+
+type delayed struct {
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (d *delayed) Observe(ctx context.Context, target *r.Target) *r.Snapshot {
+	if target.Endpoints[0].IP == "192.0.2.1" {
+		close(d.entered)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-d.resume:
+		}
+	}
+	return &r.Snapshot{Samples: []r.Sample{{State: target.Endpoints[0].IP}}}
+}
+
+type runnable interface {
+	NeedLeaderElection() bool
+	Start(context.Context) error
+}
+
+func start(t *testing.T, worker runnable) {
+	t.Helper()
+	if !worker.NeedLeaderElection() {
+		t.Fatal("observer escaped leader election")
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- worker.Start(ctx) }()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("observer did not stop")
+		}
+	})
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case x := <-ch:
+		return x
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not make progress")
+	}
+	var zero T
+	return zero
+}
+
+func TestDiscardDelayedSamples(t *testing.T) {
+	t.Parallel()
+	key := types.NamespacedName{Namespace: "serving", Name: "group"}
+	old := &r.Target{Endpoints: []r.Endpoint{{IP: "192.0.2.1"}}}
+	current := &r.Target{Endpoints: []r.Endpoint{{IP: "192.0.2.2"}}}
+	backend := &delayed{entered: make(chan struct{}), resume: make(chan struct{})}
+	scheduler := observer.New(backend, time.Second)
+	start(t, scheduler)
+	const interval = 10 * time.Millisecond
+	if scheduler.Watch(key, "old", old, interval).Snapshot != nil {
+		t.Fatal("cached first sample")
+	}
+	receive(t, backend.entered)
+	scheduler.Forget(key)
+	if scheduler.Watch(key, "new", current, interval).Snapshot != nil {
+		t.Fatal("leaked stale result")
+	}
+	close(backend.resume)
+	if got := receive(t, scheduler.Events).Object.GetUID(); got != "new" {
+		t.Fatal(got)
+	}
+	before := scheduler.Watch(key, "new", current, interval)
+	if before.Snapshot == nil || before.Snapshot.Samples[0].State != "192.0.2.2" {
+		t.Fatal("wrong observation")
+	}
+	select {
+	case <-scheduler.Events:
+		t.Fatal("unchanged state caused an event")
+	case <-time.After(100 * time.Millisecond):
+	}
+	after := scheduler.Watch(key, "new", current, interval)
+	if !after.Started.After(before.Started) || after.Since != before.Since {
+		t.Fatal("lost continuous confirmation window")
+	}
+}
