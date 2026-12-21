@@ -104,3 +104,43 @@ func TestDiscardDelayedSamples(t *testing.T) {
 		t.Fatal("lost continuous confirmation window")
 	}
 }
+
+type samples chan *r.Snapshot
+
+func (seq samples) Observe(ctx context.Context, _ *r.Target) *r.Snapshot {
+	select {
+	case next := <-seq:
+		return next
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func TestConfirmTerminalIdentityIndependently(t *testing.T) {
+	t.Parallel()
+	seq := make(samples, 4)
+	key := types.NamespacedName{Name: "group", Namespace: "serving"}
+	target := &r.Target{Endpoints: make([]r.Endpoint, 2)}
+	scheduler := observer.New(seq, time.Second)
+	start(t, scheduler)
+	const interval = 10 * time.Millisecond
+	scheduler.Watch(key, "group-id", target, interval)
+	observe := func(peer, id string) r.Observation {
+		t.Helper()
+		lost := r.Sample{State: r.Terminal, LayoutVerified: true}
+		lost.Member.Slot = 1
+		lost.Member.Instance = id
+		seq <- &r.Snapshot{Expected: 2, Samples: []r.Sample{{State: peer}, lost}}
+		receive(t, scheduler.Events)
+		return scheduler.Watch(key, "group-id", target, interval)
+	}
+	first := observe(r.Diagnosing, "one")
+	next := observe(r.Waiting, "one")
+	if first.Since.IsZero() || next.Since != first.Since || !next.Started.After(first.Started) {
+		t.Fatal("unrelated survivor transition reset the terminal evidence")
+	}
+	replaced := observe(r.Waiting, "two")
+	if replaced.Since != replaced.Started || !replaced.Since.After(first.Since) {
+		t.Fatal("a replacement inherited terminal evidence")
+	}
+}

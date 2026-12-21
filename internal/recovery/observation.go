@@ -81,7 +81,7 @@ type Snapshot struct {
 type Observation struct {
 	Snapshot *Snapshot
 	Started  time.Time
-	// Since is the beginning of a continuous run of matching observations.
+	// Since begins the uninterrupted run of the same terminal identities.
 	Since time.Time
 }
 

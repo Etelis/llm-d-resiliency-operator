@@ -103,9 +103,10 @@ kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
 ```
 
 The spec binds the parent and LWS UIDs, group index and key, template revision, leader UID, model, role and size.
-Status records the admitted roster, exclusion, fault confirmation and one pending action with its identity
-and deadline. The controller persists intent before changing routes, launching, issuing FT commands or deleting
-a worker. Failed replicas can shrink immediately while another replica grows.
+Status records one admitted roster, any exclusion, and one pending action with its identity and deadline.
+A shrink references its worker slot. Growth pins the new standby identity. A fresh manager must confirm
+an uncommitted terminal loss again. IRO persists intent before changing routes, launching, issuing FT
+commands or deleting a worker. Failed replicas can shrink immediately while another replica grows.
 
 The `maxConcurrentGrowthPerSet` setting limits planned drains per set UID. Each candidate keeps serving
 at reduced capacity and writes `growthClaim: Pending`. It then reads a consistent, uncached list of

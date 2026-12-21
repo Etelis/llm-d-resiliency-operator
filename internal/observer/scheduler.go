@@ -111,9 +111,9 @@ func (s *Scheduler) poll(ctx context.Context, key types.NamespacedName) {
 		return
 	}
 	delay := item.interval
-	changed := item.sample == nil || sample == nil || !slices.Equal(item.sample.Samples, sample.Samples) ||
-		start.Sub(item.at) > s.timeout+2*delay
-	if changed {
+	gap := item.sample == nil || sample == nil || start.Sub(item.at) > s.timeout+2*delay
+	changed := gap || !slices.Equal(item.sample.Samples, sample.Samples)
+	if gap || changed && !sameLosses(item.sample.Samples, sample.Samples) {
 		item.since = start
 	}
 	item.sample, item.at = sample, start
@@ -127,4 +127,22 @@ func (s *Scheduler) poll(ctx context.Context, key types.NamespacedName) {
 		}
 	}
 	s.queue.AddAfter(key, wait.Jitter(delay, 0.1))
+}
+
+// A peer can move from diagnosis to waiting while the same worker is gone.
+// Its transition wakes the controller without restarting fault confirmation.
+func sameLosses(before, after []r.Sample) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for i := range before {
+		a, b := &before[i], &after[i]
+		if a.State != r.Terminal && b.State != r.Terminal {
+			continue
+		}
+		if a.State != b.State || a.Member != b.Member || a.LayoutVerified != b.LayoutVerified {
+			return false
+		}
+	}
+	return true
 }

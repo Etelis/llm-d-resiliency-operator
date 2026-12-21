@@ -197,14 +197,13 @@ func TestRuntimeCommand(t *testing.T) {
 				m.Instance = "first"
 				status.Admitted = append(status.Admitted, m)
 			}
-			status.Confirming = &api.Fault{Member: status.Admitted[3]}
-			status.Pending = &api.Action{Kind: r.ScaleDown, ID: "operation", Issued: true}
+			status.Pending = &api.Action{Kind: r.ScaleDown, Removing: 3, ID: "operation", Issued: true}
 			want := int32(3)
 			switch kind {
 			case r.ScaleUp:
 				status.Pending.Kind = r.ScaleUp
+				status.Pending.Removing = 0
 				status.Excluded = &status.Admitted[3]
-				status.Confirming = nil
 				status.Pending.Joining = status.Admitted[3:]
 				status.Admitted = status.Admitted[:3]
 			case r.Pause:

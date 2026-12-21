@@ -10,7 +10,7 @@ import (
 )
 
 func emptyHistory(status *api.GroupStatus) bool {
-	return len(status.Admitted) == 0 && status.Excluded == nil && status.Confirming == nil &&
+	return len(status.Admitted) == 0 && status.Excluded == nil &&
 		status.GrowthClaim == "" && status.RouteID == "" && status.LastCommandID == ""
 }
 

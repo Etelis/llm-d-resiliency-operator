@@ -40,12 +40,12 @@ func TestConfirmDistinctSamples(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
 	cfg := r.Config{ConfirmWindow: 2 * time.Second}
+	obs.Since = obs.Started
 	decision := r.Decide(status, obs, &cfg, obs.Started)
-	if decision.Step != r.Confirm {
+	if decision.Step != r.Wait {
 		t.Fatal(decision)
 	}
-	status.Confirming = &api.Fault{Member: member(3), Since: metav1.NewMicroTime(obs.Started)}
-	if got := r.Decide(status, obs, &cfg, obs.Started.Add(time.Minute)); got.Step != r.Confirm {
+	if got := r.Decide(status, obs, &cfg, obs.Started.Add(time.Minute)); got.Step != r.Wait {
 		t.Fatal("timer certified old sample", got)
 	}
 	obs.Started = obs.Started.Add(3 * time.Second)
@@ -53,7 +53,7 @@ func TestConfirmDistinctSamples(t *testing.T) {
 		t.Fatal(got)
 	}
 	obs.Since = obs.Started
-	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Confirm {
+	if got := r.Decide(status, obs, &cfg, obs.Started); got.Step != r.Wait {
 		t.Fatal("lost continuous window", got)
 	}
 }
@@ -100,9 +100,9 @@ func TestNoDisruptionOnInsufficientProof(t *testing.T) {
 func TestPartialAndLateResult(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
-	status.Confirming = &api.Fault{Member: member(3)}
 	action := &api.Action{
-		Kind: r.ScaleDown, ID: "op", Issued: true,
+		Removing: 3,
+		Kind:     r.ScaleDown, ID: "op", Issued: true,
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.Pending = action
@@ -190,7 +190,8 @@ func TestInPlaceRecovery(t *testing.T) {
 					}
 				}
 			}
-			next(r.Confirm)
+			obs.Since = obs.Started.Add(2 * time.Second)
+			next(r.Wait)
 			next(r.Drain)
 			next(r.Execute)
 			if status.RouteID != "" || status.DrainID == "" || status.GrowthClaim != "" {
@@ -300,9 +301,9 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
 	status.RouteID, status.DrainID = "", "closed"
-	status.Confirming = &api.Fault{Member: member(3)}
 	status.Pending = &api.Action{
-		Kind: r.Pause, ID: "pause", Issued: true,
+		Removing: 3,
+		Kind:     r.Pause, ID: "pause", Issued: true,
 		Participants: []int32{0, 1}, StartedAt: metav1.NewMicroTime(obs.Since),
 		Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 	}
@@ -330,9 +331,9 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 			t.Parallel()
 			status, obs := incident()
 			status.RouteID, status.DrainID = "", "drain"
-			status.Confirming = &api.Fault{Member: member(3)}
 			status.Pending = &api.Action{
-				Kind: kind, ID: "action",
+				Removing: 3,
+				Kind:     kind, ID: "action",
 				StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 			}
 			for i := range 3 {
@@ -376,9 +377,9 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 func TestCompletedResizeNeedsHealthyPeers(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
-	status.Confirming = &api.Fault{Member: member(3)}
 	status.Pending = &api.Action{
-		Kind: r.ScaleDown, ID: "op", Issued: true,
+		Removing: 3,
+		Kind:     r.ScaleDown, ID: "op", Issued: true,
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.RouteID, status.DrainID = "", "closed"

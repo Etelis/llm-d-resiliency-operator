@@ -31,16 +31,7 @@ func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) 
 func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Config, id string, now time.Time) error {
 	switch decision.Step {
 	case Ready:
-		status.Confirming = nil
 		CancelClaim(status)
-	case Confirm:
-		if status.Pending == nil {
-			CancelClaim(status)
-		}
-		previous := status.Confirming
-		if previous == nil || previous.Member != decision.Target[0] || obs.Since.Truncate(time.Microsecond).After(previous.Since.Time) {
-			status.Confirming = &api.Fault{Member: decision.Target[0], Since: metav1.NewMicroTime(obs.Started)}
-		}
 	case Reserve:
 		if status.Pending != nil || status.GrowthClaim != "" || status.Excluded == nil || status.RouteID == "" {
 			return ErrCheckpoint
@@ -57,7 +48,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		if !canStop(status) {
 			return ErrCheckpoint
 		}
-		status.Pending, status.Confirming = nil, nil
+		status.Pending = nil
 		status.GrowthClaim = ""
 	case Withdraw:
 		if !canWithdraw(status) || len(status.Admitted) == 0 {
@@ -76,17 +67,19 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 			status.GrowthClaim = api.GrowthAdmitted
 		}
 		status.Pending = intent(decision.Step, id, cfg, now, decision.Target...)
+		status.Pending.Removing = decision.Removing
 	case Restore:
 		if status.Pending == nil || status.Pending.Kind != ScaleUp || status.Pending.Issued || status.Excluded == nil {
 			return ErrCheckpoint
 		}
 		status.Pending = intent(Verify, id, cfg, now)
 	case Pause:
-		if status.Pending == nil || status.Pending.Kind != Verify || status.Confirming == nil ||
+		if status.Pending == nil || status.Pending.Kind != Verify || decision.Removing <= 0 ||
 			status.GrowthClaim != api.GrowthAdmitted {
 			return ErrCheckpoint
 		}
 		status.Pending = pauseIntent(decision.Target, obs.Snapshot, cfg, id, now)
+		status.Pending.Removing = decision.Removing
 	case Renew:
 		action := status.Pending
 		if action == nil || !renewable(action) {
@@ -140,17 +133,18 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 			return nil
 		}
 		status.Pending = pauseIntent(Survivors(status), snap, cfg, id, now)
+		status.Pending.Removing = action.Removing
 	case Pause:
 		status.Pending = intent(ScaleDown, id, cfg, now)
+		status.Pending.Removing = action.Removing
 	case ScaleDown, ScaleUp:
 		if action.Kind == ScaleDown {
 			survivors, lost, reason := split(effective(status, snap), status.Admitted)
-			if reason != "" || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
+			if reason != "" || lost == nil || lost.Slot != action.Removing {
 				return ErrCheckpoint
 			}
 			old := *lost
 			status.Excluded = &old
-			status.Confirming = nil
 			status.Admitted = slices.Clone(survivors)
 		} else {
 			status.Admitted = slots(snap.Samples)
@@ -159,7 +153,6 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 		status.LastCommandID = action.ID
 		status.Pending = intent(Verify, id, cfg, now)
 	case Verify:
-		status.Confirming = nil
 		status.Pending = intent(Resume, id, cfg, now)
 	case Resume:
 		status.RouteID = action.ID
@@ -178,7 +171,7 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 			if status.RouteID != action.OfferID {
 				return ErrCheckpoint
 			}
-			status.RouteID, status.Pending, status.Confirming = "", nil, nil
+			status.RouteID, status.Pending = "", nil
 			status.GrowthClaim = ""
 		}
 		status.DrainID = action.ID
