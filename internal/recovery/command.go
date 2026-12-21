@@ -31,7 +31,9 @@ func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 		if sample.State == Serving {
 			toPause = append(toPause, member.Slot)
 		}
-		if action.Issued && slices.Contains(action.Participants, member.Slot) && sample.State != Paused {
+		// A concurrent fault can park the same participant before it handles
+		// the pause. The resize requires the same idle proof for either state.
+		if action.Issued && slices.Contains(action.Participants, member.Slot) && sample.State != Paused && sample.State != Waiting {
 			return waiting(action, now)
 		}
 	}
