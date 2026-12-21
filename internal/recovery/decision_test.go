@@ -4,6 +4,8 @@
 package recovery_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -98,8 +100,9 @@ func TestNoDisruptionOnInsufficientProof(t *testing.T) {
 func TestPartialAndLateResult(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
+	status.Confirming = &api.Fault{Member: member(3)}
 	action := &api.Action{
-		Kind: r.ScaleDown, ID: "op", Target: slices.Clone(status.Admitted[:3]), Issued: true,
+		Kind: r.ScaleDown, ID: "op", Issued: true,
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.Pending = action
@@ -153,7 +156,18 @@ func TestInPlaceRecovery(t *testing.T) {
 				t.Helper()
 				counter++
 				obs.Started = obs.Started.Add(2 * time.Second)
-				status = status.DeepCopy()
+				// Reconstruct from the actual wire status at every decision.
+				data, err := json.Marshal(status)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Count(data, []byte(`"uid":"pod-0"`)) != 1 {
+					t.Fatalf("repeated the leader identity during %s", want)
+				}
+				status = &api.GroupStatus{}
+				if err := json.Unmarshal(data, status); err != nil {
+					t.Fatal(err)
+				}
 				got := r.Decide(status, obs, cfg, obs.Started)
 				if got.Step != want {
 					t.Fatalf("step %d want %s got %+v checkpoint %+v", counter, want, got, status)
@@ -276,7 +290,7 @@ func TestWithdrawRequiresFreshTerminalEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if a := status.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != "initial" ||
-		a.ID != "close" || status.RouteID != "initial" || !slices.Equal(a.Target, status.Admitted) {
+		a.ID != "close" || status.RouteID != "initial" || len(a.Joining) != 0 {
 		t.Fatal("withdrawal lost its exact authority")
 	}
 	if err := r.Finish(status, nil, &cfg, "later", obs.Started); err != nil {
@@ -294,8 +308,9 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 	status, obs := incident()
 	status.RouteID, status.DrainID = "", "closed"
 	status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+	status.Confirming = &api.Fault{Member: member(3)}
 	status.Pending = &api.Action{
-		Kind: r.Pause, ID: "pause", Issued: true, Target: slices.Clone(status.Admitted[:3]),
+		Kind: r.Pause, ID: "pause", Issued: true,
 		Participants: []int32{0, 1}, StartedAt: metav1.NewMicroTime(obs.Since),
 		Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 	}
@@ -324,8 +339,9 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 			status, obs := incident()
 			status.RouteID, status.DrainID = "", "drain"
 			status.Reservation = &api.Reservation{ID: "repair", LeaseUID: "slot"}
+			status.Confirming = &api.Fault{Member: member(3)}
 			status.Pending = &api.Action{
-				Kind: kind, ID: "action", Target: slices.Clone(status.Admitted[:3]),
+				Kind: kind, ID: "action",
 				StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 			}
 			for i := range 3 {
@@ -369,8 +385,9 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 func TestCompletedResizeNeedsHealthyPeers(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
+	status.Confirming = &api.Fault{Member: member(3)}
 	status.Pending = &api.Action{
-		Kind: r.ScaleDown, ID: "op", Target: slices.Clone(status.Admitted[:3]), Issued: true,
+		Kind: r.ScaleDown, ID: "op", Issued: true,
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.RouteID, status.DrainID = "", "closed"

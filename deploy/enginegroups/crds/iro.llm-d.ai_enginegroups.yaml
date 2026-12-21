@@ -353,11 +353,6 @@ spec:
                   type: string
                 lastCommandID:
                   type: string
-                members:
-                  items:
-                    format: int32
-                    type: integer
-                  type: array
                 observedGeneration:
                   format: int64
                   type: integer
@@ -368,8 +363,6 @@ spec:
                         format: int32
                         type: integer
                       type: array
-                    configVersion:
-                      type: string
                     deadline:
                       format: date-time
                       type: string
@@ -378,29 +371,8 @@ spec:
                     issued:
                       description: Issued is written before non-repeatable dispatch. An ambiguous send requires evidence.
                       type: boolean
-                    kind:
-                      enum:
-                        - Bootstrap
-                        - Drain
-                        - Pause
-                        - ScaleDown
-                        - Verify
-                        - Resume
-                        - Replace
-                        - ScaleUp
-                        - Withdraw
-                      type: string
-                    offerID:
-                      type: string
-                    participants:
-                      items:
-                        format: int32
-                        type: integer
-                      type: array
-                    startedAt:
-                      format: date-time
-                      type: string
-                    target:
+                    joining:
+                      description: Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.
                       items:
                         properties:
                           address:
@@ -437,13 +409,33 @@ spec:
                           - slot
                         type: object
                       type: array
+                    kind:
+                      enum:
+                        - Bootstrap
+                        - Drain
+                        - Pause
+                        - ScaleDown
+                        - Verify
+                        - Resume
+                        - Replace
+                        - ScaleUp
+                        - Withdraw
+                      type: string
+                    offerID:
+                      type: string
+                    participants:
+                      items:
+                        format: int32
+                        type: integer
+                      type: array
+                    startedAt:
+                      format: date-time
+                      type: string
                   required:
-                    - configVersion
                     - deadline
                     - id
                     - kind
                     - startedAt
-                    - target
                   type: object
                 phase:
                   type: string

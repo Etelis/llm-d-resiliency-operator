@@ -91,7 +91,7 @@ func (rec *Reconciler) departed(ctx context.Context, group *api.EngineGroup) (bo
 		members = append(members, *status.Excluded)
 	}
 	if status.Pending != nil {
-		members = append(members, status.Pending.Target...)
+		members = append(members, status.Pending.Joining...)
 	}
 	refs := map[api.Ref]bool{{Name: group.Spec.LeaderPodName, UID: group.Spec.LeaderPodUID}: true}
 	for _, member := range members {

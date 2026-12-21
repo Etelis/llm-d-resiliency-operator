@@ -15,14 +15,14 @@ import (
 
 var ErrCheckpoint = errors.New("invalid recovery checkpoint")
 
-func intent(kind, id string, members []api.Member, cfg *Config, now time.Time) *api.Action {
+func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) *api.Action {
 	timeout := cfg.ActionTimeout
 	if kind == ScaleUp || kind == Replace || kind == Bootstrap {
 		timeout = cfg.GrowthTimeout
 	}
 	return &api.Action{
-		Kind: kind, ID: id, ConfigVersion: cfg.Version, StartedAt: metav1.NewMicroTime(now),
-		Deadline: metav1.NewMicroTime(now.Add(timeout)), Target: slices.Clone(members),
+		Kind: kind, ID: id, StartedAt: metav1.NewMicroTime(now),
+		Deadline: metav1.NewMicroTime(now.Add(timeout)), Joining: slices.Clone(joining),
 	}
 }
 
@@ -47,11 +47,11 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		}
 	case Bootstrap:
 		status.DrainID = id
-		status.Pending = intent(Bootstrap, id, decision.Target, cfg, now)
+		status.Pending = intent(Bootstrap, id, cfg, now, decision.Target...)
 	case Adopt:
 		status.DrainID = id
 		status.Admitted = slices.Clone(decision.Target)
-		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		status.Pending = intent(Verify, id, cfg, now)
 	case StopRepair:
 		if !canStop(status) {
 			return ErrCheckpoint
@@ -65,15 +65,15 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		if prior := status.Pending; prior != nil && prior.Kind == Drain {
 			status.DrainID = prior.ID
 		}
-		status.Pending = intent(Withdraw, id, status.Admitted, cfg, now)
+		status.Pending = intent(Withdraw, id, cfg, now)
 		status.Pending.OfferID = status.RouteID
 	case Drain, Replace:
-		status.Pending = intent(decision.Step, id, decision.Target, cfg, now)
+		status.Pending = intent(decision.Step, id, cfg, now, decision.Target...)
 	case Restore:
 		if status.Pending == nil || status.Pending.Kind != ScaleUp || status.Pending.Issued || status.Excluded == nil {
 			return ErrCheckpoint
 		}
-		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		status.Pending = intent(Verify, id, cfg, now)
 	case Pause:
 		if status.Pending == nil || status.Pending.Kind != Verify || status.Confirming == nil || status.Reservation == nil {
 			return ErrCheckpoint
@@ -85,7 +85,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 			return ErrCheckpoint
 		}
 		action.StartedAt = metav1.NewMicroTime(now)
-		action.Deadline = intent(action.Kind, action.ID, nil, cfg, now).Deadline
+		action.Deadline = intent(action.Kind, action.ID, cfg, now).Deadline
 	case Retarget:
 		status.Pending.Participants = slices.Clone(decision.Participants)
 	case Record:
@@ -118,25 +118,25 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 	switch action.Kind {
 	case Bootstrap:
 		status.Admitted = slots(snap.Samples)
-		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		status.Pending = intent(Verify, id, cfg, now)
 	case Drain:
 		status.RouteID = ""
 		status.DrainID = action.ID
 		if status.Excluded != nil {
-			if snap.matches(action.Target) {
-				status.Pending = intent(ScaleUp, id, action.Target, cfg, now)
+			if len(action.Joining) == 1 && snap.matches(action.Joining, Standby) && snap.matches(status.Admitted, Serving) {
+				status.Pending = intent(ScaleUp, id, cfg, now, action.Joining...)
 			} else {
-				status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+				status.Pending = intent(Verify, id, cfg, now)
 			}
 			return nil
 		}
-		status.Pending = pauseIntent(action.Target, snap, cfg, id, now)
+		status.Pending = pauseIntent(Survivors(status), snap, cfg, id, now)
 	case Pause:
-		status.Pending = intent(ScaleDown, id, action.Target, cfg, now)
+		status.Pending = intent(ScaleDown, id, cfg, now)
 	case ScaleDown, ScaleUp:
 		if action.Kind == ScaleDown {
 			survivors, lost, reason := split(effective(status, snap), status.Admitted)
-			if reason != "" || lost == nil || !slices.Equal(survivors, action.Target) {
+			if reason != "" || lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
 				return ErrCheckpoint
 			}
 			old := *lost
@@ -148,10 +148,10 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 			status.Excluded = nil
 		}
 		status.LastCommandID = action.ID
-		status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+		status.Pending = intent(Verify, id, cfg, now)
 	case Verify:
 		status.Confirming = nil
-		status.Pending = intent(Resume, id, status.Admitted, cfg, now)
+		status.Pending = intent(Resume, id, cfg, now)
 	case Resume:
 		status.RouteID = action.ID
 		status.DrainID = ""
@@ -160,11 +160,11 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 	case Replace:
 		status.Pending = nil
 	case Withdraw:
-		if action.OfferID == "" || !slices.Equal(action.Target, status.Admitted) {
+		if action.OfferID == "" || len(status.Admitted) == 0 {
 			return ErrCheckpoint
 		}
 		if status.RouteID == "" {
-			status.Pending = intent(Verify, id, status.Admitted, cfg, now)
+			status.Pending = intent(Verify, id, cfg, now)
 		} else {
 			if status.RouteID != action.OfferID {
 				return ErrCheckpoint
@@ -183,8 +183,8 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 func Retract(status *api.GroupStatus, id string, now time.Time) {
 	offer := status.Pending
 	status.Pending = &api.Action{
-		Kind: Withdraw, ID: id, OfferID: offer.ID, Target: slices.Clone(offer.Target),
-		ConfigVersion: offer.ConfigVersion, StartedAt: metav1.NewMicroTime(now), Deadline: offer.Deadline,
+		Kind: Withdraw, ID: id, OfferID: offer.ID,
+		StartedAt: metav1.NewMicroTime(now), Deadline: offer.Deadline,
 	}
 }
 
@@ -201,7 +201,7 @@ func renewable(action *api.Action) bool {
 }
 
 func pauseIntent(peers []api.Member, snap *Snapshot, cfg *Config, id string, now time.Time) *api.Action {
-	action := intent(Pause, id, peers, cfg, now)
+	action := intent(Pause, id, cfg, now)
 	for _, peer := range peers {
 		if snap.Samples[peer.Slot].State == Serving {
 			action.Participants = append(action.Participants, peer.Slot)

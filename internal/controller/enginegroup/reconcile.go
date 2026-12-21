@@ -98,7 +98,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		rec.Observer.Forget(req.NamespacedName)
 		return rec.hold(ctx, group, before, "InvalidConfiguration")
 	}
-	changed := status.ConfigVersion != "" && status.ConfigVersion != cfg.Version
+	changed := status.ConfigVersion != cfg.Version && (status.ConfigVersion != "" || status.Pending != nil)
 	status.ConfigVersion = cfg.Version
 	if changed && status.Pending == nil {
 		status.Confirming = nil
@@ -106,12 +106,11 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		rec.Observer.Forget(req.NamespacedName)
 		return rec.save(ctx, group, before, "Reconciling", "ConfigurationChanged", cfg.ProgressInterval)
 	}
-	if pending := status.Pending; pending != nil && pending.ConfigVersion != cfg.Version {
+	if pending := status.Pending; pending != nil && changed {
 		if pending.Kind == r.Resume {
 			return rec.hold(ctx, group, before, "ConfigurationChanged")
 		}
 		// Admitted repairs keep their permit. The original issue bit and deadline survive policy reloads.
-		pending.ConfigVersion = cfg.Version
 		return rec.save(ctx, group, before, "Reconciling", "RecheckingConfiguration", cfg.ProgressInterval)
 	}
 	topology, err := rec.Source.Inspect(ctx, group)

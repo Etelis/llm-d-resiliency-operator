@@ -234,34 +234,24 @@ func instruction(status *api.GroupStatus) (string, map[string]any, []api.Member,
 	switch action.Kind {
 	case r.Pause:
 		peers := make([]api.Member, 0, len(action.Participants))
-		for _, m := range action.Target {
+		for _, m := range r.Survivors(status) {
 			if slices.Contains(action.Participants, m.Slot) {
 				peers = append(peers, m)
 			}
 		}
-		if len(peers) == len(action.Participants) {
+		if len(peers) > 0 && len(peers) == len(action.Participants) {
 			return "pause", params, peers, nil
 		}
 	case r.ScaleDown:
-		if len(status.Admitted) != len(action.Target)+1 {
-			break
-		}
-		for _, m := range status.Admitted {
-			if slices.Contains(action.Target, m) {
-				continue
-			}
-			if m.Slot <= 0 || int(m.Slot) >= len(status.Admitted) ||
-				!slices.Equal(slices.Delete(slices.Clone(status.Admitted), int(m.Slot), int(m.Slot)+1), action.Target) {
-				break
-			}
-			params["removed_dp_ranks"] = []int32{m.Slot}
-			return "scale_down", params, action.Target, nil
+		if peers := r.Survivors(status); len(peers) > 0 {
+			params["removed_dp_ranks"] = []int32{status.Confirming.Member.Slot}
+			return "scale_down", params, peers, nil
 		}
 	case r.ScaleUp:
-		if status.Excluded == nil || len(status.Admitted)+1 != len(action.Target) {
+		if status.Excluded == nil || len(action.Joining) != 1 || action.Joining[0].Slot != status.Excluded.Slot {
 			break
 		}
-		params["new_data_parallel_size"] = len(action.Target)
+		params["new_data_parallel_size"] = len(status.Admitted) + 1
 		return "scale_up", params, status.Admitted, nil
 	}
 	return "", nil, nil, errUnsupported
@@ -307,10 +297,10 @@ func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api
 		return driver.start(ctx, target, status)
 	}
 	if !driver.enabled || !target.Recover || action == nil || !action.Issued || action.Kind != r.ScaleUp ||
-		action.ID == "" || lost == nil || lost.Slot < 1 || int(lost.Slot) >= len(action.Target) || len(status.Admitted) == 0 {
+		action.ID == "" || lost == nil || lost.Slot < 1 || len(action.Joining) != 1 || len(status.Admitted) == 0 {
 		return errUnsupported
 	}
-	joining, first := &action.Target[lost.Slot], &status.Admitted[0]
+	joining, first := &action.Joining[0], &status.Admitted[0]
 	if !bound(target, joining) || joining.Pod.UID == lost.Pod.UID || joining.Slot != lost.Slot ||
 		!bound(target, first) || first.Slot != 0 {
 		return errUnsupported
@@ -321,18 +311,18 @@ func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api
 func (driver *Runtime) start(ctx context.Context, target *r.Target, status *api.GroupStatus) error {
 	action := status.Pending
 	if !driver.enabled || !driver.bootstrap || !target.Recover || action.ID == "" || status.DrainID != action.ID ||
-		status.Excluded != nil || len(status.Admitted) > 0 || len(action.Target) != len(target.Endpoints) || len(action.Target) < 2 {
+		status.Excluded != nil || len(status.Admitted) > 0 || len(action.Joining) != len(target.Endpoints) || len(action.Joining) < 2 {
 		return errUnsupported
 	}
-	for index := range action.Target {
-		member := &action.Target[index]
+	for index := range action.Joining {
+		member := &action.Joining[index]
 		if int(member.Slot) != index || member.Instance != "" || member.RestartCount != 0 || !bound(target, member) ||
 			target.Endpoints[index].IP != member.Address {
 			return errUnsupported
 		}
 	}
-	for index := range action.Target {
-		if err := driver.launch(ctx, target, &action.Target[index], action.ID, true); err != nil {
+	for index := range action.Joining {
+		if err := driver.launch(ctx, target, &action.Joining[index], action.ID, true); err != nil {
 			return err
 		}
 	}

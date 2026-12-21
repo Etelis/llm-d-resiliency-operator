@@ -182,7 +182,7 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	if status.Excluded != nil {
 		return reduced(status, snap)
 	}
-	survivors, fault, reason := split(snap, status.Admitted)
+	_, fault, reason := split(snap, status.Admitted)
 	if reason != "" {
 		return hold(reason)
 	}
@@ -197,9 +197,9 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	}
 	// Confirmed faults close their gates even if another replica is growing.
 	if status.Reservation == nil {
-		return Decision{Step: Drain, Target: survivors}
+		return Decision{Step: Drain}
 	}
-	return disruption(status, survivors)
+	return disruption(status, nil)
 }
 
 // A late pause cannot reopen a closed route. An issued resize can still
@@ -295,7 +295,7 @@ func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 	}
 	sample := &snap.Samples[lost.Slot]
 	if sample.Member == *lost && sample.State == Terminal {
-		return Decision{Step: Replace, Target: []api.Member{*lost}}
+		return Decision{Step: Replace}
 	}
 	if sample.State == Missing || replacing(status, sample) {
 		return Decision{Step: Wait, Reason: "ReplacingWorker"}
@@ -304,13 +304,17 @@ func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 		sample.State != Standby || sample.Member.Instance != "" {
 		return hold("StandbyUnproven")
 	}
-	return disruption(status, slots(snap.Samples))
+	return disruption(status, []api.Member{sample.Member})
 }
 
 func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.Time) Decision {
 	action := status.Pending
+	joining := 0
+	if action.Kind == ScaleUp || action.Kind == Drain && status.Excluded != nil {
+		joining = 1
+	}
 	if action.ID == "" || action.ID == status.LastCommandID || action.StartedAt.IsZero() ||
-		!action.Deadline.After(action.StartedAt.Time) || len(action.Target) == 0 {
+		!action.Deadline.After(action.StartedAt.Time) || len(action.Joining) != joining {
 		return hold("InvalidCheckpoint")
 	}
 	if obs.Started.Before(action.StartedAt.Time) {
@@ -343,12 +347,12 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 			if next.Step != Drain && next.Step != Wait {
 				return hold("StandbyChanged")
 			}
-		} else if target, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||
-			lost == nil || status.Confirming == nil || *lost != status.Confirming.Member || !slices.Equal(target, action.Target) {
+		} else if _, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||
+			lost == nil || status.Confirming == nil || *lost != status.Confirming.Member {
 			return hold("FaultChanged")
 		}
 	case Verify, Resume:
-		if !slices.Equal(action.Target, status.Admitted) || status.DrainID == "" || status.RouteID != "" {
+		if status.DrainID == "" || status.RouteID != "" {
 			return hold("InvalidVerification")
 		}
 		if !obs.Snapshot.matches(status.Admitted, Serving) {
@@ -363,8 +367,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 			return hold("IncompleteRoster")
 		}
 	case Replace:
-		if status.RouteID == "" || status.Excluded == nil || len(action.Target) != 1 || action.Target[0] != *status.Excluded ||
-			status.Reservation != nil {
+		if status.RouteID == "" || status.Excluded == nil || status.Reservation != nil {
 			return hold("ReplacementMismatch")
 		}
 		switch next := reduced(status, obs.Snapshot); next.Step {
@@ -408,6 +411,20 @@ func admission(status *api.GroupStatus) Decision {
 		return hold("MissingReservation")
 	}
 	return Decision{}
+}
+
+// Survivors derives the shrink recipients from the pinned membership and
+// the exact failed instance. The admitted roster changes only at commit.
+func Survivors(status *api.GroupStatus) []api.Member {
+	if status.Confirming == nil || status.Excluded != nil {
+		return nil
+	}
+	lost := status.Confirming.Member
+	i := int(lost.Slot)
+	if i <= 0 || i >= len(status.Admitted) || status.Admitted[i] != lost {
+		return nil
+	}
+	return slices.Concat(status.Admitted[:i], status.Admitted[i+1:])
 }
 
 // UnavailableMember identifies the only slot that may be proven absent.

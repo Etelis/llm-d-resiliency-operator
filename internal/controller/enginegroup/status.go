@@ -20,7 +20,7 @@ import (
 
 func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 	status := &group.Status
-	status.Members, status.Faulted, status.Unknown = nil, nil, nil
+	status.Faulted, status.Unknown = nil, nil
 	full := len(snap.Samples) == int(group.Spec.Size)
 	verified := managed && status.RouteID != "" && len(status.Admitted) > 0 &&
 		(status.Pending == nil || status.Pending.Kind == r.Replace)
@@ -36,12 +36,8 @@ func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 		if sample.State != r.Serving || sample.CommandState == r.Failed || sample.CommandState == r.Running {
 			full = false
 		}
-		if len(status.Admitted) == 0 && sample.State != r.Missing && sample.State != r.Standby {
-			status.Members = append(status.Members, sample.Member.Slot)
-		}
 	}
 	for _, member := range status.Admitted {
-		status.Members = append(status.Members, member.Slot)
 		if member.Slot < 0 || int(member.Slot) >= len(snap.Samples) {
 			verified = false
 			continue
