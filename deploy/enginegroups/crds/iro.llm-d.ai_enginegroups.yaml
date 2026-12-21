@@ -28,7 +28,7 @@ spec:
         - jsonPath: .spec.groupIndex
           name: Index
           type: string
-        - jsonPath: .spec.mode
+        - jsonPath: .status.mode
           name: Mode
           type: string
         - jsonPath: .status.health
@@ -66,10 +66,6 @@ spec:
               type: object
             spec:
               properties:
-                engine:
-                  enum:
-                    - vllm
-                  type: string
                 groupIndex:
                   anyOf:
                     - type: integer
@@ -105,11 +101,6 @@ spec:
                     - name
                     - uid
                   type: object
-                mode:
-                  enum:
-                    - Observe
-                    - Recover
-                  type: string
                 model:
                   maxLength: 256
                   type: string
@@ -142,13 +133,11 @@ spec:
                   minimum: 1
                   type: integer
               required:
-                - engine
                 - groupIndex
                 - groupKey
                 - leaderPodName
                 - leaderPodUID
                 - lwsRef
-                - mode
                 - model
                 - revision
                 - role
@@ -156,14 +145,8 @@ spec:
                 - size
               type: object
               x-kubernetes-validations:
-                - message: Set identity is immutable
-                  rule: self.setRef == oldSelf.setRef && self.lwsRef == oldSelf.lwsRef
-                - message: Leader identity is immutable
-                  rule: self.leaderPodUID == oldSelf.leaderPodUID && self.leaderPodName == oldSelf.leaderPodName
-                - message: Group identity is immutable
-                  rule: self.groupKey == oldSelf.groupKey && self.groupIndex == oldSelf.groupIndex
-                - message: Layout is immutable
-                  rule: self.revision == oldSelf.revision && self.size == oldSelf.size && self.role == oldSelf.role && self.engine == oldSelf.engine && self.model == oldSelf.model
+                - message: Replica binding is immutable
+                  rule: self == oldSelf
             status:
               properties:
                 admitted:
@@ -312,6 +295,12 @@ spec:
                 health:
                   type: string
                 lastCommandID:
+                  type: string
+                mode:
+                  description: Mode reflects enrollment on the live owner and role.
+                  enum:
+                    - Observe
+                    - Recover
                   type: string
                 observedGeneration:
                   format: int64

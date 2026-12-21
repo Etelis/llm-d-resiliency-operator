@@ -78,7 +78,7 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 	status := &group.Status
 	action := status.Pending
 	if advertise && (action == nil || action.Kind != r.Resume) ||
-		!topology.Isolated || !topology.Stable || !topology.Gated || group.Spec.Mode != api.Recover || group.DeletionTimestamp != nil ||
+		!topology.Isolated || !topology.Stable || !topology.Gated || !topology.Target.Recover || group.DeletionTimestamp != nil ||
 		action == nil || action.ID == "" || action.Kind != r.Resume && action.Kind != r.Drain &&
 		action.Kind != r.Verify && action.Kind != r.Bootstrap {
 		return false, ErrUnsafe
@@ -161,7 +161,7 @@ func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view
 	status := &group.Status
 	lost, action := status.Excluded, status.Pending
 	endpoints := view.Target.Endpoints
-	if !view.Isolated || !view.Stable || !view.Gated || group.Spec.Mode != api.Recover || group.DeletionTimestamp != nil ||
+	if !view.Isolated || !view.Stable || !view.Gated || !view.Target.Recover || group.DeletionTimestamp != nil ||
 		status.RouteID == "" || status.GrowthClaim != "" || action == nil || action.Kind != r.Replace || lost == nil ||
 		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) ||
 		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.Spec.LeaderPodUID {

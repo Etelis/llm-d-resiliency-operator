@@ -22,7 +22,7 @@ var errStale = errors.New("recovery inputs changed")
 // A watch only wakes the controller. Check live policy, membership, the
 // growth claim and the exact status version before every effect.
 func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r.Config, expected *r.Topology) error {
-	if !rec.Enabled || group.Spec.Mode != api.Recover || group.Status.Pending == nil ||
+	if !rec.Enabled || !expected.Target.Recover || group.Status.Pending == nil ||
 		!time.Now().Before(group.Status.Pending.Deadline.Time) || group.DeletionTimestamp != nil {
 		return errStale
 	}

@@ -583,7 +583,7 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		parent, set := d.Parent(), d.Set()
 		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: "deepseek"}, parent))
 		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: original.Spec.LWS.Name}, set))
-		source := d.Source{Reader: store, Namespace: run.key.Namespace, Container: "engine", Engine: "vllm"}
+		source := d.Source{Reader: store, Namespace: run.key.Namespace, Container: "engine"}
 		binder := &d.Reconciler{Source: source, Client: store}
 		parent.SetAnnotations(nil)
 		must(t, store.Update(ctx, parent))
@@ -1076,6 +1076,34 @@ func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
 		must(t, run.rec.Client.Update(ctx, cm))
 		if next := run.tick(); next.ResourceVersion != serving.ResourceVersion {
 			t.Fatal("metadata-only reload wrote status")
+		}
+	})
+}
+
+func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		initial := run.until("AllMembersServing")
+		if initial.Status.Mode != api.Recover {
+			t.Fatal("missing recovery mode")
+		}
+		parent := d.Parent()
+		ctx := t.Context()
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: initial.Spec.Set.Name}, parent))
+		parent.SetAnnotations(map[string]string{d.ModeKey: api.Observe, d.ModelKey: "model"})
+		must(t, run.rec.Client.Update(ctx, parent))
+		run.fail()
+		observed := run.until("ObserveOnly")
+		if observed.Status.Mode != api.Observe || observed.Spec != initial.Spec ||
+			len(run.calls) > 0 || observed.Status.Pending != nil {
+			t.Fatal("prior mode authorized a repair")
+		}
+		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
+		must(t, run.rec.Client.Update(ctx, parent))
+		resumed := run.until("ServiceVerified")
+		if resumed.UID != initial.UID || resumed.Status.Mode != api.Recover || len(resumed.Status.Admitted) != 3 {
+			t.Fatal("live enrollment did not recover the same replica")
 		}
 	})
 }

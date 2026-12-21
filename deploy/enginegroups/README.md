@@ -102,7 +102,8 @@ kubectl -n serving get enginegroups -o yaml
 kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
 ```
 
-The spec binds the parent and LWS UIDs, group index and key, template revision, leader UID, model, role and size.
+The immutable spec binds the parent and LWS UIDs, group index and key, revision, leader, model, role and size.
+The live owner annotation determines enrollment. The status shows the mode observed for this role.
 Status records one admitted roster, any exclusion, and one pending action with its identity and deadline.
 A shrink references its worker slot. Growth pins the new standby identity. A fresh manager must confirm
 an uncommitted terminal loss again. IRO persists intent before changing routes, launching, issuing FT

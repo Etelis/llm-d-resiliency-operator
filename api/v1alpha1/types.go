@@ -37,7 +37,7 @@ const (
 // +kubebuilder:printcolumn:name="Role",type=string,JSONPath=`.spec.role`
 // +kubebuilder:printcolumn:name="LWS",type=string,JSONPath=`.spec.lwsRef.name`
 // +kubebuilder:printcolumn:name="Index",type=string,JSONPath=`.spec.groupIndex`
-// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
+// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.mode`
 // +kubebuilder:printcolumn:name="Health",type=string,JSONPath=`.status.health`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Action",type=string,JSONPath=`.status.pendingAction.kind`
@@ -64,12 +64,7 @@ type Ref struct {
 	UID types.UID `json:"uid"`
 }
 
-// +kubebuilder:validation:XValidation:rule="self.setRef == oldSelf.setRef && self.lwsRef == oldSelf.lwsRef",message="Set identity is immutable"
-// +kubebuilder:validation:XValidation:rule="self.leaderPodUID == oldSelf.leaderPodUID && self.leaderPodName == oldSelf.leaderPodName",message="Leader identity is immutable"
-// +kubebuilder:validation:XValidation:rule="self.groupKey == oldSelf.groupKey && self.groupIndex == oldSelf.groupIndex",message="Group identity is immutable"
-// +kubebuilder:validation:XValidation:rule="self.revision == oldSelf.revision && self.size == oldSelf.size && self.role == oldSelf.role && self.engine == oldSelf.engine && self.model == oldSelf.model",message="Layout is immutable"
-//
-//nolint:lll // Each CRD transition rule occupies a single marker.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Replica binding is immutable"
 type GroupSpec struct {
 	// Set is the owning DisaggregatedSet, or the LWS itself for standalone deployments.
 	Set Ref `json:"setRef"`
@@ -90,12 +85,8 @@ type GroupSpec struct {
 	Size int32 `json:"size"`
 	// +kubebuilder:validation:MinLength=1
 	Role string `json:"role"`
-	// +kubebuilder:validation:Enum=vllm
-	Engine string `json:"engine"`
 	// +kubebuilder:validation:MaxLength=256
 	Model string `json:"model"`
-	// +kubebuilder:validation:Enum=Observe;Recover
-	Mode string `json:"mode"`
 }
 
 type Member struct {
@@ -126,6 +117,9 @@ type Action struct {
 }
 
 type GroupStatus struct {
+	// Mode reflects enrollment on the live owner and role.
+	// +kubebuilder:validation:Enum=Observe;Recover
+	Mode               string   `json:"mode,omitempty"`
 	ObservedGeneration int64    `json:"observedGeneration,omitempty"`
 	Health             string   `json:"health,omitempty"`
 	Phase              string   `json:"phase,omitempty"`

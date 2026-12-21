@@ -52,7 +52,7 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 		return rec.save(ctx, group, before, "Blocked", "RouteRevoked", time.Second)
 	}
 	cfg, err := rec.config(ctx)
-	if err != nil || !rec.Enabled || group.Spec.Mode != api.Recover {
+	if err != nil || !rec.Enabled {
 		return rec.hold(ctx, group, before, "OfferWithdrawn")
 	}
 	if err := r.Finish(&group.Status, nil, &cfg, string(uuid.NewUUID()), time.Now()); err != nil {

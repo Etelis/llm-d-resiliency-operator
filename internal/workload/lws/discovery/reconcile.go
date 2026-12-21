@@ -140,14 +140,10 @@ func (rec *Reconciler) bind(ctx context.Context, set *unstructured.Unstructured,
 			if prior.DeletionTimestamp != nil || !owns(prior, SetGVK.Kind, SetVersion, spec.LWS) {
 				return ErrChanging
 			}
-			if prior.Spec.Mode == spec.Mode {
-				return nil
-			}
-			prior.Spec.Mode = spec.Mode
 			if prior.Spec != spec {
 				return ErrChanging
 			}
-			return rec.Client.Update(ctx, prior)
+			return nil
 		}
 		if prior.Spec.LeaderPodName == pod.Name || prior.Spec.GroupKey == spec.GroupKey {
 			return ErrChanging

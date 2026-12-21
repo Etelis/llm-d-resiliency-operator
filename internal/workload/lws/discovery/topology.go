@@ -210,7 +210,6 @@ type Source struct {
 	Reader         client.Reader
 	Namespace      string
 	Container      string
-	Engine         string
 	StandaloneOnly bool
 }
 
@@ -313,7 +312,7 @@ func (src *Source) spec(ctx context.Context, set *unstructured.Unstructured, pod
 	return api.GroupSpec{
 		Set: api.Ref{Name: b.owner.Name, UID: b.owner.UID}, LWS: Ref(set), LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
 		GroupIndex: index, GroupKey: pod.Labels[KeyLabel], Revision: pod.Labels[RevisionLabel], Size: Size(set),
-		Mode: b.mode, Role: b.role, Engine: src.Engine, Model: b.model,
+		Role: b.role, Model: b.model,
 	}, nil
 }
 
@@ -367,8 +366,8 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		return nil, ErrChanging
 	}
 	topology := &r.Topology{
-		Owner: scope.owner, Stable: scope.stable, Isolated: restart == "None", Gated: closedTemplate(set),
-		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: spec.Model, Recover: spec.Mode == api.Recover},
+		Owner: scope.owner, Mode: scope.mode, Stable: scope.stable, Isolated: restart == "None", Gated: closedTemplate(set),
+		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: spec.Model, Recover: scope.mode == api.Recover},
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
