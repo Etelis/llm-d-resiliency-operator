@@ -39,7 +39,7 @@ func incident() (*api.GroupStatus, r.Observation) {
 func TestConfirmDistinctSamples(t *testing.T) {
 	t.Parallel()
 	status, obs := incident()
-	cfg := r.Config{ConfirmWindow: 2 * time.Second, Version: "v1"}
+	cfg := r.Config{ConfirmWindow: 2 * time.Second}
 	decision := r.Decide(status, obs, &cfg, obs.Started)
 	if decision.Step != r.Confirm {
 		t.Fatal(decision)
@@ -149,7 +149,7 @@ func TestInPlaceRecovery(t *testing.T) {
 		t.Run(fmt.Sprintf("standby-early-%v", early), func(t *testing.T) {
 			t.Parallel()
 			status, obs := incident()
-			cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute, GrowthTimeout: 5 * time.Minute, Version: "a"}
+			cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute, GrowthTimeout: 5 * time.Minute}
 			samples := obs.Snapshot.Samples
 			counter := 0
 			next := func(want string) {

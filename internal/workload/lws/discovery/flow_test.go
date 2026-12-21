@@ -4,6 +4,7 @@
 package discovery_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -515,17 +516,11 @@ func TestReloadBeforeDrain(t *testing.T) {
 		cm.Data["confirmWindow"] = "30s"
 		must(t, run.rec.Client.Update(ctx, cm))
 		next := run.tick()
-		if next.Status.Reason != "RecheckingConfiguration" || next.Status.Pending.ID != drain.Status.Pending.ID ||
-			next.Status.ConfigVersion == drain.Status.ConfigVersion {
-			t.Fatal("stale policy version")
+		if next.Status.Pending == nil || next.Status.Pending.ID != drain.Status.Pending.ID ||
+			!next.Status.Pending.Deadline.Equal(&drain.Status.Pending.Deadline) {
+			t.Fatal("reload replaced an existing drain or deadline")
 		}
-		for _, original := range run.pods {
-			pod := &corev1.Pod{}
-			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(original), pod))
-			if pod.Annotations[d.Ports] != "8200" {
-				t.Fatal("mutated route before revalidation")
-			}
-		}
+		run.until("ServiceVerified")
 	})
 }
 
@@ -1060,4 +1055,58 @@ func TestSecondLossDuringServiceCheck(t *testing.T) {
 			})
 		})
 	}
+}
+
+type throttledSource struct{}
+
+func (throttledSource) Inspect(context.Context, *api.EngineGroup) (*r.Topology, error) {
+	return nil, apierrors.NewTooManyRequests("try later", 1)
+}
+
+type unavailablePolicy struct{ client.Reader }
+
+func (u unavailablePolicy) Get(ctx context.Context, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+	if _, ok := object.(*corev1.ConfigMap); ok {
+		return apierrors.NewServiceUnavailable("read failed")
+	}
+	return u.Reader.Get(ctx, key, object, opts...)
+}
+
+func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		initial := run.until(r.Resume)
+		run.tick()
+		ctx := t.Context()
+		for _, policy := range []bool{false, true} {
+			rec := *run.rec
+			if policy {
+				rec.Reader = unavailablePolicy{rec.Reader}
+			} else {
+				rec.Source = throttledSource{}
+			}
+			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key}); err == nil {
+				t.Fatal("expected transient read failure to return for backoff")
+			}
+			group := &api.EngineGroup{}
+			must(t, run.rec.Reader.Get(ctx, run.key, group))
+			if group.Status.Pending == nil || group.Status.Pending.ID != initial.Status.Pending.ID {
+				t.Fatal("read failure changed offer")
+			}
+		}
+		cm := &corev1.ConfigMap{}
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: r.ConfigName}, cm))
+		cm.Data["observationInterval"] = "4s"
+		must(t, run.rec.Client.Update(ctx, cm))
+		serving := run.until("AllMembersServing")
+		if serving.Status.RouteID != initial.Status.Pending.ID {
+			t.Fatal("valid reload retracted the offer")
+		}
+		cm.Annotations = map[string]string{"note": "no semantic change"}
+		must(t, run.rec.Client.Update(ctx, cm))
+		if next := run.tick(); next.ResourceVersion != serving.ResourceVersion {
+			t.Fatal("metadata-only reload wrote status")
+		}
+	})
 }

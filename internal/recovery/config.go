@@ -16,7 +16,6 @@ import (
 const ConfigName = "iro-config"
 
 type Config struct {
-	Version             string
 	ConfirmWindow       time.Duration
 	ObservationInterval time.Duration
 	ProgressInterval    time.Duration
@@ -31,7 +30,6 @@ func Parse(cm *corev1.ConfigMap) (Config, error) {
 		return Config{}, errors.New("missing or invalid iro-config")
 	}
 	cfg := Config{
-		Version:       string(cm.UID) + "/" + cm.ResourceVersion,
 		ConfirmWindow: 2 * time.Second, ObservationInterval: 3 * time.Second, ProgressInterval: 500 * time.Millisecond,
 		ActionTimeout: 3 * time.Minute, GrowthTimeout: 6 * time.Minute, MaxRepairsPerSet: 1,
 	}

@@ -138,7 +138,8 @@ An issued resize with an unknown outcome retains its checkpoint and permit until
 or the original participants have been removed.
 
 Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
-Keep the action timeout above the route projection and drain times. Changes revalidate pending work.
+The controller rechecks live settings before acting. Existing actions keep their IDs and deadlines.
+Transient API errors retry without retracting a route. Allow time for gate projection and drainage.
 Invalid or missing settings suspend forward actions. A recorded withdrawal can still close the matching route.
 Keep the live Role in place until any withdrawal finishes. Applying the base alone does not remove live RBAC.
 
