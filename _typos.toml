@@ -3,7 +3,8 @@
 
 [default]
 # Short git commit hashes in backticks, like `384ba19`
-extend-ignore-re = ["`[0-9a-f]{7,40}`"]
+# PyTorch's range constructor in the vLLM patch
+extend-ignore-re = ["`[0-9a-f]{7,40}`", '\btorch\.arange\(']
 
 [default.extend-words]
 # Azure Kubernetes Service abbreviation
