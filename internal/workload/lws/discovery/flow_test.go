@@ -62,13 +62,16 @@ type flow struct {
 	victim      int
 }
 
-func newFlow(t *testing.T) *flow {
+func newFlow(t *testing.T, configure ...func(*unstructured.Unstructured)) *flow {
 	t.Helper()
 	binder, _, set := setup(t)
 	store := binder.Client
 	ctx := t.Context()
 	must(t, store.Get(ctx, client.ObjectKeyFromObject(set), set))
 	must(t, unstructured.SetNestedField(set.Object, int64(4), "spec", "leaderWorkerTemplate", "size"))
+	for _, edit := range configure {
+		edit(set)
+	}
 	must(t, store.Update(ctx, set))
 	lead := leader(0)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
@@ -1472,8 +1475,9 @@ func TestScalingPreservesVerifiedService(t *testing.T) {
 				t.Fatal("started a repair before LWS status caught up")
 			}
 		}
-		if why(run.read(), "Blocked") != "WaitingForWorkload" {
-			t.Fatal("expected a hold for the unstable LWS")
+		if g := run.read(); why(g, "Blocked") != "WaitingForWorkload" ||
+			!meta.IsStatusConditionFalse(g.State.Conditions, "Available") {
+			t.Fatal("claimed availability while the failed replica waits for LWS status")
 		}
 		for _, k := range []string{"replicas", "updatedReplicas"} {
 			must(t, unstructured.SetNestedField(set.Object, int64(3), "status", k))
@@ -1481,6 +1485,75 @@ func TestScalingPreservesVerifiedService(t *testing.T) {
 		must(t, run.rec.Client.Update(ctx, set))
 		if next := run.tick(); why(next, "Blocked") != r.Drain {
 			t.Fatal("discarded terminal observations while the LWS was scaling")
+		}
+	})
+}
+
+func TestRollingUpdateStartsNewRevision(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t, func(set *unstructured.Unstructured) {
+			set.SetOwnerReferences(nil)
+			set.SetLabels(nil)
+			set.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.RoleKey: "decode", d.ModelKey: "model"})
+			must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
+		})
+		run.instance = [4]string{}
+		ctx := t.Context()
+		store := run.rec.Client
+		lead := run.pods[0]
+		must(t, store.Get(ctx, client.ObjectKeyFromObject(lead), lead))
+		lead.Labels[appsv1.StatefulSetRevisionLabel] = "leaders-new"
+		must(t, store.Update(ctx, lead))
+		sts := &appsv1.StatefulSet{}
+		must(t, store.Get(ctx, run.key, sts))
+		sts.Generation = 2
+		target := func(generation int64, revision string, size int32, template string) {
+			t.Helper()
+			sts.Spec.Replicas = &size
+			sts.Spec.Template.Labels = map[string]string{d.RevisionLabel: template}
+			must(t, store.Update(ctx, sts))
+			sts.Status.ObservedGeneration = generation
+			sts.Status.UpdateRevision = revision
+			must(t, store.Status().Update(ctx, sts))
+		}
+		wait := func() {
+			t.Helper()
+			if g := run.tick(); why(g, "Blocked") != "WaitingForWorkload" || g.State.Pending != nil || len(run.calls) > 0 {
+				t.Fatal("started an unsettled revision")
+			}
+		}
+		target(1, "leaders-new", 2, "v2")
+		wait()
+		target(2, "leaders-old", 2, "v2")
+		wait()
+		target(2, "leaders-new", 3, "v2")
+		wait()
+		target(2, "leaders-new", 2, "v3")
+		wait()
+		target(2, "leaders-new", 2, "v2")
+		run.until(r.Bootstrap)
+		run.until(r.Resume)
+		target(2, "leaders-next", 2, "v3")
+		if g := run.tick(); why(g, "Blocked") != "WaitingForWorkload" || g.State.RouteID != "" {
+			t.Fatal("published a superseded revision")
+		}
+		for _, pod := range run.pods {
+			must(t, store.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			if pod.Annotations[d.Ports] != "" {
+				t.Fatal("opened a gate after a revision change")
+			}
+		}
+		target(2, "leaders-new", 2, "v2")
+		full := run.until("AllMembersServing")
+		if full.Status.AvailableReplicas != 1 || len(run.calls) != 4 ||
+			!meta.IsStatusConditionFalse(full.Status.Conditions, "FullCapacity") {
+			t.Fatal("the current revision should serve while the rest of the rollout waits")
+		}
+		run.fail()
+		small := run.until("ServiceVerified")
+		if len(small.State.Admitted) != 3 || small.Status.AvailableReplicas != 1 {
+			t.Fatal("the updated replica could not recover while the rollout was in progress")
 		}
 	})
 }

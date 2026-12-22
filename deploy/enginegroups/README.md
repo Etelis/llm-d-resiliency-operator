@@ -67,6 +67,14 @@ During a scale change, a replica with a verified route can remain available whil
 and parent status catch up. The controller keeps checking engine health and can withdraw a
 lost route. It reports `WaitingForWorkload` when forward recovery needs a stable workload.
 
+During an in-place rolling update of a standalone LWS, a new replica may need to serve before
+the next one can roll. IRO checks that the LWS and leader StatefulSet have observed their
+generations and agree on the desired count. The leader Pod must match the StatefulSet update
+revision and the LWS template revision. Use zero surge for this path. Deployment-backed
+leaders and LWS resources managed by a DisaggregatedSet wait for the full LWS revision.
+When a DisaggregatedSet creates a new LWS for a rollout, the old and new LWS each own an
+EngineGroup until the old LWS is removed.
+
 IRO never changes the desired replicas or group size. A replacement leader gets a fresh entry.
 A replacement worker rejoins its existing entry. Retirement retains a disputed command until
 its original participants are gone. Deleting the LWS retires its EngineGroup.
