@@ -39,6 +39,7 @@ type Operations interface {
 
 type Traffic interface {
 	Published(*r.Replica, *r.Target) bool
+	DrainStarted(*r.Replica, *r.Target) bool
 	Closed(context.Context, *r.Replica, *r.Target, string, func() error) error
 	Opened(context.Context, *r.Replica, *r.Target, string) error
 	Routed(context.Context, *r.Replica, *r.Target, string) error
@@ -81,13 +82,12 @@ func retryRead(err error) bool {
 // status, so two replicas never compete for the same resource version.
 type work struct {
 	r.Replica
-	active     bool
-	remove     bool
-	delay      time.Duration
-	sample     observation
-	request    *r.Decision
-	dispatch   *r.Topology
-	drainProof *r.Snapshot
+	active   bool
+	remove   bool
+	delay    time.Duration
+	sample   observation
+	request  *r.Decision
+	dispatch *r.Topology
 }
 
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -131,11 +131,11 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 	rec.admit(ctx, group, jobs, settings)
 	if inv != nil && inv.Desired > 1 {
-		keepServing(jobs)
+		keepServing(jobs, settings)
 	}
 	next := make(map[types.UID]observation)
 	delay := backstop
-	var commands []*work
+	var sends []*work
 	for i := range jobs {
 		job := &jobs[i]
 		if job.remove {
@@ -145,12 +145,12 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		if job.active && job.sample.terminal() {
 			next[job.State.LeaderPodUID] = job.sample
 		}
-		if job.drainProof != nil {
-			job.State.Pending.Issued = true
-			summarize(&job.Replica, job.drainProof, true)
-		}
 		if job.dispatch != nil {
-			commands = append(commands, job)
+			if job.State.Pending.Kind == r.Drain {
+				job.State.Pending.Issued = true
+				summarize(&job.Replica, job.sample.Snapshot, true)
+			}
+			sends = append(sends, job)
 		}
 		delay = min(delay, job.delay)
 	}
@@ -168,11 +168,11 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	if group.DeletionTimestamp != nil && len(group.Status.Replicas) == 0 && controllerutil.RemoveFinalizer(group, api.Finalizer) {
 		return ctrl.Result{}, client.IgnoreNotFound(rec.Client.Update(ctx, group))
 	}
-	if len(commands) > 0 {
-		// Only this successful status writer may dispatch. A lost write
-		// acknowledgement leaves Issued set and requires engine evidence.
-		workqueue.ParallelizeUntil(ctx, 8, len(commands), func(i int) {
-			rec.send(ctx, commands[i], settings)
+	if len(sends) > 0 {
+		// Authorize a first close and send it in the same pass. Later retries
+		// must still find a serving peer while all gates remain published.
+		workqueue.ParallelizeUntil(ctx, 8, len(sends), func(i int) {
+			rec.send(ctx, sends[i], settings)
 		})
 		// Retry only the result write, under the same version. Never
 		// repeat a dispatch or detach commands from leader cancellation.

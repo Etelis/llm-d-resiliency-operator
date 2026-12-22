@@ -166,7 +166,8 @@ A shrink references its worker slot. Growth pins the new standby identity. A fre
 an uncommitted terminal loss again. IRO persists intent before changing routes, launching, issuing FT
 commands or deleting a worker. Failed replicas can shrink immediately while another replica grows.
 
-The `maxConcurrentGrowthPerSet` setting limits planned drains per set UID. Each candidate keeps serving
+IRO admits one planned drain at a time per LWS. The `maxConcurrentGrowthPerSet` setting
+also bounds drains across LWS resources with the same set UID. Each candidate keeps serving
 at reduced capacity and writes `growthClaim: Pending`. It then reads a consistent, uncached list of
 EngineGroups in the namespace. All claims count, including those on retiring replicas. If the limit
 is exceeded, the candidate clears only its own pending claim and retries. Otherwise it records
@@ -178,7 +179,11 @@ For an LWS with multiple desired replicas, IRO also keeps a verified serving rou
 It checks active peers in the same pass before reserving, admitting or authorizing a planned drain.
 If none can keep serving, the last candidate releases its unused claim and reports
 `WaitingForServingPeer`. A retiring peer or a failed read cannot satisfy this check.
-A peer can still fail after authorization. A single-replica LWS pauses service during both drains.
+The authorizing pass sends the first close after the status write. After an interruption,
+IRO checks peers again before retrying a close on a fully published route. Only the exact closed
+stamp for the leader and drain permits IRO to continue a partial close. It retains the issued
+claim because the earlier patch can still land. A peer can fail after a check. A single-replica
+LWS pauses service during both drains.
 
 | Stage for a failed worker | Evidence required to advance |
 | --- | --- |
