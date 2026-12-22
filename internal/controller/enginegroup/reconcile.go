@@ -55,7 +55,7 @@ type Reconciler struct {
 	Recorder  events.EventRecorder
 	Enabled   bool
 	Timeout   time.Duration
-	recent    sync.Map // namespaced LWS key to the last sample for each leader UID
+	recent    sync.Map // namespaced LWS key to terminal samples by leader UID
 }
 
 const backstop = 30 * time.Second
@@ -81,12 +81,13 @@ func retryRead(err error) bool {
 // status, so two replicas never compete for the same resource version.
 type work struct {
 	r.Replica
-	active   bool
-	remove   bool
-	delay    time.Duration
-	sample   observation
-	request  *r.Decision
-	dispatch *r.Topology
+	active     bool
+	remove     bool
+	delay      time.Duration
+	sample     observation
+	request    *r.Decision
+	dispatch   *r.Topology
+	drainProof *r.Snapshot
 }
 
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -129,6 +130,9 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		return ctrl.Result{}, err
 	}
 	rec.admit(ctx, group, jobs, settings)
+	if inv != nil && inv.Desired > 1 {
+		keepServing(jobs)
+	}
 	next := make(map[types.UID]observation)
 	delay := backstop
 	var commands []*work
@@ -138,8 +142,12 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 			delay = min(delay, time.Second)
 			continue
 		}
-		if job.sample.Snapshot != nil && job.active {
+		if job.active && job.sample.terminal() {
 			next[job.State.LeaderPodUID] = job.sample
+		}
+		if job.drainProof != nil {
+			job.State.Pending.Issued = true
+			summarize(&job.Replica, job.drainProof, true)
 		}
 		if job.dispatch != nil {
 			commands = append(commands, job)

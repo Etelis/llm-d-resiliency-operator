@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -86,5 +87,33 @@ func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs [
 		}
 		used++
 		job.report(false, job.request.Step)
+	}
+}
+
+// Keep one verified route in a multi-replica LWS. A claim and an unissued
+// planned drain can still be abandoned in the same status write.
+func keepServing(jobs []work) {
+	var keep *work
+	for i := range jobs {
+		job := &jobs[i]
+		st := &job.State
+		if !job.active || !servingRoute(st) || !meta.IsStatusConditionTrue(st.Conditions, "Available") {
+			continue
+		}
+		if st.GrowthClaim == "" {
+			return
+		}
+		if job.request != nil || job.drainProof != nil {
+			keep = job
+		}
+	}
+	if keep != nil {
+		if keep.drainProof != nil {
+			summarize(&keep.Replica, keep.drainProof, true)
+			keep.drainProof = nil
+		}
+		keep.State.Pending = nil
+		keep.State.GrowthClaim = ""
+		keep.report(false, "WaitingForServingPeer")
 	}
 }

@@ -138,6 +138,9 @@ func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGr
 }
 
 func (test *pair) Inspect(_ context.Context, replica *r.Replica) (*r.Topology, error) {
+	if test.fail == "peer" && replica.State.GroupIndex.IntValue() == 1 {
+		return nil, apierrors.NewServiceUnavailable("read failed")
+	}
 	return &r.Topology{
 		Mode: api.Recover, Target: test.targets[replica.State.GroupIndex.IntValue()],
 		Stable: true, Isolated: true, Gated: true, Owner: metav1.OwnerReference{UID: replica.Spec.Set.UID},
@@ -307,4 +310,94 @@ func TestGrowthListFailureDoesNotBlockShrink(t *testing.T) {
 			t.Fatal("growth check prevented emergency shrink")
 		}
 	})
+}
+
+func TestGrowthNeedsServingPeer(t *testing.T) {
+	t.Parallel()
+	for _, passes := range []int{0, 1, 2} {
+		t.Run(strconv.Itoa(passes), func(t *testing.T) {
+			t.Parallel()
+			test := newPair(t, r.Reserve)
+			for range passes {
+				test.tick(t)
+			}
+			test.samples[1].Samples[0].State = r.Unknown
+			status := test.tick(t)
+			kept := &status.Replicas[0]
+			if status.AvailableReplicas != 1 || kept.RouteID != "route0" || kept.GrowthClaim != "" || kept.Pending != nil ||
+				meta.FindStatusCondition(kept.Conditions, "Blocked").Reason != "WaitingForServingPeer" {
+				t.Fatalf("no other replica can serve: claim=%q pending=%+v conditions=%+v", kept.GrowthClaim, kept.Pending, kept.Conditions)
+			}
+			test.samples[1].Samples[0].State = r.Serving
+			test.tick(t)
+			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthAdmitted {
+				t.Fatal("did not resume growth after peer recovery")
+			}
+		})
+	}
+}
+
+func TestGrowthLeavesOneReplicaServing(t *testing.T) {
+	t.Parallel()
+	test := newPair(t, r.Reserve)
+	cm := &corev1.ConfigMap{}
+	if err := test.store.Get(t.Context(), client.ObjectKey{Namespace: test.key.Namespace, Name: r.ConfigName}, cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Data = map[string]string{"maxConcurrentGrowthPerSet": "2"}
+	if err := test.store.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	test.tick(t)
+	st := test.tick(t)
+	if st.Replicas[0].GrowthClaim != api.GrowthAdmitted || st.Replicas[1].GrowthClaim != "" ||
+		st.Replicas[1].Pending != nil || st.Replicas[1].RouteID != "route1" {
+		t.Fatal("the set limit allowed all replicas to drain")
+	}
+}
+
+func TestPlannedDrainRefreshesHealthyPeer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		test := newPair(t, r.Reserve)
+		group, _, err := test.Load(t.Context(), test.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := &group.Status.Replicas[1]
+		member := *peer.Excluded
+		peer.Admitted = append(peer.Admitted, member)
+		peer.Excluded = nil
+		test.targets[1].Endpoints[1].Member = member
+		test.samples[1].Samples[1] = r.Sample{Member: member, State: r.Serving, LayoutVerified: true}
+		if err := test.store.Status().Update(t.Context(), group); err != nil {
+			t.Fatal(err)
+		}
+		test.tick(t)
+		if test.tick(t).Replicas[0].GrowthClaim != api.GrowthAdmitted {
+			t.Fatal("expected an admitted drain")
+		}
+		test.samples[1].Samples[0].State = r.Unknown
+		next := test.tick(t)
+		if next.Replicas[0].Pending != nil || next.Replicas[0].GrowthClaim != "" || next.Replicas[0].RouteID != "route0" {
+			t.Fatal("authorized a planned drain from a cached healthy peer")
+		}
+	})
+}
+
+func TestPlannedDrainRequiresCurrentInventory(t *testing.T) {
+	t.Parallel()
+	test := newPair(t, r.Reserve)
+	test.tick(t)
+	status := test.tick(t)
+	if status.Replicas[0].GrowthClaim != api.GrowthAdmitted ||
+		!meta.IsStatusConditionTrue(status.Replicas[1].Conditions, "Available") {
+		t.Fatal("expected an admitted drain and a serving peer")
+	}
+	test.fail = "peer"
+	status = test.tick(t)
+	if status.Replicas[0].Pending != nil || status.Replicas[0].GrowthClaim != "" ||
+		meta.IsStatusConditionTrue(status.Replicas[1].Conditions, "Available") {
+		t.Fatal("relied on stale conditions after peer inspection failed")
+	}
 }

@@ -14,8 +14,8 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-// This history only confirms repeated terminal samples and coalesces
-// duplicate wake-ups. A cold controller must confirm a loss from scratch.
+// Recheck every peer before authorizing a drain. Only terminal evidence
+// carries over between passes, and a new manager confirms it from scratch.
 type observation struct {
 	r.Observation
 	uid     types.UID
@@ -23,14 +23,16 @@ type observation struct {
 	expires time.Time
 }
 
+func (obs *observation) terminal() bool {
+	return obs.Snapshot != nil && slices.ContainsFunc(obs.Snapshot.Samples, func(s r.Sample) bool {
+		return s.State == r.Terminal
+	})
+}
+
 func (rec *Reconciler) observe(ctx context.Context, job *work, view *r.Topology) r.Observation {
 	start := time.Now()
 	prev := &job.sample
 	same := prev.Snapshot != nil && prev.uid == job.UID && start.Before(prev.expires) && view.Target.Same(prev.target)
-	if same && job.State.Pending == nil && job.State.GrowthClaim == "" && len(job.State.Faulted)+len(job.State.Unknown) == 0 &&
-		start.Sub(prev.Started) < job.delay/2 && slices.Equal(prev.target.Endpoints, view.Target.Endpoints) {
-		return prev.Observation
-	}
 	snapshot := rec.Engine.Observe(ctx, &view.Target)
 	obs := r.Observation{Snapshot: snapshot, Started: start, Since: start}
 	if same && snapshot != nil && sameLosses(prev.Snapshot.Samples, snapshot.Samples) {
@@ -48,7 +50,7 @@ func (job *work) fail(group *api.EngineGroup, reason string) {
 			break
 		}
 	}
-	job.State, job.request, job.dispatch = st, nil, nil
+	job.State, job.request, job.dispatch, job.drainProof = st, nil, nil, nil
 	job.delay = time.Second
 	job.sample = observation{}
 	clearObservation(&job.Replica, reason)

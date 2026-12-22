@@ -174,6 +174,12 @@ is exceeded, the candidate clears only its own pending claim and retries. Otherw
 The last candidate must see all earlier outstanding claims. This also protects against a late write
 from an old manager. A lower limit applies to new admissions. A manager Lease elects the active writer.
 
+For an LWS with multiple desired replicas, IRO also keeps a verified serving route on that LWS.
+It checks active peers in the same pass before reserving, admitting or authorizing a planned drain.
+If none can keep serving, the last candidate releases its unused claim and reports
+`WaitingForServingPeer`. A retiring peer or a failed read cannot satisfy this check.
+A peer can still fail after authorization. A single-replica LWS pauses service during both drains.
+
 | Stage for a failed worker | Evidence required to advance |
 | --- | --- |
 | Confirm | The same terminal worker remains visible across the confirmation window |
@@ -195,6 +201,11 @@ finish reason even when HTTP headers report success.
 
 If replacement times out, a verified reduced replica can have both `Available=True` and
 `Blocked=True`. A subsequent confirmed leader loss takes precedence over an offline standby.
+
+If LWS creates a replacement during a confirmed shrink, IRO keeps the failed identity in the
+checkpoint. A new Pod in the same slot must prove its gate is closed. It stays outside the roster
+until the launcher reports a compatible standby and growth succeeds. Check device compatibility
+before reporting standby. Configure placement for the required network devices on every replacement.
 
 If an admitted worker disappears, stops or changes identity before IRO records the failed rank,
 IRO withdraws only its own recorded route. The new Pod stays untouched. This evidence permits
