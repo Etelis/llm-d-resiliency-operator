@@ -50,7 +50,7 @@ func (job *work) fail(group *api.EngineGroup, reason string) {
 			break
 		}
 	}
-	job.State, job.request, job.dispatch, job.drainProof = st, nil, nil, nil
+	job.State, job.request, job.dispatch = st, nil, nil
 	job.delay = time.Second
 	job.sample = observation{}
 	clearObservation(&job.Replica, reason)

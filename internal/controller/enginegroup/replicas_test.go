@@ -28,22 +28,31 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	eg "github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 )
 
 type pair struct {
 	r.Driver
 	eg.Traffic
+	eg.Operations
 	store   client.Client
 	rec     *eg.Reconciler
 	key     client.ObjectKey
-	targets [2]r.Target
-	samples [2]r.Snapshot
+	targets [3]r.Target
+	samples [3]r.Snapshot
 	calls   [2]atomic.Int32
+	closes  [3]atomic.Int32
 	fail    string
 	writes  atomic.Int32
 }
 
 func newPair(t *testing.T, phase string) *pair {
+	t.Helper()
+	return newReplicas(t, phase, 2)
+}
+
+func newReplicas(t *testing.T, phase string, count int32) *pair {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := api.AddToScheme(scheme); err != nil {
@@ -52,12 +61,12 @@ func newPair(t *testing.T, phase string) *pair {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	test := &pair{key: client.ObjectKey{Name: "decode", Namespace: "serving"}}
+	test := &pair{Traffic: &routing.Verifier{}, key: client.ObjectKey{Name: "decode", Namespace: "serving"}}
 	group := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
 		Name: test.key.Name, Namespace: test.key.Namespace, UID: "group",
 		Finalizers: []string{api.Finalizer},
 	}, Spec: api.GroupSpec{Set: api.Ref{UID: "set"}}}
-	for idx := range int32(2) {
+	for idx := range count {
 		suffix := strconv.Itoa(int(idx))
 		members := []api.Member{
 			{Pod: api.Ref{Name: "leader" + suffix, UID: types.UID("leader" + suffix)}, ContainerID: "c", Instance: "a"},
@@ -118,7 +127,7 @@ func newPair(t *testing.T, phase string) *pair {
 		}}).Build()
 	test.rec = &eg.Reconciler{
 		Source: test, Reader: test.store, Client: test.store, Namespace: test.key.Namespace,
-		Timeout: time.Second, Engine: test, Traffic: test, Enabled: true,
+		Timeout: time.Second, Engine: test, Traffic: test, Ops: test, Enabled: true,
 	}
 	return test
 }
@@ -130,7 +139,7 @@ func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGr
 	if err := test.store.Get(ctx, key, group); err != nil {
 		return nil, nil, err
 	}
-	inv := &r.Inventory{Mode: api.Recover, Desired: 2}
+	inv := &r.Inventory{Mode: api.Recover, Desired: int64(len(group.Status.Replicas))}
 	for i := range group.Status.Replicas {
 		inv.Leaders = append(inv.Leaders, group.Status.Replicas[i].ReplicaBinding)
 	}
@@ -149,15 +158,34 @@ func (test *pair) Inspect(_ context.Context, replica *r.Replica) (*r.Topology, e
 
 func (test *pair) Observe(ctx context.Context, target *r.Target) *r.Snapshot {
 	idx := 0
-	if target.Endpoints[0].Member.Pod.UID == "leader1" {
+	switch target.Endpoints[0].Member.Pod.UID {
+	case "leader1":
 		idx = 1
-	} else if test.fail == "timeout" {
-		<-ctx.Done()
-		return nil
+	case "leader2":
+		idx = 2
+	default:
+		if test.fail == "timeout" {
+			<-ctx.Done()
+			return nil
+		}
 	}
 	snap := test.samples[idx]
 	snap.Samples = slices.Clone(snap.Samples)
 	return &snap
+}
+
+func (test *pair) Route(ctx context.Context, group *r.Replica, _ *r.Topology, advertise bool) (bool, error) {
+	before, _, err := test.Load(ctx, test.key)
+	if err != nil {
+		return false, err
+	}
+	index := group.State.GroupIndex.IntValue()
+	action := before.Status.Replicas[index].Pending
+	if advertise || action == nil || action.Kind != r.Drain || !action.Issued || action.ID != group.State.Pending.ID {
+		return false, errRejected
+	}
+	test.closes[index].Add(1)
+	return false, nil
 }
 
 func (test *pair) Dispatch(ctx context.Context, _ *r.Target, st *api.ReplicaStatus) error {
@@ -173,8 +201,13 @@ func (test *pair) Dispatch(ctx context.Context, _ *r.Target, st *api.ReplicaStat
 	}
 	return nil
 }
+
 func (*pair) Idle(context.Context, *r.Target, []api.Member) error { return nil }
-func (*pair) Published(*r.Replica, *r.Target) bool                { return true }
+
+func (*pair) Published(_ *r.Replica, target *r.Target) bool {
+	return target.Endpoints[0].Stamp == "" && target.Endpoints[1].Ports == ""
+}
+
 func (*pair) Closed(_ context.Context, _ *r.Replica, _ *r.Target, _ string, idle func() error) error {
 	return idle()
 }
@@ -337,9 +370,9 @@ func TestGrowthNeedsServingPeer(t *testing.T) {
 	}
 }
 
-func TestGrowthLeavesOneReplicaServing(t *testing.T) {
+func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	t.Parallel()
-	test := newPair(t, r.Reserve)
+	test := newReplicas(t, r.Reserve, 3)
 	cm := &corev1.ConfigMap{}
 	if err := test.store.Get(t.Context(), client.ObjectKey{Namespace: test.key.Namespace, Name: r.ConfigName}, cm); err != nil {
 		t.Fatal(err)
@@ -352,7 +385,11 @@ func TestGrowthLeavesOneReplicaServing(t *testing.T) {
 	st := test.tick(t)
 	if st.Replicas[0].GrowthClaim != api.GrowthAdmitted || st.Replicas[1].GrowthClaim != "" ||
 		st.Replicas[1].Pending != nil || st.Replicas[1].RouteID != "route1" {
-		t.Fatal("the set limit allowed all replicas to drain")
+		t.Fatal("per-set limit allowed concurrent drains on a single LWS")
+	}
+	st = test.tick(t)
+	if !st.Replicas[0].Pending.Issued || test.closes[0].Load() != 1 || test.closes[1].Load() != 0 {
+		t.Fatal("first close must follow its authorization in the same pass")
 	}
 }
 
@@ -399,5 +436,74 @@ func TestPlannedDrainRequiresCurrentInventory(t *testing.T) {
 	if status.Replicas[0].Pending != nil || status.Replicas[0].GrowthClaim != "" ||
 		meta.IsStatusConditionTrue(status.Replicas[1].Conditions, "Available") {
 		t.Fatal("relied on stale conditions after peer inspection failed")
+	}
+}
+
+func TestIssuedDrainNeedsPeerBeforeFirstPatch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		test := newPair(t, r.Reserve)
+		test.tick(t)
+		test.tick(t)
+		group, _, err := test.Load(t.Context(), test.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The prior manager lost its acknowledgement before it could patch.
+		action := group.Status.Replicas[0].Pending
+		action.Issued = true
+		if err := test.store.Status().Update(t.Context(), group); err != nil {
+			t.Fatal(err)
+		}
+		test.samples[1].Samples[0].State = r.Unknown
+		for pass := range 3 {
+			if pass == 1 {
+				time.Sleep(10 * time.Minute)
+			}
+			st := test.tick(t).Replicas[0]
+			if test.closes[0].Load() != 0 || st.Pending == nil || !st.Pending.Issued || st.Pending.ID != action.ID ||
+				st.GrowthClaim != api.GrowthAdmitted || st.RouteID != "route0" {
+				t.Fatal("patched or abandoned an issued drain with no serving peer")
+			}
+			if pass != 1 && meta.FindStatusCondition(st.Conditions, "Blocked").Reason != "WaitingForServingPeer" {
+				t.Fatal("missing peer hold")
+			}
+		}
+		test.samples[1].Samples[0].State = r.Serving
+		test.tick(t)
+		if test.closes[0].Load() != 1 {
+			t.Fatal("did not resume the same drain after peer recovery")
+		}
+	})
+}
+
+func TestInterruptedDrainRequiresItsOwnGateStamp(t *testing.T) {
+	t.Parallel()
+	test := newPair(t, r.Reserve)
+	test.tick(t)
+	test.tick(t)
+	group, _, err := test.Load(t.Context(), test.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := group.Status.Replicas[0].Pending
+	action.Issued = true
+	if err := test.store.Status().Update(t.Context(), group); err != nil {
+		t.Fatal(err)
+	}
+	test.samples[1].Samples[0].State = r.Unknown
+	endpoints := test.targets[0].Endpoints
+	endpoints[1].Ports = "8200"
+	test.tick(t)
+	endpoints[1].Ports = ""
+	endpoints[0].Stamp = gate.Stamp(group.UID, "other", endpoints[0].Member.Pod.UID, false)
+	test.tick(t)
+	if test.closes[0].Load() != 0 {
+		t.Fatal("foreign routing state bypassed the serving peer check")
+	}
+	endpoints[0].Stamp = gate.Stamp(group.UID, action.ID, endpoints[0].Member.Pod.UID, false)
+	test.tick(t)
+	if test.closes[0].Load() != 1 {
+		t.Fatal("a partially closed drain must finish even during peer loss")
 	}
 }

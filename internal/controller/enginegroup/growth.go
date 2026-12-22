@@ -55,6 +55,11 @@ func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs [
 	if !slices.ContainsFunc(jobs, func(job work) bool { return job.request != nil }) {
 		return
 	}
+	// One drain per LWS. Multiple unacknowledged closes could otherwise
+	// wait on each other after the last unclaimed replica scales away.
+	busy := slices.ContainsFunc(group.Status.Replicas, func(st api.ReplicaStatus) bool {
+		return st.GrowthClaim == api.GrowthAdmitted
+	})
 	used, listErr := rec.claims(ctx, group)
 	if listErr != nil {
 		ctrl.LoggerFrom(ctx).Error(listErr, "read growth claims")
@@ -72,7 +77,7 @@ func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs [
 		if job.State.GrowthClaim == api.GrowthPending {
 			used--
 		}
-		if used >= cfg.MaxConcurrentGrowthPerSet {
+		if busy || used >= cfg.MaxConcurrentGrowthPerSet {
 			r.CancelClaim(&job.State)
 			job.delay = wait.Jitter(cfg.ObservationInterval, 0.5)
 			job.report(false, "GrowthLimitReached")
@@ -85,35 +90,36 @@ func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs [
 			}
 			continue
 		}
-		used++
+		busy = true
 		job.report(false, job.request.Step)
 	}
 }
 
-// Keep one verified route in a multi-replica LWS. A claim and an unissued
-// planned drain can still be abandoned in the same status write.
-func keepServing(jobs []work) {
-	var keep *work
+func (job *work) firstClose() bool {
+	return job.dispatch != nil && job.State.Pending.Kind == r.Drain
+}
+
+// A planned close needs a verified peer on this LWS. After a lost
+// acknowledgement, keep the claim until a possible late patch settles.
+func keepServing(jobs []work, cfg *r.Config) {
 	for i := range jobs {
 		job := &jobs[i]
 		st := &job.State
-		if !job.active || !servingRoute(st) || !meta.IsStatusConditionTrue(st.Conditions, "Available") {
-			continue
-		}
-		if st.GrowthClaim == "" {
+		if job.active && st.GrowthClaim == "" && servingRoute(st) && meta.IsStatusConditionTrue(st.Conditions, "Available") {
 			return
 		}
-		if job.request != nil || job.drainProof != nil {
-			keep = job
-		}
 	}
-	if keep != nil {
-		if keep.drainProof != nil {
-			summarize(&keep.Replica, keep.drainProof, true)
-			keep.drainProof = nil
+	for i := range jobs {
+		job := &jobs[i]
+		if !job.firstClose() && (job.request == nil || job.State.GrowthClaim == "") {
+			continue
 		}
-		keep.State.Pending = nil
-		keep.State.GrowthClaim = ""
-		keep.report(false, "WaitingForServingPeer")
+		if action := job.State.Pending; action == nil || !action.Issued {
+			job.State.Pending = nil
+			job.State.GrowthClaim = ""
+		}
+		job.dispatch = nil
+		job.delay = wait.Jitter(cfg.ObservationInterval, 0.5)
+		job.report(false, "WaitingForServingPeer")
 	}
 }

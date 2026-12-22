@@ -131,6 +131,19 @@ func (v *Verifier) Routed(ctx context.Context, group *r.Replica, target *r.Targe
 	return v.check(ctx, group, target, id, true)
 }
 
+// DrainStarted recognizes the first conditional patch. Route always
+// closes the leader first. Unrelated routing changes cannot prove a close.
+func (v *Verifier) DrainStarted(group *r.Replica, target *r.Target) bool {
+	a := group.State.Pending
+	if a == nil || a.Kind != r.Drain || !a.Issued || a.ID == "" || len(target.Endpoints) == 0 {
+		return false
+	}
+	leader := &target.Endpoints[0]
+	uid := group.State.LeaderPodUID
+	return uid != "" && leader.Member.Pod.UID == uid && leader.Ports == "" &&
+		leader.Stamp == gate.Stamp(group.UID, a.ID, uid, false)
+}
+
 // Published checks the current routing metadata between active probes.
 func (v *Verifier) Published(group *r.Replica, target *r.Target) bool {
 	status := &group.State

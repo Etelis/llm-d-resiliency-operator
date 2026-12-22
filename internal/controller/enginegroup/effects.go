@@ -89,17 +89,19 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 		if action.Kind == r.Verify && group.State.DrainID != action.ID {
 			break
 		}
-		// Recheck before writing a route. Read-only drain checks can go
-		// straight to proof and use the fresh sample after it.
-		snapshot, err := rec.refresh(bounded, run)
-		if err != nil {
-			return retry(err)
-		}
-		if action.Kind == r.Drain && group.State.Excluded != nil && !action.Issued {
-			// Authorize the first close only after observing all siblings.
-			job.drainProof = snapshot
+		// Defer the first planned close until all siblings have been read.
+		// A restart can leave an issued drain with every gate still open.
+		if action.Kind == r.Drain && group.State.Excluded != nil && !rec.Traffic.DrainStarted(group, &view.Target) {
+			if !job.sample.Published {
+				job.hold("RoutingChanged")
+				return nil
+			}
+			job.dispatch = view
 			job.report(false, r.Drain)
 			return nil
+		}
+		if _, err := rec.refresh(bounded, run); err != nil {
+			return retry(err)
 		}
 		done, err := rec.Ops.Route(bounded, group, view, false)
 		if err != nil || !done {
@@ -217,21 +219,30 @@ func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	return ""
 }
 
-// Only the writer that just committed Issued can dispatch. The original
-// issuer can retract a known-unsent command under that same resourceVersion.
-// Lost responses are resolved exclusively by fresh engine evidence.
+// A gate patch is conditional and repeatable. A command may only be
+// dispatched by its original issuer, after confirming the status write.
 func (rec *Reconciler) send(ctx context.Context, job *work, cfg *r.Config) {
-	bounded, cancel := context.WithDeadline(ctx, job.State.Pending.Deadline.Time)
+	action := job.State.Pending
+	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
 	defer cancel()
-	// Evaluate the unissued decision on our private copy. The persisted
-	// action stays issued until this writer proves it sent nothing.
-	job.State.Pending.Issued = false
 	run := &attempt{group: &job.Replica, cfg: cfg, view: job.dispatch, step: r.Execute}
+	if action.Kind == r.Drain {
+		if _, err := rec.refresh(bounded, run); err != nil {
+			return
+		}
+		if _, err := rec.Ops.Route(bounded, &job.Replica, job.dispatch, false); err != nil {
+			job.report(false, "DrainDeferred")
+		}
+		return
+	}
+	// Only the issuer can retract a known-unsent command under this
+	// resource version. A lost reply requires fresh engine evidence.
+	action.Issued = false
 	if _, err := rec.refresh(bounded, run); err != nil {
 		job.report(false, "DispatchDeferred")
 		return
 	}
-	job.State.Pending.Issued = true
+	action.Issued = true
 	if err := rec.Engine.Dispatch(bounded, &job.dispatch.Target, &job.State); err != nil {
 		job.report(false, "CommandUnconfirmed")
 	}
