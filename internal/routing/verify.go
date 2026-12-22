@@ -144,6 +144,12 @@ func (v *Verifier) DrainStarted(group *r.Replica, target *r.Target) bool {
 		leader.Stamp == gate.Stamp(group.UID, a.ID, uid, false)
 }
 
+// A new standby has no offer. An existing close must belong to this
+// group and Pod, or the next drain cannot safely update it.
+func excludedClosed(uid types.UID, ep *r.Endpoint) bool {
+	return ep.Ports == "" && (ep.Stamp == "" || gate.ClosedFor(ep.Stamp, uid, ep.Member.Pod.UID))
+}
+
 // Published checks the current routing metadata between active probes.
 func (v *Verifier) Published(group *r.Replica, target *r.Target) bool {
 	status := &group.State
@@ -154,7 +160,7 @@ func (v *Verifier) Published(group *r.Replica, target *r.Target) bool {
 	for index := range target.Endpoints {
 		ep := &target.Endpoints[index]
 		if status.Excluded != nil && int(status.Excluded.Slot) == index {
-			if ep.Ports != "" || strings.HasPrefix(ep.Stamp, "open/") {
+			if !excludedClosed(group.UID, ep) {
 				return false
 			}
 			continue
@@ -189,7 +195,7 @@ func (v *Verifier) check(ctx context.Context, group *r.Replica, target *r.Target
 			return ErrUnverified
 		}
 		if next == len(admitted) || int(admitted[next].Slot) != index {
-			if !missingAllowed(group, ep.Member.Slot) || ep.Ports != "" || strings.HasPrefix(ep.Stamp, "open/") {
+			if !missingAllowed(group, ep.Member.Slot) || !excludedClosed(group.UID, ep) {
 				return ErrUnverified
 			}
 			if ep.Absent && ep.IP == "" && ep.Stamp == "" {

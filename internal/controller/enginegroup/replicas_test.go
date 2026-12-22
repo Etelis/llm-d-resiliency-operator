@@ -317,23 +317,29 @@ func TestChangeDuringSharedCommit(t *testing.T) {
 	}
 }
 
+func (test *pair) admitPeerWorker(t *testing.T, state string) {
+	t.Helper()
+	group, _, err := test.Load(t.Context(), test.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &group.Status.Replicas[1]
+	member := *peer.Excluded
+	peer.Admitted = append(peer.Admitted, member)
+	peer.Excluded = nil
+	test.targets[1].Endpoints[1].Member = member
+	test.samples[1].Samples[1] = r.Sample{Member: member, State: state, LayoutVerified: true}
+	if err := test.store.Status().Update(t.Context(), group); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGrowthListFailureDoesNotBlockShrink(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
 		test.fail = "list"
-		group, _, err := test.Load(t.Context(), test.key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		row := &group.Status.Replicas[1]
-		row.Admitted = append(row.Admitted, *row.Excluded)
-		row.Excluded = nil
-		test.samples[1].Samples[1] = r.Sample{Member: row.Admitted[1], State: r.Terminal, LayoutVerified: true}
-		test.targets[1].Endpoints[1].Member = row.Admitted[1]
-		if err := test.store.Status().Update(t.Context(), group); err != nil {
-			t.Fatal(err)
-		}
+		test.admitPeerWorker(t, r.Terminal)
 		test.tick(t)
 		time.Sleep(2 * time.Second)
 		status := test.tick(t)
@@ -384,11 +390,13 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	test.tick(t)
 	st := test.tick(t)
 	if st.Replicas[0].GrowthClaim != api.GrowthAdmitted || st.Replicas[1].GrowthClaim != "" ||
-		st.Replicas[1].Pending != nil || st.Replicas[1].RouteID != "route1" {
+		st.Replicas[1].Pending != nil || st.Replicas[1].RouteID != "route1" ||
+		st.Replicas[2].GrowthClaim != "" || st.Replicas[2].Pending != nil || st.Replicas[2].RouteID != "route2" {
 		t.Fatal("per-set limit allowed concurrent drains on a single LWS")
 	}
 	st = test.tick(t)
-	if !st.Replicas[0].Pending.Issued || test.closes[0].Load() != 1 || test.closes[1].Load() != 0 {
+	if !st.Replicas[0].Pending.Issued || test.closes[0].Load() != 1 ||
+		test.closes[1].Load() != 0 || test.closes[2].Load() != 0 {
 		t.Fatal("first close must follow its authorization in the same pass")
 	}
 }
@@ -397,19 +405,7 @@ func TestPlannedDrainRefreshesHealthyPeer(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
-		group, _, err := test.Load(t.Context(), test.key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		peer := &group.Status.Replicas[1]
-		member := *peer.Excluded
-		peer.Admitted = append(peer.Admitted, member)
-		peer.Excluded = nil
-		test.targets[1].Endpoints[1].Member = member
-		test.samples[1].Samples[1] = r.Sample{Member: member, State: r.Serving, LayoutVerified: true}
-		if err := test.store.Status().Update(t.Context(), group); err != nil {
-			t.Fatal(err)
-		}
+		test.admitPeerWorker(t, r.Serving)
 		test.tick(t)
 		if test.tick(t).Replicas[0].GrowthClaim != api.GrowthAdmitted {
 			t.Fatal("expected an admitted drain")
@@ -465,7 +461,8 @@ func TestIssuedDrainNeedsPeerBeforeFirstPatch(t *testing.T) {
 				st.GrowthClaim != api.GrowthAdmitted || st.RouteID != "route0" {
 				t.Fatal("patched or abandoned an issued drain with no serving peer")
 			}
-			if pass != 1 && meta.FindStatusCondition(st.Conditions, "Blocked").Reason != "WaitingForServingPeer" {
+			if pass != 1 && (!meta.IsStatusConditionTrue(st.Conditions, "Blocked") ||
+				meta.FindStatusCondition(st.Conditions, "Blocked").Reason != "WaitingForServingPeer") {
 				t.Fatal("missing peer hold")
 			}
 		}
@@ -506,4 +503,20 @@ func TestInterruptedDrainRequiresItsOwnGateStamp(t *testing.T) {
 	if test.closes[0].Load() != 1 {
 		t.Fatal("a partially closed drain must finish even during peer loss")
 	}
+}
+
+func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		test := newPair(t, r.Reserve)
+		test.admitPeerWorker(t, r.Terminal)
+		test.tick(t)
+		time.Sleep(2 * time.Second)
+		status := test.tick(t)
+		planned, emergency := status.Replicas[0], status.Replicas[1]
+		if planned.GrowthClaim != "" || planned.Pending != nil || planned.RouteID != "route0" ||
+			emergency.Pending == nil || emergency.Pending.Kind != r.Drain || emergency.Pending.Removing != 1 {
+			t.Fatal("counted an emergency drain as a serving peer")
+		}
+	})
 }
