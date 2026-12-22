@@ -1489,52 +1489,87 @@ func TestScalingPreservesVerifiedService(t *testing.T) {
 	})
 }
 
-func TestRollingUpdateStartsNewRevision(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		run := newFlow(t, func(set *unstructured.Unstructured) {
+func newRollingFlow(t *testing.T, standalone bool) *flow {
+	t.Helper()
+	run := newFlow(t, func(set *unstructured.Unstructured) {
+		if standalone {
 			set.SetOwnerReferences(nil)
 			set.SetLabels(nil)
 			set.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.RoleKey: "decode", d.ModelKey: "model"})
-			must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
-		})
-		run.instance = [4]string{}
+		}
+		must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
+	})
+	run.instance = [4]string{}
+	ctx := t.Context()
+	store := run.rec.Client
+	lead := run.pods[0]
+	must(t, store.Get(ctx, client.ObjectKeyFromObject(lead), lead))
+	lead.Labels[appsv1.StatefulSetRevisionLabel] = "leaders-new"
+	must(t, store.Update(ctx, lead))
+	return run
+}
+
+func (run *flow) targetRevision(generation int64, revision string, size int32, template string) {
+	t := run.t
+	t.Helper()
+	ctx := t.Context()
+	store := run.rec.Client
+	sts := &appsv1.StatefulSet{}
+	must(t, store.Get(ctx, run.key, sts))
+	sts.Generation = 2
+	sts.Spec.Replicas = &size
+	sts.Spec.Template.Labels = map[string]string{d.RevisionLabel: template}
+	must(t, store.Update(ctx, sts))
+	sts.Status.ObservedGeneration = generation
+	sts.Status.UpdateRevision = revision
+	must(t, store.Status().Update(ctx, sts))
+}
+
+func TestManagedLWSWaitsForFullRevision(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newRollingFlow(t, false)
+		run.targetRevision(2, "leaders-new", 2, "v2")
+		if g := run.tick(); why(g, "Blocked") != "WaitingForWorkload" || g.State.Pending != nil || len(run.calls) > 0 {
+			t.Fatal("started an in-place rollout for a DisaggregatedSet-owned LWS")
+		}
+	})
+}
+
+func TestRollingUpdateStartsNewRevision(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newRollingFlow(t, true)
 		ctx := t.Context()
 		store := run.rec.Client
-		lead := run.pods[0]
-		must(t, store.Get(ctx, client.ObjectKeyFromObject(lead), lead))
-		lead.Labels[appsv1.StatefulSetRevisionLabel] = "leaders-new"
-		must(t, store.Update(ctx, lead))
-		sts := &appsv1.StatefulSet{}
-		must(t, store.Get(ctx, run.key, sts))
-		sts.Generation = 2
-		target := func(generation int64, revision string, size int32, template string) {
-			t.Helper()
-			sts.Spec.Replicas = &size
-			sts.Spec.Template.Labels = map[string]string{d.RevisionLabel: template}
-			must(t, store.Update(ctx, sts))
-			sts.Status.ObservedGeneration = generation
-			sts.Status.UpdateRevision = revision
-			must(t, store.Status().Update(ctx, sts))
-		}
 		wait := func() {
 			t.Helper()
 			if g := run.tick(); why(g, "Blocked") != "WaitingForWorkload" || g.State.Pending != nil || len(run.calls) > 0 {
 				t.Fatal("started an unsettled revision")
 			}
 		}
-		target(1, "leaders-new", 2, "v2")
+		run.targetRevision(1, "leaders-new", 2, "v2")
 		wait()
-		target(2, "leaders-old", 2, "v2")
+		run.targetRevision(2, "leaders-old", 2, "v2")
 		wait()
-		target(2, "leaders-new", 3, "v2")
+		run.targetRevision(2, "leaders-new", 3, "v2")
 		wait()
-		target(2, "leaders-new", 2, "v3")
+		run.targetRevision(2, "leaders-new", 2, "v3")
 		wait()
-		target(2, "leaders-new", 2, "v2")
+		run.targetRevision(2, "leaders-new", 2, "v2")
+		size := func(n int64) {
+			t.Helper()
+			set := d.Set()
+			must(t, store.Get(ctx, run.key, set))
+			must(t, unstructured.SetNestedField(set.Object, n, "status", "replicas"))
+			must(t, store.Update(ctx, set))
+		}
+		size(3)
+		wait()
+		size(2)
 		run.until(r.Bootstrap)
 		run.until(r.Resume)
-		target(2, "leaders-next", 2, "v3")
+		run.targetRevision(2, "leaders-next", 2, "v3")
 		if g := run.tick(); why(g, "Blocked") != "WaitingForWorkload" || g.State.RouteID != "" {
 			t.Fatal("published a superseded revision")
 		}
@@ -1544,7 +1579,7 @@ func TestRollingUpdateStartsNewRevision(t *testing.T) {
 				t.Fatal("opened a gate after a revision change")
 			}
 		}
-		target(2, "leaders-new", 2, "v2")
+		run.targetRevision(2, "leaders-new", 2, "v2")
 		full := run.until("AllMembersServing")
 		if full.Status.AvailableReplicas != 1 || len(run.calls) != 4 ||
 			!meta.IsStatusConditionFalse(full.Status.Conditions, "FullCapacity") {
