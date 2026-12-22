@@ -893,7 +893,7 @@ func TestWithdrawUnrecoverableGroup(t *testing.T) {
 
 func TestSecondLossDuringWithdrawal(t *testing.T) {
 	t.Parallel()
-	for _, stage := range []string{"draining", "replacing"} {
+	for _, stage := range []string{"draining", "replacing", "reserved", "admitted"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -901,7 +901,9 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 				run.until("AllMembersServing")
 				run.fail()
 				var before *api.EngineGroup
-				if stage == "draining" {
+				wantClaim := ""
+				switch stage {
+				case "draining":
 					run.until(r.Drain)
 					before = run.tick()
 					pod := &corev1.Pod{}
@@ -909,12 +911,27 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 					if pod.Annotations[d.Ports] != "" || !gate.ClosedFor(pod.Annotations[d.GateID], before.UID, pod.UID) {
 						t.Fatal("expected a partially completed drain")
 					}
-				} else {
+				case "replacing":
 					before = run.until("ReplacingWorker")
+				case "reserved", "admitted":
+					run.until("ReplacingWorker")
+					run.addStandby("standby")
+					before = run.until(r.Reserve)
+					if stage == "admitted" {
+						before = run.until(r.Drain)
+						wantClaim = api.GrowthAdmitted
+					}
 				}
 				calls := len(run.calls)
 				run.state[1], run.since = "dead", time.Now()
+				if before.Status.GrowthClaim != "" {
+					// Confirm the loss before the next reconcile can change the claim.
+					time.Sleep(3 * time.Second)
+				}
 				withdraw := run.until(r.Withdraw)
+				if claim := withdraw.Status.GrowthClaim; claim != wantClaim {
+					t.Fatalf("unexpected growth claim during withdrawal: %q", claim)
+				}
 				if withdraw.Status.Pending.OfferID != before.Status.RouteID ||
 					stage == "draining" && withdraw.Status.DrainID != before.Status.Pending.ID {
 					t.Fatal("lost authority to close partially drained Pods")
