@@ -180,8 +180,10 @@ func (test *pair) Route(ctx context.Context, group *r.Replica, _ *r.Topology, ad
 		return false, err
 	}
 	index := group.State.GroupIndex.IntValue()
-	action := before.Status.Replicas[index].Pending
-	if advertise || action == nil || action.Kind != r.Drain || !action.Issued || action.ID != group.State.Pending.ID {
+	saved := &before.Status.Replicas[index]
+	action := saved.Pending
+	if advertise || action == nil || action.Kind != r.Drain || action.ID != group.State.Pending.ID ||
+		saved.Excluded != nil && !action.Issued {
 		return false, errRejected
 	}
 	test.closes[index].Add(1)
@@ -399,6 +401,26 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 		test.closes[1].Load() != 0 || test.closes[2].Load() != 0 {
 		t.Fatal("first close must follow its authorization in the same pass")
 	}
+	// Model a verified rejoin and ensure its released slot goes to one sibling.
+	group, _, err := test.Load(t.Context(), test.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := &group.Status.Replicas[0]
+	joined := full.Pending.Joining[0]
+	joined.Instance = "launched"
+	full.Admitted = append(full.Admitted, joined)
+	full.Pending, full.Excluded, full.GrowthClaim, full.RouteID = nil, nil, "", "restored"
+	test.targets[0].Endpoints[1].Member = joined
+	test.samples[0].Samples[1] = r.Sample{Member: joined, State: r.Serving, LayoutVerified: true}
+	if err := test.store.Status().Update(t.Context(), group); err != nil {
+		t.Fatal(err)
+	}
+	test.tick(t)
+	st = test.tick(t)
+	if st.Replicas[0].GrowthClaim != "" || st.Replicas[1].GrowthClaim != api.GrowthAdmitted || st.Replicas[2].GrowthClaim != "" {
+		t.Fatal("the next sibling did not receive the released slot")
+	}
 }
 
 func TestPlannedDrainRefreshesHealthyPeer(t *testing.T) {
@@ -514,9 +536,15 @@ func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		status := test.tick(t)
 		planned, emergency := status.Replicas[0], status.Replicas[1]
-		if planned.GrowthClaim != "" || planned.Pending != nil || planned.RouteID != "route0" ||
+		hold := meta.FindStatusCondition(planned.Conditions, "Blocked")
+		if hold == nil || hold.Reason != "WaitingForServingPeer" ||
+			planned.GrowthClaim != "" || planned.Pending != nil || planned.RouteID != "route0" ||
 			emergency.Pending == nil || emergency.Pending.Kind != r.Drain || emergency.Pending.Removing != 1 {
 			t.Fatal("counted an emergency drain as a serving peer")
+		}
+		test.tick(t)
+		if test.closes[0].Load() != 0 || test.closes[1].Load() != 1 {
+			t.Fatal("expected only the emergency drain to proceed")
 		}
 	})
 }
