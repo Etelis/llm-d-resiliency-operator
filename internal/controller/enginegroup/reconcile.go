@@ -171,9 +171,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	status := &group.Status
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
-	a := status.Pending
-	if decision.Step != r.Withdraw && status.RouteID != "" && !obs.Published &&
-		(a == nil || a.Kind == r.Replace || a.Kind == r.Drain && status.Excluded != nil && !a.Issued) {
+	if decision.Step != r.Withdraw && servingRoute(status) && !obs.Published {
 		return rec.hold(ctx, group, before, "RoutingChanged")
 	}
 	blocked, reason, delay := false, decision.Step, cfg.ProgressInterval

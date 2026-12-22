@@ -92,7 +92,7 @@ func grow(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	}
 	candidate := action.Joining[0]
 	current := snap.Samples[lost.Slot]
-	if !action.Issued && candidate != current.Member {
+	if !action.Issued && (candidate != current.Member || current.State != Standby) {
 		if next := reduced(status, snap); next.Step == Wait || next.Step == Drain {
 			return Decision{Step: Restore}
 		}
