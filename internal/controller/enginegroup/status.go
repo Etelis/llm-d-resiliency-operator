@@ -18,12 +18,12 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
+func summarize(group *api.EngineGroup, obs r.Observation, managed bool) {
+	snap := obs.Snapshot
 	status := &group.Status
 	status.Faulted, status.Unknown = nil, nil
 	full := len(snap.Samples) == int(group.Spec.Size)
-	verified := managed && status.RouteID != "" && len(status.Admitted) > 0 &&
-		(status.Pending == nil || status.Pending.Kind == r.Replace)
+	verified := managed && obs.Published && status.RouteID != "" && len(status.Admitted) > 0
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		switch sample.State {

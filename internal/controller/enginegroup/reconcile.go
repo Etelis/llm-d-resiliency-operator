@@ -128,7 +128,8 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		return rec.save(ctx, group, before, false, "AwaitingObservation", delay)
 	}
 	enabled := rec.Enabled && topology.Mode == api.Recover
-	summarize(group, obs.Snapshot, enabled)
+	obs.Published = enabled && status.RouteID != "" && rec.Traffic.Published(group, &topology.Target)
+	summarize(group, obs, enabled)
 	if !enabled {
 		if status.Pending != nil || status.GrowthClaim != "" {
 			return rec.hold(ctx, group, before, "RecoveryPaused")
@@ -141,10 +142,6 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 	if !eligible(group, topology, obs.Snapshot) {
 		return rec.hold(ctx, group, before, "RecoveryUnsupported")
-	}
-	if status.RouteID != "" && (status.Pending == nil || status.Pending.Kind == r.Replace) &&
-		!rec.Traffic.Published(group, &topology.Target) {
-		return rec.hold(ctx, group, before, "RoutingChanged")
 	}
 	return rec.decide(ctx, group, before, &cfg, topology, obs)
 }
@@ -174,6 +171,10 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	status := &group.Status
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
+	if decision.Step != r.Withdraw && status.RouteID != "" && !obs.Published &&
+		(status.Pending == nil || status.Pending.Kind == r.Replace) {
+		return rec.hold(ctx, group, before, "RoutingChanged")
+	}
 	blocked, reason, delay := false, decision.Step, cfg.ProgressInterval
 	switch decision.Step {
 	case r.Execute, r.Launch:
@@ -207,7 +208,7 @@ func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, befor
 	if status.Pending != nil && decision.Step != r.Hold && decision.Step != r.Wait {
 		reason = status.Pending.Kind
 	}
-	summarize(group, obs.Snapshot, true)
+	summarize(group, obs, true)
 	return rec.save(ctx, group, before, blocked, reason, delay)
 }
 

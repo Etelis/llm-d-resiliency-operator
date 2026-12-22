@@ -5,6 +5,7 @@ package enginegroup
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -33,6 +34,9 @@ func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, bef
 	// A prior offer authorizes only its exact compensating close, even after
 	// forward actions have been suspended. The observe Role cannot patch Pods.
 	done, err := rec.Ops.Withdraw(ctx, group)
+	if errors.Is(err, r.ErrOfferChanged) {
+		return rec.hold(ctx, group, before, "RoutingChanged")
+	}
 	if apierrors.IsForbidden(err) {
 		return rec.hold(ctx, group, before, "WithdrawalRequired")
 	}

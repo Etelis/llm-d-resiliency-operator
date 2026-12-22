@@ -143,9 +143,17 @@ from an old manager. A lower limit applies to new admissions. A manager Lease el
 | Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
 
 Each drain interrupts new admissions to that group. The group serves at reduced capacity while LWS replaces
-the worker. Growth closes the route again while the new process starts. Keep another independently routable
+the worker. If the standby disappears before the first gate closes, the reduced route stays available.
+Growth closes the route again while the new process starts. Keep another independently routable
 replica for continuity. In-flight requests can fail before the fault is detected. Check stream errors and the
 finish reason even when HTTP headers report success.
+
+If replacement times out, a verified reduced replica can have both `Available=True` and
+`Blocked=True`. A subsequent confirmed leader loss takes precedence over an offline standby.
+
+If an admitted worker disappears, stops or changes identity before IRO records the failed rank,
+IRO withdraws only its own recorded route. The new Pod stays untouched. This evidence permits
+no shrink or restart. A conflicting route stamp reports `RoutingChanged` until resolved.
 
 After confirmed leader loss or a second terminal loss, IRO withdraws the admitted route and blocks the
 group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones

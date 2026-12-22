@@ -171,21 +171,56 @@ func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error
 	return r.Endpoint{}, ErrChanging
 }
 
-// A closed, excluded slot can lack an engine endpoint while LWS replaces it.
-// Retain the Pod identity so it cannot be mistaken for a confirmed deletion.
-func replacing(group *api.EngineGroup, pod *corev1.Pod, slot int32) bool {
+// A missing engine address alone cannot disprove an admitted identity.
+// Keep the Pod and its actual route metadata for the withdrawal checks.
+func offline(group *api.EngineGroup, pod *corev1.Pod, slot int32, container string) (r.Endpoint, error) {
 	status := &group.Status
-	lost := status.Excluded
-	if slot < 1 || lost == nil || lost.Slot != slot || pod.Name != lost.Pod.Name ||
-		status.Pending == nil || status.Pending.Kind != r.Replace || status.RouteID == "" ||
-		pod.Spec.HostNetwork || pod.Annotations[Ports] != "" {
-		return false
+	old := recorded(status, slot)
+	if old == nil || pod.Name != old.Pod.Name || pod.Spec.HostNetwork {
+		return r.Endpoint{}, ErrChanging
 	}
-	stamp := pod.Annotations[GateID]
-	if pod.UID == lost.Pod.UID {
-		return pod.DeletionTimestamp != nil && gate.ClosedFor(stamp, group.UID, pod.UID)
+	ep := r.Endpoint{
+		Member: api.Member{Slot: slot, Pod: Ref(pod)}, ResourceVersion: pod.ResourceVersion,
+		Stamp: pod.Annotations[GateID], Ports: pod.Annotations[Ports],
 	}
-	return stamp == "" && pod.Status.Phase == corev1.PodPending && pod.DeletionTimestamp == nil
+	if pod.UID != old.Pod.UID && ep.Ports == "" && ep.Stamp == "" {
+		// Only a new, unassigned Pod is guaranteed to have no running gate.
+		ep.Absent = pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending &&
+			pod.Status.PodIP == "" && len(pod.Status.ContainerStatuses) == 0
+		return ep, nil
+	}
+	if status.RouteID == "" && status.Pending != nil || pod.UID != old.Pod.UID {
+		return r.Endpoint{}, ErrChanging
+	}
+	if old == status.Excluded {
+		if status.Pending != nil && status.Pending.Kind == r.Replace && pod.DeletionTimestamp != nil &&
+			ep.Ports == "" && gate.ClosedFor(ep.Stamp, group.UID, pod.UID) {
+			return ep, nil
+		}
+		return r.Endpoint{}, ErrChanging
+	}
+	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return ep, nil
+	}
+	for i := range pod.Status.ContainerStatuses {
+		c := &pod.Status.ContainerStatuses[i]
+		if c.Name == container && (c.State.Terminated != nil || c.State.Waiting != nil && c.RestartCount > old.RestartCount) {
+			return ep, nil
+		}
+	}
+	return r.Endpoint{}, ErrChanging
+}
+
+func recorded(status *api.GroupStatus, slot int32) *api.Member {
+	if m := status.Excluded; m != nil && m.Slot == slot {
+		return m
+	}
+	for i := range status.Admitted {
+		if status.Admitted[i].Slot == slot {
+			return &status.Admitted[i]
+		}
+	}
+	return nil
 }
 
 func validWorker(ctx context.Context, reader client.Reader, pod *corev1.Pod, spec *api.GroupSpec) error {
@@ -365,7 +400,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 	}); err != nil {
 		return nil, err
 	}
-	if len(pods.Items) > int(spec.Size) || len(pods.Items) < int(spec.Size)-1 {
+	if len(pods.Items) > int(spec.Size) {
 		return nil, ErrChanging
 	}
 	topology := &r.Topology{
@@ -395,10 +430,10 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		slot := int32(index)
 		ep, err := endpoint(pod, slot, src.Container)
 		if err != nil {
-			if !replacing(group, pod, slot) {
+			ep, err = offline(group, pod, slot, src.Container)
+			if err != nil {
 				return nil, err
 			}
-			ep = r.Endpoint{Member: api.Member{Slot: slot, Pod: Ref(pod)}, Stamp: pod.Annotations[GateID]}
 		}
 		_, has := pod.Annotations[Ports]
 		topology.Gated = topology.Gated && has && pod.Labels[RuntimeLabel] == "gated"
@@ -407,13 +442,13 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		}
 		topology.Target.Endpoints[index] = ep
 	}
-	for i := range topology.Target.Endpoints {
+	for i := range spec.Size {
 		ep := &topology.Target.Endpoints[i]
 		if ep.Member.Pod.UID != "" {
 			continue
 		}
-		missing := r.UnavailableMember(&group.Status)
-		if i == 0 || missing == nil || int(missing.Slot) != i || missing.Pod.UID == "" {
+		missing := recorded(&group.Status, i)
+		if i == 0 || missing == nil || missing.Pod.Name == "" || missing.Pod.UID == "" {
 			return nil, ErrChanging
 		}
 		existing := &corev1.Pod{}

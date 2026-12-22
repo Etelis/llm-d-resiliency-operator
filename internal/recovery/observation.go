@@ -34,7 +34,8 @@ type Endpoint struct {
 	ResourceVersion string
 	Ports           string
 	Stamp           string
-	Absent          bool
+	// Absent means no Pod exists or its fresh, closed replacement has never been assigned a node.
+	Absent bool
 	// ReadInstance permits authenticated reads of an admitted rank in Observe mode.
 	ReadInstance string
 }
@@ -82,8 +83,10 @@ type Snapshot struct {
 }
 
 type Observation struct {
-	Snapshot *Snapshot
-	Started  time.Time
+	// Published is checked from live route metadata before each decision.
+	Published bool
+	Snapshot  *Snapshot
+	Started   time.Time
 	// Since begins the uninterrupted run of the same terminal identities.
 	Since time.Time
 }
