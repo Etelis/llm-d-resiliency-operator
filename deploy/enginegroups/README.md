@@ -63,6 +63,10 @@ settled counts for one enrolled LWS with four Pods per replica.
 | 1 | 4 | 1 | 1 |
 | 0 | 0 | 1 | 0 |
 
+During a scale change, a replica with a verified route can remain available while the LWS
+and parent status catch up. The controller keeps checking engine health and can withdraw a
+lost route. It reports `WaitingForWorkload` when forward recovery needs a stable workload.
+
 IRO never changes the desired replicas or group size. A replacement leader gets a fresh entry.
 A replacement worker rejoins its existing entry. Retirement retains a disputed command until
 its original participants are gone. Deleting the LWS retires its EngineGroup.

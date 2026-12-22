@@ -237,7 +237,7 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 }
 
 func eligible(group *r.Replica, view *r.Topology, snap *r.Snapshot) bool {
-	return view.Stable && view.Gated && view.Isolated && view.Target.Recover && view.Target.Model != "" &&
+	return view.Gated && view.Isolated && view.Target.Recover && view.Target.Model != "" &&
 		len(view.Target.Endpoints) == int(group.State.Size) && snap != nil &&
 		len(snap.Samples) == int(group.State.Size) && group.State.Size > 1
 }
@@ -261,6 +261,12 @@ func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, vie
 	if decision.Step != r.Withdraw && servingRoute(status) && !obs.Published {
 		job.hold("RoutingChanged")
 		return nil
+	}
+	// A scaling or rolling LWS can still have healthy, published replicas.
+	// Keep observing them and allow a compensating close, but do not
+	// advance recovery while the workload controllers are catching up.
+	if !view.Stable && decision.Step != r.Ready && decision.Step != r.Withdraw && decision.Step != r.Hold {
+		decision = r.Decision{Step: r.Wait, Reason: "WaitingForWorkload"}
 	}
 	job.delay = cfg.ProgressInterval
 	blocked, reason := false, decision.Step
