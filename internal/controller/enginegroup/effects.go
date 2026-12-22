@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/uuid"
-	ctrl "sigs.k8s.io/controller-runtime"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -21,9 +21,9 @@ var errStale = errors.New("recovery inputs changed")
 
 // A watch only wakes the controller. Check live policy, membership, the
 // growth claim and the exact status version before every effect.
-func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r.Config, expected *r.Topology) error {
-	if !rec.Enabled || !expected.Target.Recover || group.Status.Pending == nil ||
-		!time.Now().Before(group.Status.Pending.Deadline.Time) || group.DeletionTimestamp != nil {
+func (rec *Reconciler) fence(ctx context.Context, group *r.Replica, cfg *r.Config, expected *r.Topology) error {
+	if !rec.Enabled || !expected.Target.Recover || group.State.Pending == nil ||
+		!time.Now().Before(group.State.Pending.Deadline.Time) || group.DeletionTimestamp != nil {
 		return errStale
 	}
 	current, err := rec.config(ctx)
@@ -41,8 +41,8 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 		!slices.Equal(live.Target.Endpoints, expected.Target.Endpoints) || live.Owner.UID != group.Spec.Set.UID {
 		return errStale
 	}
-	kind := group.Status.Pending.Kind
-	if (kind == r.ScaleUp || kind == r.Drain && group.Status.Excluded != nil) && group.Status.GrowthClaim != api.GrowthAdmitted {
+	kind := group.State.Pending.Kind
+	if (kind == r.ScaleUp || kind == r.Drain && group.State.Excluded != nil) && group.State.GrowthClaim != api.GrowthAdmitted {
 		return errStale
 	}
 	actual := &api.EngineGroup{}
@@ -56,7 +56,7 @@ func (rec *Reconciler) fence(ctx context.Context, group *api.EngineGroup, cfg *r
 }
 
 type attempt struct {
-	group *api.EngineGroup
+	group *r.Replica
 	cfg   *r.Config
 	view  *r.Topology
 	step  string
@@ -67,103 +67,118 @@ func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (*r.Snapshot, 
 	snapshot := rec.Engine.Observe(ctx, &run.view.Target)
 	obs := r.Observation{
 		Snapshot: snapshot, Started: started, Since: started,
-		Published: run.group.Status.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target),
+		Published: run.group.State.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target),
 	}
-	if !eligible(run.group, run.view, snapshot) || r.Decide(&run.group.Status, obs, run.cfg, time.Now()).Step != run.step {
+	if !eligible(run.group, run.view, snapshot) || r.Decide(&run.group.State, obs, run.cfg, time.Now()).Step != run.step {
 		return nil, errStale
 	}
 	return snapshot, rec.fence(ctx, run.group, run.cfg, run.view)
 }
 
-func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
-	cfg *r.Config, view *r.Topology, step string,
-) (ctrl.Result, error) {
-	action := group.Status.Pending
+func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, step string) error {
+	group := &job.Replica
+	action := group.State.Pending
 	if action == nil || action.ID == "" {
-		return ctrl.Result{}, r.ErrCheckpoint
+		return r.ErrCheckpoint
 	}
 	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
 	defer cancel()
 	run := &attempt{group: group, cfg: cfg, view: view, step: step}
 	switch action.Kind {
 	case r.Drain, r.Resume, r.Verify, r.Bootstrap:
-		if action.Kind == r.Verify && group.Status.DrainID != action.ID {
+		if action.Kind == r.Verify && group.State.DrainID != action.ID {
 			break
 		}
 		// Recheck before writing a route. Read-only drain checks can go
 		// straight to proof and use the fresh sample after it.
 		snapshot, err := rec.refresh(bounded, run)
 		if err != nil {
-			return retry(cfg, err)
+			return retry(err)
 		}
-		if action.Kind == r.Drain && group.Status.Excluded != nil && !action.Issued {
+		if action.Kind == r.Drain && group.State.Excluded != nil && !action.Issued {
 			// A release racing the first close must lose the same status CAS.
 			action.Issued = true
 			summarize(group, snapshot, true)
-			if _, err := rec.save(ctx, group, before, false, r.Drain, cfg.ProgressInterval); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := rec.fence(bounded, group, cfg, view); err != nil {
-				return retry(cfg, err)
-			}
+			job.report(false, r.Drain)
+			return nil
 		}
 		done, err := rec.Ops.Route(bounded, group, view, false)
 		if err != nil || !done {
-			return retry(cfg, err)
+			return retry(err)
 		}
 		if action.Kind == r.Resume {
 			if err := rec.Traffic.Opened(bounded, group, &view.Target, action.ID); err != nil {
-				return rec.save(ctx, group, before, false, "WaitingForGates", cfg.ProgressInterval)
+				job.report(false, "WaitingForGates")
+				return nil
 			}
 			if err := rec.fence(bounded, group, cfg, view); err != nil {
-				return retry(cfg, err)
+				return retry(err)
 			}
 			done, err = rec.Ops.Route(bounded, group, view, true)
 			if err != nil || !done {
-				return retry(cfg, err)
+				return retry(err)
 			}
 		}
 	case r.Replace, r.Pause, r.ScaleDown, r.ScaleUp:
 	default:
-		return ctrl.Result{}, r.ErrCheckpoint
+		return r.ErrCheckpoint
 	}
 	if reason := rec.prove(bounded, run); reason != "" {
-		return rec.save(ctx, group, before, false, reason, cfg.ProgressInterval)
+		job.report(false, reason)
+		return nil
+	}
+	// Command issue shares a status write with siblings. Delay its final
+	// read until after that write so a slow sibling cannot stale the proof.
+	if step == r.Execute && (action.Kind == r.Pause || action.Kind == r.ScaleUp || action.Kind == r.ScaleDown) {
+		if action.Issued {
+			return r.ErrCheckpoint
+		}
+		action.Issued = true
+		job.dispatch = view
+		job.report(false, "CommandIssued")
+		return nil
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
 	snapshot, err := rec.refresh(bounded, run)
 	if err != nil {
-		return retry(cfg, err)
+		return retry(err)
 	}
 	switch action.Kind {
 	case r.Bootstrap:
-		return retry(cfg, rec.Engine.Launch(bounded, &view.Target, &group.Status))
+		return retry(rec.Engine.Launch(bounded, &view.Target, &group.State))
 	case r.Replace:
-		return retry(cfg, client.IgnoreNotFound(rec.Ops.Replace(bounded, group, view)))
-	case r.Pause, r.ScaleUp, r.ScaleDown:
-		return rec.command(ctx, bounded, run, before)
+		return retry(client.IgnoreNotFound(rec.Ops.Replace(bounded, group, view)))
+	case r.ScaleUp:
+		if step != r.Launch {
+			return r.ErrCheckpoint
+		}
+		if err := rec.Engine.Launch(bounded, &view.Target, &job.State); err != nil {
+			job.report(false, "LaunchUnconfirmed")
+		}
+		return nil
 	}
-	if err := r.Finish(&group.Status, snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
-		return ctrl.Result{}, err
+	if err := r.Finish(&group.State, snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+		return err
 	}
 	summarize(group, snapshot, true)
 	reason := "ServiceVerified"
-	if group.Status.Pending != nil {
-		reason = group.Status.Pending.Kind
+	if group.State.Pending != nil {
+		reason = group.State.Pending.Kind
 	}
-	return rec.save(ctx, group, before, false, reason, cfg.ProgressInterval)
+	job.report(false, reason)
+	return nil
 }
 
-func retry(cfg *r.Config, err error) (ctrl.Result, error) {
+func retry(err error) error {
 	if err == nil || errors.Is(err, errStale) || errors.Is(err, context.DeadlineExceeded) {
-		return ctrl.Result{RequeueAfter: cfg.ProgressInterval}, nil
+		return nil
 	}
-	return ctrl.Result{}, err
+	return err
 }
 
 func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	group, target := run.group, &run.view.Target
-	status := &group.Status
+	status := &group.State
 	action := status.Pending
 	id := status.DrainID
 	switch action.Kind {
@@ -203,37 +218,22 @@ func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	return ""
 }
 
-// The action deadline bounds engine calls. A known-unsent command can
-// still be cleared by its original issuer under the status resource version.
-func (rec *Reconciler) command(ctx, bounded context.Context, run *attempt,
-	before *api.GroupStatus,
-) (ctrl.Result, error) {
-	group := run.group
-	cfg := run.cfg
-	status := &group.Status
-	if run.step == r.Launch {
-		if err := rec.Engine.Launch(bounded, &run.view.Target, status); err != nil {
-			return rec.save(ctx, group, before, false, "LaunchUnconfirmed", cfg.ProgressInterval)
-		}
-		return retry(cfg, nil)
+// Only the writer that just committed Issued can dispatch. The original
+// issuer can retract a known-unsent command under that same resourceVersion.
+// Lost responses are resolved exclusively by fresh engine evidence.
+func (rec *Reconciler) send(ctx context.Context, job *work, cfg *r.Config) {
+	bounded, cancel := context.WithDeadline(ctx, job.State.Pending.Deadline.Time)
+	defer cancel()
+	// Evaluate the unissued decision on our private copy. The persisted
+	// action stays issued until this writer proves it sent nothing.
+	job.State.Pending.Issued = false
+	run := &attempt{group: &job.Replica, cfg: cfg, view: job.dispatch, step: r.Execute}
+	if _, err := rec.refresh(bounded, run); err != nil {
+		job.report(false, "DispatchDeferred")
+		return
 	}
-	if status.Pending.Issued || run.step != r.Execute {
-		return ctrl.Result{}, r.ErrCheckpoint
+	job.State.Pending.Issued = true
+	if err := rec.Engine.Dispatch(bounded, &job.dispatch.Target, &job.State); err != nil {
+		job.report(false, "CommandUnconfirmed")
 	}
-	status.Pending.Issued = true
-	if _, err := rec.save(ctx, group, before, false, "CommandIssued", cfg.ProgressInterval); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := rec.fence(bounded, group, cfg, run.view); err != nil {
-		// The issuer can positively record that nothing was sent, under its own RV.
-		prior := group.Status.DeepCopy()
-		group.Status.Pending.Issued = false
-		return rec.save(ctx, group, prior, false, "DispatchDeferred", cfg.ProgressInterval)
-	}
-	// Only the winner of the issued status CAS can send. A dropped response,
-	// including a lost CAS acknowledgement, is resolved by observation.
-	if err := rec.Engine.Dispatch(bounded, &run.view.Target, &group.Status); err != nil {
-		return rec.save(ctx, group, group.Status.DeepCopy(), false, "CommandUnconfirmed", cfg.ProgressInterval)
-	}
-	return retry(cfg, nil)
 }

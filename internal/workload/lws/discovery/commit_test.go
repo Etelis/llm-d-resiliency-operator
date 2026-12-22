@@ -34,7 +34,8 @@ func (run *flow) interceptStatus(fault string, compete func()) {
 				return ctx.Err()
 			}
 			group, ok := obj.(*api.EngineGroup)
-			issued := ok && group.Status.Pending != nil && group.Status.Pending.Issued
+			issued := ok && len(group.Status.Replicas) == 1 && group.Status.Replicas[0].Pending != nil &&
+				group.Status.Replicas[0].Pending.Issued
 			if issued && fault == "release" {
 				compete()
 			}
@@ -82,10 +83,9 @@ func TestIssueStatusWriteBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 				run.rec.Client = original
-				group := &api.EngineGroup{}
-				must(t, original.Get(t.Context(), run.key, group))
-				if len(run.calls) > 0 || group.Status.Pending.ID != pause.Status.Pending.ID ||
-					group.Status.Pending.Issued != (fault == "after") {
+				group := run.read()
+				if len(run.calls) > 0 || group.State.Pending.ID != pause.State.Pending.ID ||
+					group.State.Pending.Issued != (fault == "after") {
 					t.Fatal("incorrect dispatch at status write boundary")
 				}
 				if fault == "after" {

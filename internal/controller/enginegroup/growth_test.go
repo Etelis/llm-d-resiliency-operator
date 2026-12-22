@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -41,12 +42,16 @@ func TestGrowthAdmissionAcrossManagers(t *testing.T) {
 	}
 	claim := func(g *api.EngineGroup, value string) {
 		t.Helper()
-		g.Status.GrowthClaim = value
+		g.Status.Replicas = []api.ReplicaStatus{{GrowthClaim: value}}
 		must(store.Status().Update(ctx, g))
 	}
 	check := func(rec *enginegroup.Reconciler, g *api.EngineGroup, limit int, want bool) {
 		t.Helper()
-		ok, err := enginegroup.CanGrow(rec, ctx, g, limit)
+		used, err := enginegroup.Claims(rec, ctx, g)
+		if len(g.Status.Replicas) > 0 && g.Status.Replicas[0].GrowthClaim == api.GrowthPending {
+			used--
+		}
+		ok := used < limit
 		must(err)
 		if ok != want {
 			t.Fatalf("%s limit %d: admitted=%t, want %t", g.Name, limit, ok, want)
@@ -71,10 +76,10 @@ func TestGrowthAdmissionAcrossManagers(t *testing.T) {
 	delayed := second.DeepCopy()
 	claim(second, "")
 	claim(second, api.GrowthPending)
-	if _, err := enginegroup.CanGrow(&old, ctx, delayed, 2); err == nil {
+	if _, err := enginegroup.Claims(&old, ctx, delayed); err == nil {
 		t.Fatalf("stale claim: %v", err)
 	}
-	delayed.Status.GrowthClaim = api.GrowthAdmitted
+	delayed.Status.Replicas[0].GrowthClaim = api.GrowthAdmitted
 	if err := store.Status().Update(ctx, delayed); !apierrors.IsConflict(err) {
 		t.Fatalf("late admission: %v", err)
 	}
@@ -85,8 +90,12 @@ func TestGrowthAdmissionAcrossManagers(t *testing.T) {
 	// Terminating participants still count until their finalizer is gone.
 	check(&current, last, 1, false)
 	check(&current, last, 2, true)
+	must(store.Get(ctx, client.ObjectKeyFromObject(first), first))
+	first.Status.Replicas = append(first.Status.Replicas, api.ReplicaStatus{GrowthClaim: api.GrowthPending})
+	must(store.Status().Update(ctx, first))
+	check(&current, last, 2, false)
 	last.Finalizers = nil
-	if _, err := enginegroup.CanGrow(&current, ctx, last, 2); !errors.Is(err, r.ErrCheckpoint) {
+	if _, err := enginegroup.Claims(&current, ctx, last); !errors.Is(err, r.ErrCheckpoint) {
 		t.Fatalf("unprotected claim: %v", err)
 	}
 }

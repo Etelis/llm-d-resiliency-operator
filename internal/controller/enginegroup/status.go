@@ -7,27 +7,26 @@ import (
 	"context"
 	"reflect"
 	"slices"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
 // A planned drain preserves verified service until the first close is authorized.
-func servingRoute(status *api.GroupStatus) bool {
+func servingRoute(status *api.ReplicaStatus) bool {
 	a := status.Pending
 	return status.RouteID != "" && (a == nil || a.Kind == r.Replace || a.Kind == r.Drain && status.Excluded != nil && !a.Issued)
 }
 
-func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
-	status := &group.Status
+func summarize(group *r.Replica, snap *r.Snapshot, managed bool) {
+	status := &group.State
 	status.Faulted, status.Unknown = nil, nil
-	full := len(snap.Samples) == int(group.Spec.Size)
+	full := len(snap.Samples) == int(group.State.Size)
 	verified := managed && len(status.Admitted) > 0 && servingRoute(status)
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
@@ -79,53 +78,142 @@ func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 	condition(group, "FullCapacity", capacity, health)
 }
 
-func condition(group *api.EngineGroup, kind string, state metav1.ConditionStatus, reason string) {
-	meta.SetStatusCondition(&group.Status.Conditions, metav1.Condition{
+func condition(group *r.Replica, kind string, state metav1.ConditionStatus, reason string) {
+	meta.SetStatusCondition(&group.State.Conditions, metav1.Condition{
 		Type: kind, Status: state, Reason: reason, Message: reason, ObservedGeneration: group.Generation,
 	})
 }
 
-func clearObservation(group *api.EngineGroup, reason string) {
-	group.Status.Faulted = nil
-	group.Status.Unknown = nil
+func clearObservation(group *r.Replica, reason string) {
+	group.State.Faulted = nil
+	group.State.Unknown = nil
 	condition(group, "Available", metav1.ConditionUnknown, reason)
 	condition(group, "FullCapacity", metav1.ConditionUnknown, reason)
 }
 
-func (rec *Reconciler) save(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
-	blocked bool, reason string, delay time.Duration,
-) (ctrl.Result, error) {
-	status := &group.Status
+func (job *work) report(blocked bool, reason string) {
 	state := metav1.ConditionFalse
 	if blocked {
 		state = metav1.ConditionTrue
 	}
-	condition(group, "Blocked", state, reason)
-	for i := range status.Conditions {
-		current := &status.Conditions[i]
-		prior := meta.FindStatusCondition(before.Conditions, current.Type)
-		if prior != nil && prior.Status == current.Status {
-			current.LastTransitionTime = prior.LastTransitionTime
+	condition(&job.Replica, "Blocked", state, reason)
+}
+
+func aggregate(group *api.EngineGroup, inv *r.Inventory, jobs []work) api.GroupStatus {
+	result := api.GroupStatus{Conditions: slices.Clone(group.Status.Conditions)}
+	if inv != nil {
+		result.Mode = inv.Mode
+	}
+	var full int64
+	var unknown bool
+	issue := ""
+	for i := range jobs {
+		job := &jobs[i]
+		if job.remove {
+			continue
+		}
+		result.Replicas = append(result.Replicas, *job.State.DeepCopy())
+		if c := meta.FindStatusCondition(job.State.Conditions, "Blocked"); c != nil && c.Status == metav1.ConditionTrue && issue == "" {
+			issue = c.Reason
+		}
+		if !job.active {
+			continue
+		}
+		result.ObservedReplicas++
+		unknown = unknown || meta.IsStatusConditionPresentAndEqual(job.State.Conditions, "Available", metav1.ConditionUnknown)
+		if meta.IsStatusConditionTrue(job.State.Conditions, "Available") {
+			result.AvailableReplicas++
+		}
+		if meta.IsStatusConditionTrue(job.State.Conditions, "FullCapacity") {
+			full++
 		}
 	}
-	if reflect.DeepEqual(before, status) {
-		return ctrl.Result{RequeueAfter: delay}, nil
+	available, capacity, blocked := metav1.ConditionFalse, metav1.ConditionFalse, metav1.ConditionFalse
+	reason := "ReplicasProgressing"
+	switch {
+	case inv == nil:
+		available, capacity, reason = metav1.ConditionUnknown, metav1.ConditionUnknown, "TopologyUnavailable"
+	case inv.Desired == 0 && result.ObservedReplicas == 0:
+		reason = "ScaledToZero"
+	case inv.Mode == api.Observe:
+		available, capacity, reason = metav1.ConditionUnknown, metav1.ConditionUnknown, "ObserveOnly"
+	case unknown && result.AvailableReplicas == 0:
+		available, capacity, reason = metav1.ConditionUnknown, metav1.ConditionUnknown, "ServiceUnverified"
+	case result.AvailableReplicas > 0:
+		available, reason = metav1.ConditionTrue, "ReducedCapacity"
+		if full == inv.Desired && int64(result.ObservedReplicas) == inv.Desired {
+			capacity, reason = metav1.ConditionTrue, "AllMembersServing"
+		}
 	}
-	if err := rec.Client.Status().Update(ctx, group); err != nil {
-		return ctrl.Result{}, err
+	set := func(kind string, state metav1.ConditionStatus, why string) {
+		meta.SetStatusCondition(&result.Conditions, metav1.Condition{
+			Type: kind, Status: state, Reason: why, Message: why, ObservedGeneration: group.Generation,
+		})
 	}
+	set("Available", available, reason)
+	set("FullCapacity", capacity, reason)
+	if issue != "" {
+		blocked, reason = metav1.ConditionTrue, issue
+	}
+	set("Blocked", blocked, reason)
+	return result
+}
+
+// A single resourceVersion protects every new intent. Leave the shared
+// object untouched on conflict or a lost API response.
+func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *r.Inventory, jobs []work) error {
+	previous := make(map[types.UID]*api.ReplicaStatus, len(group.Status.Replicas))
+	for i := range group.Status.Replicas {
+		st := &group.Status.Replicas[i]
+		previous[st.LeaderPodUID] = st
+	}
+	for i := range jobs {
+		st := &jobs[i].State
+		if old := previous[st.LeaderPodUID]; old != nil {
+			for j := range st.Conditions {
+				c := &st.Conditions[j]
+				if prior := meta.FindStatusCondition(old.Conditions, c.Type); prior != nil && prior.Status == c.Status {
+					c.LastTransitionTime = prior.LastTransitionTime
+				}
+			}
+		}
+	}
+	status := aggregate(group, inv, jobs)
+	if reflect.DeepEqual(group.Status, status) {
+		return nil
+	}
+	next := group.DeepCopy()
+	next.Status = status
+	if err := rec.Client.Status().Update(ctx, next); err != nil {
+		return err
+	}
+	*group = *next
 	if rec.Recorder != nil {
-		if prior := meta.FindStatusCondition(before.Conditions, "Blocked"); blocked &&
-			(prior == nil || prior.Status != state || prior.Reason != reason) {
-			rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "RecoveryBlocked", "Reconcile", "Recovery held: %s", reason)
-		}
-		if !slices.Equal(status.Faulted, before.Faulted) && len(status.Faulted) > 0 {
-			rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "FaultObserved", "Reconcile", "Affected members: %v", status.Faulted)
-		}
-		if status.RouteID != "" && status.RouteID != before.RouteID {
-			rec.Recorder.Eventf(group, nil, corev1.EventTypeNormal, "ServiceVerified", "Resume",
-				"Serving on %d members", len(status.Admitted))
+		for i := range status.Replicas {
+			st := &status.Replicas[i]
+			before := previous[st.LeaderPodUID]
+			if before == nil {
+				before = &api.ReplicaStatus{}
+			}
+			rec.record(group, before, st)
 		}
 	}
-	return ctrl.Result{RequeueAfter: delay}, nil
+	return nil
+}
+
+func (rec *Reconciler) record(group *api.EngineGroup, before, status *api.ReplicaStatus) {
+	prior := meta.FindStatusCondition(before.Conditions, "Blocked")
+	if c := meta.FindStatusCondition(status.Conditions, "Blocked"); c != nil && c.Status == metav1.ConditionTrue &&
+		(prior == nil || prior.Status != c.Status || prior.Reason != c.Reason) {
+		rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "RecoveryBlocked", "Reconcile",
+			"Recovery held for %s: %s", status.LeaderPodName, c.Reason)
+	}
+	if !slices.Equal(status.Faulted, before.Faulted) && len(status.Faulted) > 0 {
+		rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "FaultObserved", "Reconcile",
+			"Affected members of %s: %v", status.LeaderPodName, status.Faulted)
+	}
+	if status.RouteID != "" && status.RouteID != before.RouteID {
+		rec.Recorder.Eventf(group, nil, corev1.EventTypeNormal, "ServiceVerified", "Resume",
+			"%s serving on %d members", status.LeaderPodName, len(status.Admitted))
+	}
 }

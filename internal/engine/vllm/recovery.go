@@ -230,7 +230,7 @@ func bound(target *r.Target, m *api.Member) bool {
 }
 
 //nolint:gocritic // The wire request includes the instruction, parameters and recipients.
-func instruction(status *api.GroupStatus) (string, map[string]any, []api.Member, error) {
+func instruction(status *api.ReplicaStatus) (string, map[string]any, []api.Member, error) {
 	action := status.Pending
 	params := map[string]any{}
 	switch action.Kind {
@@ -259,7 +259,7 @@ func instruction(status *api.GroupStatus) (string, map[string]any, []api.Member,
 	return "", nil, nil, errUnsupported
 }
 
-func (driver *Runtime) Dispatch(ctx context.Context, target *r.Target, status *api.GroupStatus) error {
+func (driver *Runtime) Dispatch(ctx context.Context, target *r.Target, status *api.ReplicaStatus) error {
 	action := status.Pending
 	if !driver.enabled || !target.Recover || action == nil || !action.Issued || action.ID == "" || status.DrainID == "" {
 		return errUnsupported
@@ -293,7 +293,7 @@ func (driver *Runtime) Dispatch(ctx context.Context, target *r.Target, status *a
 }
 
 // The launcher accepts only an identical request for the same Pod and launch ID.
-func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api.GroupStatus) error {
+func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api.ReplicaStatus) error {
 	action, lost := status.Pending, status.Excluded
 	if action != nil && action.Kind == r.Bootstrap {
 		return driver.start(ctx, target, status)
@@ -310,7 +310,7 @@ func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api
 	return driver.launch(ctx, target, joining, action.ID, false)
 }
 
-func (driver *Runtime) start(ctx context.Context, target *r.Target, status *api.GroupStatus) error {
+func (driver *Runtime) start(ctx context.Context, target *r.Target, status *api.ReplicaStatus) error {
 	action := status.Pending
 	if !driver.enabled || !driver.bootstrap || !target.Recover || action.ID == "" || status.DrainID != action.ID ||
 		status.Excluded != nil || len(status.Admitted) > 0 || len(action.Joining) != len(target.Endpoints) || len(action.Joining) < 2 {

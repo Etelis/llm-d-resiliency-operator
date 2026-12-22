@@ -30,9 +30,9 @@ type Operations struct {
 
 var ErrUnsafe = errors.New("unverified Pod operation")
 
-func (ops *Operations) guard(ctx context.Context, group *api.EngineGroup) error {
+func (ops *Operations) guard(ctx context.Context, group *r.Replica) error {
 	if group.UID == "" || group.ResourceVersion == "" || group.Namespace != ops.Namespace || ops.Port <= 0 || ops.Port > 65535 ||
-		group.Status.Pending == nil || group.Status.Pending.ID == "" {
+		group.State.Pending == nil || group.State.Pending.ID == "" {
 		return ErrUnsafe
 	}
 	current := &api.EngineGroup{}
@@ -45,7 +45,7 @@ func (ops *Operations) guard(ctx context.Context, group *api.EngineGroup) error 
 	return nil
 }
 
-func (ops *Operations) patch(ctx context.Context, group *api.EngineGroup, ep *r.Endpoint, stamp, ports string) error {
+func (ops *Operations) patch(ctx context.Context, group *r.Replica, ep *r.Endpoint, stamp, ports string) error {
 	if ep.ResourceVersion == "" || ep.Member.Pod.UID == "" || stamp == "" {
 		return ErrUnsafe
 	}
@@ -74,8 +74,8 @@ func matches(member *api.Member, ep *r.Endpoint) bool {
 
 // Route changes one Pod per fresh read. It reports done only after observing
 // every change, including the inactive gates needed to fence old writers.
-func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topology *r.Topology, advertise bool) (bool, error) {
-	status := &group.Status
+func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.Topology, advertise bool) (bool, error) {
+	status := &group.State
 	action := status.Pending
 	if advertise && (action == nil || action.Kind != r.Resume) ||
 		!topology.Isolated || !topology.Stable || !topology.Gated || !topology.Target.Recover || group.DeletionTimestamp != nil ||
@@ -164,14 +164,14 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 	return true, nil
 }
 
-func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view *r.Topology) error {
-	status := &group.Status
+func (ops *Operations) Replace(ctx context.Context, group *r.Replica, view *r.Topology) error {
+	status := &group.State
 	lost, action := status.Excluded, status.Pending
 	endpoints := view.Target.Endpoints
 	if !view.Isolated || !view.Stable || !view.Gated || !view.Target.Recover || group.DeletionTimestamp != nil ||
 		status.RouteID == "" || status.GrowthClaim != "" || action == nil || action.Kind != r.Replace || lost == nil ||
 		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) ||
-		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.Spec.LeaderPodUID {
+		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.State.LeaderPodUID {
 		return ErrUnsafe
 	}
 	ep := &endpoints[lost.Slot]
@@ -192,16 +192,16 @@ func (ops *Operations) Replace(ctx context.Context, group *api.EngineGroup, view
 }
 
 // Withdraw closes only the recorded offer, including after a partial drain.
-func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bool, error) {
-	action := group.Status.Pending
+func (ops *Operations) Withdraw(ctx context.Context, group *r.Replica) (bool, error) {
+	action := group.State.Pending
 	if action == nil || action.Kind != r.Withdraw || action.OfferID == "" || action.ID == "" ||
-		group.Status.RouteID != "" && group.Status.RouteID != action.OfferID ||
-		len(group.Status.Admitted) == 0 {
+		group.State.RouteID != "" && group.State.RouteID != action.OfferID ||
+		len(group.State.Admitted) == 0 {
 		return false, ErrUnsafe
 	}
 	var blocked error
 	changed := false
-	for _, member := range group.Status.Admitted {
+	for _, member := range group.State.Admitted {
 		if member.Pod.UID == "" || member.Pod.Name == "" {
 			blocked = ErrUnsafe
 			continue
@@ -222,10 +222,10 @@ func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bo
 			continue
 		}
 		offered := gate.Stamp(group.UID, action.OfferID, pod.UID, true)
-		previous := group.Status.DrainID
+		previous := group.State.DrainID
 		closed := previous != "" && stamp == gate.Stamp(group.UID, previous, pod.UID, false) && ports == ""
-		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.Spec.GroupKey ||
-			stamp != offered && !closed && (group.Status.RouteID != "" || ports != "" || stamp != "") {
+		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.State.GroupKey ||
+			stamp != offered && !closed && (group.State.RouteID != "" || ports != "" || stamp != "") {
 			blocked = r.ErrOfferChanged
 			continue
 		}

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"os"
@@ -17,17 +16,18 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/observer"
+
 	"github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
@@ -138,34 +138,31 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 			return err
 		}
 	}
-	scheduler := observer.New(driver, 2*engineOptions.Timeout)
-	if err := mgr.Add(scheduler); err != nil {
-		return err
-	}
 	reader, writer := mgr.GetAPIReader(), mgr.GetClient()
 	src := discovery.Source{
-		Namespace: opts.namespace, Reader: reader, Container: opts.container,
+		Namespace: opts.namespace, Reader: reader, Client: writer, Container: opts.container,
 		StandaloneOnly: !parents,
 	}
-	binder := discovery.Reconciler{Source: src, Client: writer}
-	if err := binder.Setup(mgr, parents); err != nil {
-		return err
-	}
 	rec := &enginegroup.Reconciler{
-		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src, Engine: driver, Observer: scheduler,
+		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src, Engine: driver, Timeout: 2 * engineOptions.Timeout,
 		Traffic: traffic, Enabled: opts.resize,
 		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace, Port: opts.port},
 		Recorder: mgr.GetEventRecorder("iro-engine-group"),
 	}
-	affected := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return src.Affected(ctx, writer, obj)
-	})
-	builder := ctrl.NewControllerManagedBy(mgr).Named("iro-engine-group").For(&api.EngineGroup{}).
-		Watches(&corev1.ConfigMap{}, affected).Watches(&corev1.Pod{}, affected).Watches(discovery.Set(), affected).
-		WatchesRawSource(source.Channel(scheduler.Events, &handler.EnqueueRequestForObject{})).
+	affected := handler.EnqueueRequestsFromMapFunc(src.Affected)
+	// Status writes are our own. Deletion must still wake finalization.
+	updates := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() ||
+			e.ObjectNew.GetUID() != e.ObjectOld.GetUID() ||
+			e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
+	}}
+	b := ctrl.NewControllerManagedBy(mgr).Named("iro-engine-group").
+		For(discovery.Set()).
+		Owns(&api.EngineGroup{}, builder.WithPredicates(updates)).
+		Watches(&corev1.ConfigMap{}, affected).Watches(&corev1.Pod{}, affected).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4})
 	if parents {
-		builder = builder.Watches(discovery.Parent(), affected)
+		b = b.Watches(discovery.Parent(), affected)
 	}
-	return builder.Complete(rec)
+	return b.Complete(rec)
 }

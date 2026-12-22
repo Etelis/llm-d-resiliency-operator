@@ -28,6 +28,24 @@ const (
 	Starting   = "Starting"
 )
 
+type Inventory struct {
+	Mode    string
+	Desired int64
+	Leaders []api.ReplicaBinding
+}
+
+// Replica carries one independent working copy. EngineGroup supplies the shared owner and version.
+type Replica struct {
+	*api.EngineGroup
+	State api.ReplicaStatus
+}
+
+// Checkpointed reports whether a former participant can still affect recovery.
+func Checkpointed(st *api.ReplicaStatus) bool {
+	return st.Pending != nil || len(st.Admitted) > 0 || st.DrainID != "" || st.RouteID != "" ||
+		st.GrowthClaim != "" || st.Excluded != nil
+}
+
 type Endpoint struct {
 	Member          api.Member
 	IP              string
@@ -91,14 +109,10 @@ type Observation struct {
 	Since time.Time
 }
 
-type Sampler interface {
-	Observe(context.Context, *Target) *Snapshot
-}
-
 type Driver interface {
-	Sampler
+	Observe(context.Context, *Target) *Snapshot
 	Idle(context.Context, *Target, []api.Member) error
-	Dispatch(context.Context, *Target, *api.GroupStatus) error
-	Launch(context.Context, *Target, *api.GroupStatus) error
+	Dispatch(context.Context, *Target, *api.ReplicaStatus) error
+	Launch(context.Context, *Target, *api.ReplicaStatus) error
 	Verify(context.Context, *Target, []api.Member) error
 }

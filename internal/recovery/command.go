@@ -10,7 +10,7 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
 
-func diagnosis(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
+func diagnosis(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision {
 	peers, lost, reason := split(snap, status.Admitted)
 	if reason != "" || lost == nil || lost.Slot != status.Pending.Removing {
 		return hold("FaultChanged")
@@ -30,7 +30,7 @@ func diagnosis(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision 
 	return Decision{}
 }
 
-func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
+func command(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision {
 	action := status.Pending
 	if action.Kind == ScaleUp {
 		return grow(status, snap, now)
@@ -83,7 +83,7 @@ func command(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
 	return Decision{Step: Execute}
 }
 
-func grow(status *api.GroupStatus, snap *Snapshot, now time.Time) Decision {
+func grow(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision {
 	action, lost := status.Pending, status.Excluded
 	if lost == nil || lost.Slot <= 0 || int(lost.Slot) >= len(snap.Samples) || len(status.Admitted)+1 != len(snap.Samples) ||
 		len(action.Joining) != 1 || action.Joining[0].Slot != lost.Slot ||

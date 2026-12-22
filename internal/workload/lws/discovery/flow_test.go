@@ -52,7 +52,7 @@ type flow struct {
 	outcome     [4]string
 	instance    [4]string
 	calls       []string
-	since       time.Time
+	started     time.Time
 	busy        bool
 	badRoute    bool
 	inhibit     bool
@@ -80,7 +80,7 @@ func newFlow(t *testing.T) *flow {
 	}}
 	must(t, store.Create(ctx, cm))
 	must(t, store.Create(ctx, sts))
-	run := &flow{t: t, since: time.Now()}
+	run := &flow{t: t, started: time.Now()}
 	for index := range run.pods {
 		pod := leader(0)
 		if index > 0 {
@@ -97,11 +97,11 @@ func newFlow(t *testing.T) *flow {
 		run.state[index] = "healthy"
 		run.instance[index] = "initial"
 	}
-	groups := syncGroups(t, binder, set)
+	groups := discover(t, binder, set)
 	if len(groups) != 1 {
 		t.Fatal("expected one observed LWS replica")
 	}
-	run.key = client.ObjectKeyFromObject(&groups[0])
+	run.key = client.ObjectKeyFromObject(groups[0].EngineGroup)
 	token := filepath.Join(t.TempDir(), "token")
 	must(t, os.WriteFile(token, []byte("test-only"), 0o600))
 	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, RanksPerPod: 1, APIKeyFile: token}
@@ -114,8 +114,8 @@ func newFlow(t *testing.T) *flow {
 	verifier, err := routing.New("http://router", "", 8200, time.Second, wire)
 	must(t, err)
 	run.rec = &enginegroup.Reconciler{
-		Namespace: "serving", Reader: store, Client: store, Source: &binder.Source, Engine: driver,
-		Observer: run, Traffic: verifier, Enabled: true,
+		Namespace: "serving", Reader: store, Client: store, Source: binder, Engine: driver,
+		Timeout: 2 * time.Second, Traffic: verifier, Enabled: true,
 		Ops: &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200},
 	}
 	return run
@@ -127,13 +127,6 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
-
-func (run *flow) Watch(_ types.NamespacedName, _ types.UID, target *r.Target, _ time.Duration) r.Observation {
-	start := time.Now()
-	return r.Observation{Snapshot: run.rec.Engine.Observe(run.t.Context(), target), Started: start, Since: run.since}
-}
-
-func (*flow) Forget(types.NamespacedName) {}
 
 func (run *flow) RoundTrip(req *http.Request) (*http.Response, error) {
 	run.mu.Lock()
@@ -236,13 +229,17 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 	}
 	group := &api.EngineGroup{}
 	if json.NewDecoder(req.Body).Decode(&request) != nil || run.rec.Reader.Get(req.Context(), run.key, group) != nil ||
-		group.Status.Pending == nil || group.Status.Pending.ID != request.ID || group.Status.DrainID == "" ||
+		len(group.Status.Replicas) != 1 {
+		return 409, ""
+	}
+	st := &group.Status.Replicas[0]
+	if st.Pending == nil || st.Pending.ID != request.ID || st.DrainID == "" ||
 		pod.Annotations[d.Ports] != "" {
 		run.t.Error("uncheckpointed launch")
 		return 409, ""
 	}
 	if request.Initial {
-		if group.Status.Pending.Kind != r.Bootstrap || request.UID != pod.UID || request.Master != "10.1.1.1" ||
+		if st.Pending.Kind != r.Bootstrap || request.UID != pod.UID || request.Master != "10.1.1.1" ||
 			run.instance[index] != "" && run.instance[index] != request.ID || req.Header.Get("Authorization") != "Bearer launcher-only" {
 			run.t.Error("unsafe initial launch")
 			return 409, ""
@@ -257,7 +254,7 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 		}
 		return 202, ""
 	}
-	if !group.Status.Pending.Issued || request.Instruction == "scale_up" && group.Status.GrowthClaim != api.GrowthAdmitted {
+	if !st.Pending.Issued || request.Instruction == "scale_up" && st.GrowthClaim != api.GrowthAdmitted {
 		run.t.Error("instruction issued without a persisted intent or growth admission")
 		return 409, ""
 	}
@@ -299,42 +296,47 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 	return 202, fmt.Sprintf(`{"request_id":%q}`, request.ID)
 }
 
-func (run *flow) tick() *api.EngineGroup {
+func (run *flow) tick() *r.Replica {
 	run.t.Helper()
 	time.Sleep(time.Second)
-	// The next leader gets only persisted status and fresh observations.
-	rec := *run.rec
-	_, err := rec.Reconcile(run.t.Context(), ctrl.Request{NamespacedName: run.key})
+	_, err := run.rec.Reconcile(run.t.Context(), ctrl.Request{NamespacedName: run.key})
 	must(run.t, err)
-	group := &api.EngineGroup{}
-	must(run.t, rec.Reader.Get(run.t.Context(), run.key, group))
-	return group
+	return run.read()
 }
 
-func why(group *api.EngineGroup, kind string) string {
-	if c := meta.FindStatusCondition(group.Status.Conditions, kind); c != nil {
+func (run *flow) read() *r.Replica {
+	run.t.Helper()
+	group := &api.EngineGroup{}
+	must(run.t, run.rec.Reader.Get(run.t.Context(), run.key, group))
+	if len(group.Status.Replicas) != 1 {
+		run.t.Fatalf("expected 1 replica, got %+v", group.Status)
+	}
+	return &r.Replica{EngineGroup: group, State: group.Status.Replicas[0]}
+}
+
+func why(group *r.Replica, kind string) string {
+	if c := meta.FindStatusCondition(group.State.Conditions, kind); c != nil {
 		return c.Reason
 	}
 	return ""
 }
 
-func (run *flow) until(reason string) *api.EngineGroup {
+func (run *flow) until(reason string) *r.Replica {
 	run.t.Helper()
-	var group *api.EngineGroup
+	var group *r.Replica
 	for range 120 {
 		group = run.tick()
 		if why(group, "Blocked") == reason {
 			return group
 		}
 	}
-	run.t.Fatalf("waiting for %s: conditions=%v action=%+v", reason, group.Status.Conditions, group.Status.Pending)
+	run.t.Fatalf("waiting for %s: conditions=%v action=%+v", reason, group.State.Conditions, group.State.Pending)
 	return nil
 }
 
 func (run *flow) fail() {
 	run.victim = 3
 	run.state[3] = "dead"
-	run.since = time.Now()
 }
 
 func TestRecoveryThroughController(t *testing.T) {
@@ -342,7 +344,7 @@ func TestRecoveryThroughController(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
-		if !meta.IsStatusConditionTrue(initial.Status.Conditions, "FullCapacity") {
+		if !meta.IsStatusConditionTrue(initial.State.Conditions, "FullCapacity") {
 			t.Fatal("no initial capacity")
 		}
 		run.fail()
@@ -353,7 +355,7 @@ func TestRecoveryThroughController(t *testing.T) {
 		}
 		run.busy = false
 		reduced := run.until("ServiceVerified")
-		st := &reduced.Status
+		st := &reduced.State
 		if !meta.IsStatusConditionTrue(st.Conditions, "Available") || !meta.IsStatusConditionFalse(st.Conditions, "FullCapacity") ||
 			len(st.Admitted) != 3 || st.Excluded == nil || st.GrowthClaim != "" {
 			t.Fatalf("service before capacity: %+v", st)
@@ -371,10 +373,10 @@ func TestRecoveryThroughController(t *testing.T) {
 		}
 		run.addStandby("new-pod")
 		full := run.until("AllMembersServing")
-		if !meta.IsStatusConditionTrue(full.Status.Conditions, "FullCapacity") || len(full.Status.Admitted) != 4 ||
-			full.Status.Admitted[3].Pod.UID != "new-pod" || full.Status.GrowthClaim != "" || full.Status.Excluded != nil ||
+		if !meta.IsStatusConditionTrue(full.State.Conditions, "FullCapacity") || len(full.State.Admitted) != 4 ||
+			full.State.Admitted[3].Pod.UID != "new-pod" || full.State.GrowthClaim != "" || full.State.Excluded != nil ||
 			len(run.calls) != 10 {
-			t.Fatalf("incomplete restoration: %+v calls=%v", full.Status, run.calls)
+			t.Fatalf("incomplete restoration: %+v calls=%v", full.State, run.calls)
 		}
 	})
 }
@@ -388,14 +390,14 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 		run.inhibit = true
 		run.until("CommandUnconfirmed")
 		blocked := run.until("OutcomeUnknown")
-		if len(run.calls) != 3 || blocked.Status.Pending == nil || !blocked.Status.Pending.Issued {
+		if len(run.calls) != 3 || blocked.State.Pending == nil || !blocked.State.Pending.Issued {
 			t.Fatalf("replayed or lost pending intent: %+v", run.calls)
 		}
 		ctx := t.Context()
-		must(t, run.rec.Client.Delete(ctx, blocked))
+		must(t, run.rec.Client.Delete(ctx, blocked.EngineGroup))
 		retiring := run.until("WaitingForPodRemoval")
-		if retiring.Status.Pending == nil || retiring.Status.Pending.ID != blocked.Status.Pending.ID ||
-			!retiring.Status.Pending.Issued {
+		if retiring.State.Pending == nil || retiring.State.Pending.ID != blocked.State.Pending.ID ||
+			!retiring.State.Pending.Issued {
 			t.Fatal("forgot disputed command")
 		}
 		for _, pod := range run.pods {
@@ -416,8 +418,8 @@ func TestWithdrawFailedOffer(t *testing.T) {
 		run.badRoute = true
 		run.until("AwaitingRoutedDecode")
 		retracted := run.until("ActionTimedOut")
-		if retracted.Status.Pending.Kind != r.Withdraw || retracted.Status.RouteID != "" {
-			t.Fatalf("unverified offer accepted: %+v", retracted.Status)
+		if retracted.State.Pending.Kind != r.Withdraw || retracted.State.RouteID != "" {
+			t.Fatalf("unverified offer accepted: %+v", retracted.State)
 		}
 		run.until("OfferWithdrawn")
 		for _, original := range run.pods {
@@ -446,7 +448,7 @@ func TestConfigurationChangeRevokesOffer(t *testing.T) {
 		must(t, run.rec.Client.Update(ctx, cm))
 		run.until("InvalidConfiguration")
 		held := run.until("OfferWithdrawn")
-		if held.Status.RouteID != "" || held.Status.Pending.Kind != r.Withdraw || len(run.calls) != 0 {
+		if held.State.RouteID != "" || held.State.Pending.Kind != r.Withdraw || len(run.calls) != 0 {
 			t.Fatal("invalid configuration authorized recovery")
 		}
 		cm.Data["maxConcurrentGrowthPerSet"] = "1"
@@ -462,7 +464,7 @@ func TestDisabledAndUnknownAreReadOnly(t *testing.T) {
 		run.rec.Enabled = false
 		run.fail()
 		held := run.until("RecoveryDisabled")
-		if why(held, "Available") != "Unhealthy" || !slices.Equal(held.Status.Faulted, []int32{3}) || held.Status.Pending != nil {
+		if why(held, "Available") != "Unhealthy" || !slices.Equal(held.State.Faulted, []int32{3}) || held.State.Pending != nil {
 			t.Fatal("disabled manager did not report fault")
 		}
 		run.rec.Enabled = true
@@ -488,12 +490,12 @@ func TestDrainResumesAfterLongRequest(t *testing.T) {
 		run.until("AllMembersServing")
 		run.fail()
 		run.busy = true
-		action := run.until("AwaitingDrain").Status.Pending
+		action := run.until("AwaitingDrain").State.Pending
 		time.Sleep(2 * time.Minute)
 		renewed := run.tick()
-		if renewed.Status.Pending == nil || renewed.Status.Pending.ID != action.ID ||
-			!renewed.Status.Pending.Deadline.After(action.Deadline.Time) || len(run.calls) > 0 {
-			t.Fatalf("lost drainage checkpoint: %+v", renewed.Status)
+		if renewed.State.Pending == nil || renewed.State.Pending.ID != action.ID ||
+			!renewed.State.Pending.Deadline.After(action.Deadline.Time) || len(run.calls) > 0 {
+			t.Fatalf("lost drainage checkpoint: %+v", renewed.State)
 		}
 		run.busy = false
 		run.until("ServiceVerified")
@@ -516,8 +518,8 @@ func TestReloadBeforeDrain(t *testing.T) {
 		cm.Data["confirmWindow"] = "30s"
 		must(t, run.rec.Client.Update(ctx, cm))
 		next := run.tick()
-		if next.Status.Pending == nil || next.Status.Pending.ID != drain.Status.Pending.ID ||
-			!next.Status.Pending.Deadline.Equal(&drain.Status.Pending.Deadline) {
+		if next.State.Pending == nil || next.State.Pending.ID != drain.State.Pending.ID ||
+			!next.State.Pending.Deadline.Equal(&drain.State.Pending.Deadline) {
 			t.Fatal("reload replaced an existing drain or deadline")
 		}
 		run.until("ServiceVerified")
@@ -537,7 +539,7 @@ func TestInitialLaunchRetainsIdentity(t *testing.T) {
 			if err != nil && !strings.Contains(err.Error(), "launch unconfirmed") {
 				t.Fatal(err)
 			}
-			if time.Since(run.since) > time.Minute {
+			if time.Since(run.started) > time.Minute {
 				t.Fatal("no launcher request")
 			}
 		}
@@ -545,11 +547,11 @@ func TestInitialLaunchRetainsIdentity(t *testing.T) {
 			t.Fatal("expected a partial launch")
 		}
 		full := run.until("AllMembersServing")
-		if len(run.calls) != 4 || len(full.Status.Admitted) != 4 {
+		if len(run.calls) != 4 || len(full.State.Admitted) != 4 {
 			t.Fatal("unexpected launch count", run.calls)
 		}
-		for _, member := range full.Status.Admitted {
-			if member.Instance != initial.Status.Pending.ID || member.Address == "" {
+		for _, member := range full.State.Admitted {
+			if member.Instance != initial.State.Pending.ID || member.Address == "" {
 				t.Fatal("lost initial ID or address")
 			}
 		}
@@ -586,19 +588,18 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		parent, set := d.Parent(), d.Set()
 		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: "deepseek"}, parent))
 		must(t, store.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: original.Spec.LWS.Name}, set))
-		source := d.Source{Reader: store, Namespace: run.key.Namespace, Container: "engine"}
-		binder := &d.Reconciler{Source: source, Client: store}
+		binder := &d.Source{Reader: store, Client: store, Namespace: run.key.Namespace, Container: "engine"}
 		parent.SetAnnotations(nil)
 		must(t, store.Update(ctx, parent))
-		syncGroups(t, binder, set)
+		discover(t, binder, set)
 		held := run.tick()
-		if held.DeletionTimestamp != nil || why(held, "Blocked") != "TopologyUnavailable" || held.Status.Pending == nil ||
-			held.Status.Pending.ID != original.Status.Pending.ID || held.Status.Pending.Removing != 3 {
+		if held.DeletionTimestamp != nil || why(held, "Blocked") != "TopologyUnavailable" || held.State.Pending == nil ||
+			held.State.Pending.ID != original.State.Pending.ID || held.State.Pending.Removing != 3 {
 			t.Fatal("checkpoint lost on opt-out")
 		}
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
 		must(t, store.Update(ctx, parent))
-		groups := syncGroups(t, binder, set)
+		groups := discover(t, binder, set)
 		if len(groups) != 1 || groups[0].UID != original.UID {
 			t.Fatal("group identity changed")
 		}
@@ -618,7 +619,7 @@ func TestReopenAfterFailedReducedOffer(t *testing.T) {
 		run.until("OfferWithdrawn")
 		run.badRoute = false
 		serving := run.until("ServiceVerified")
-		if len(serving.Status.Admitted) != 3 || len(run.calls) != 6 {
+		if len(serving.State.Admitted) != 3 || len(run.calls) != 6 {
 			t.Fatal("replayed shrink or restored wrong roster")
 		}
 	})
@@ -634,7 +635,7 @@ func TestRouteDriftCannotReportServing(t *testing.T) {
 		worker.Annotations[d.Ports] = ""
 		must(t, run.rec.Client.Update(t.Context(), worker))
 		changed := run.tick()
-		if why(changed, "Blocked") != "RoutingChanged" || meta.IsStatusConditionTrue(changed.Status.Conditions, "Available") {
+		if why(changed, "Blocked") != "RoutingChanged" || meta.IsStatusConditionTrue(changed.State.Conditions, "Available") {
 			t.Fatal("outdated service proof")
 		}
 	})
@@ -648,10 +649,10 @@ func TestConsecutiveRepairsPreserveSlotIdentity(t *testing.T) {
 		for round, slot := range []int{1, 2, 1} {
 			run.victim = slot
 			run.state[slot] = "dead"
-			run.since = time.Now()
+
 			reduced := run.until("ServiceVerified")
-			if reduced.Status.Excluded == nil || int(reduced.Status.Excluded.Slot) != slot ||
-				reduced.Status.Excluded.Pod.UID != prior.Status.Admitted[slot].Pod.UID {
+			if reduced.State.Excluded == nil || int(reduced.State.Excluded.Slot) != slot ||
+				reduced.State.Excluded.Pod.UID != prior.State.Admitted[slot].Pod.UID {
 				t.Fatalf("wrong exclusion at %d", round)
 			}
 			run.until("ReplacingWorker")
@@ -663,8 +664,8 @@ func TestConsecutiveRepairsPreserveSlotIdentity(t *testing.T) {
 			run.standby = true
 			run.instance[slot], run.request[slot], run.outcome[slot] = "", "", ""
 			full := run.until("AllMembersServing")
-			if full.UID != prior.UID || len(full.Status.Admitted) != 4 ||
-				full.Status.Admitted[slot].Pod.UID != replacement.UID || full.Status.LastCommandID == prior.Status.LastCommandID ||
+			if full.UID != prior.UID || len(full.State.Admitted) != 4 ||
+				full.State.Admitted[slot].Pod.UID != replacement.UID || full.State.LastCommandID == prior.State.LastCommandID ||
 				len(run.calls) != (round+1)*10 {
 				t.Fatal("prior round leaked into recovery", round)
 			}
@@ -683,7 +684,7 @@ func TestRequireIsolatedRecoveryPolicy(t *testing.T) {
 		must(t, unstructured.SetNestedField(set.Object, "RecreateGroupOnPodRestart", "spec", "leaderWorkerTemplate", "restartPolicy"))
 		must(t, run.rec.Client.Update(ctx, set))
 		result := run.until("RecoveryUnsupported")
-		if result.Status.Pending != nil || len(run.calls) > 0 {
+		if result.State.Pending != nil || len(run.calls) > 0 {
 			t.Fatal("unsafe workload received a recovery action")
 		}
 		for _, original := range run.pods {
@@ -714,7 +715,7 @@ func TestReplacementDuringDrain(t *testing.T) {
 					if len(run.calls) != calls {
 						t.Fatal("sent a command before gate proof")
 					}
-					for _, m := range drain.Status.Admitted {
+					for _, m := range drain.State.Admitted {
 						pod := &corev1.Pod{}
 						must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[m.Slot]), pod))
 						if pod.Annotations[d.Ports] != "" {
@@ -766,8 +767,8 @@ func TestReplacementDuringDrain(t *testing.T) {
 					start()
 				}
 				serving := run.until("ServiceVerified")
-				if len(serving.Status.Admitted) != 3 || serving.Status.Excluded == nil ||
-					serving.Status.Excluded.Pod.UID != drain.Status.Admitted[drain.Status.Pending.Removing].Pod.UID {
+				if len(serving.State.Admitted) != 3 || serving.State.Excluded == nil ||
+					serving.State.Excluded.Pod.UID != drain.State.Admitted[drain.State.Pending.Removing].Pod.UID {
 					t.Fatal("lost original victim")
 				}
 				switch timing {
@@ -777,7 +778,7 @@ func TestReplacementDuringDrain(t *testing.T) {
 					start()
 				}
 				full := run.until("AllMembersServing")
-				if full.Status.Admitted[3].Pod.UID != "early" {
+				if full.State.Admitted[3].Pod.UID != "early" {
 					t.Fatal("new Pod not retained")
 				}
 			})
@@ -808,19 +809,19 @@ func TestReducedServiceWhileWorkerIsReplaced(t *testing.T) {
 				}
 				count := len(run.calls)
 				group := run.tick()
-				if len(run.calls) != count || group.Status.RouteID != reduced.Status.RouteID {
+				if len(run.calls) != count || group.State.RouteID != reduced.State.RouteID {
 					t.Fatal("changed the route or started growth")
 				}
 				if stage == "advertised" || stage == "survivor" {
-					if !meta.IsStatusConditionTrue(group.Status.Conditions, "Blocked") ||
-						meta.IsStatusConditionTrue(group.Status.Conditions, "Available") {
+					if !meta.IsStatusConditionTrue(group.State.Conditions, "Blocked") ||
+						meta.IsStatusConditionTrue(group.State.Conditions, "Available") {
 						t.Fatal("unsafe topology reported as serving")
 					}
 					return
 				}
 				if why(group, "Blocked") != "ReplacingWorker" || why(group, "Available") != "Degraded" ||
-					!meta.IsStatusConditionTrue(group.Status.Conditions, "Available") ||
-					!meta.IsStatusConditionFalse(group.Status.Conditions, "FullCapacity") {
+					!meta.IsStatusConditionTrue(group.State.Conditions, "Available") ||
+					!meta.IsStatusConditionFalse(group.State.Conditions, "FullCapacity") {
 					t.Fatalf("lost service during %s: %s %s", stage, why(group, "Blocked"), why(group, "Available"))
 				}
 			})
@@ -861,21 +862,21 @@ func TestWithdrawUnrecoverableGroup(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				before := run.until("AllMembersServing")
-				run.since = time.Now()
+
 				if reason == "LeaderLost" {
 					run.state[0] = "dead"
 				} else {
 					run.state[1], run.state[2] = "dead", "dead"
 				}
-				var group *api.EngineGroup
+				var group *r.Replica
 				for range 16 {
 					group = run.tick()
 				}
-				status := &group.Status
+				status := &group.State
 				if !meta.IsStatusConditionTrue(status.Conditions, "Blocked") || why(group, "Blocked") != reason || status.RouteID != "" ||
 					status.Pending != nil || status.GrowthClaim != "" || len(run.calls) != 0 ||
 					!meta.IsStatusConditionFalse(status.Conditions, "Available") ||
-					!slices.Equal(status.Admitted, before.Status.Admitted) {
+					!slices.Equal(status.Admitted, before.State.Admitted) {
 					t.Fatalf("unsafe hold: %v route=%q calls=%v", status.Conditions, status.RouteID, run.calls)
 				}
 				for _, old := range run.pods {
@@ -900,7 +901,7 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
 				run.fail()
-				var before *api.EngineGroup
+				var before *r.Replica
 				wantClaim := ""
 				switch stage {
 				case "draining":
@@ -923,30 +924,30 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 					}
 				}
 				calls := len(run.calls)
-				run.state[1], run.since = "dead", time.Now()
-				if before.Status.GrowthClaim != "" {
+				run.state[1] = "dead"
+				if before.State.GrowthClaim != "" {
 					// Confirm the loss before the next reconcile can change the claim.
 					time.Sleep(3 * time.Second)
 				}
 				withdraw := run.until(r.Withdraw)
-				if claim := withdraw.Status.GrowthClaim; claim != wantClaim {
+				if claim := withdraw.State.GrowthClaim; claim != wantClaim {
 					t.Fatalf("unexpected growth claim during withdrawal: %q", claim)
 				}
-				if withdraw.Status.Pending.OfferID != before.Status.RouteID ||
-					stage == "draining" && withdraw.Status.DrainID != before.Status.Pending.ID {
+				if withdraw.State.Pending.OfferID != before.State.RouteID ||
+					stage == "draining" && withdraw.State.DrainID != before.State.Pending.ID {
 					t.Fatal("lost authority to close partially drained Pods")
 				}
 				run.until("RouteRevoked")
 				held := run.until("MultipleFailures")
-				if len(run.calls) != calls || held.Status.Pending != nil || held.Status.GrowthClaim != "" ||
-					held.Status.LastCommandID != before.Status.LastCommandID || held.Status.RouteID != "" {
+				if len(run.calls) != calls || held.State.Pending != nil || held.State.GrowthClaim != "" ||
+					held.State.LastCommandID != before.State.LastCommandID || held.State.RouteID != "" {
 					t.Fatal("unrepairable fault started a repair or retained a growth claim")
 				}
-				for _, member := range held.Status.Admitted {
+				for _, member := range held.State.Admitted {
 					pod := &corev1.Pod{}
 					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[member.Slot]), pod))
 					if pod.Annotations[d.Ports] != "" ||
-						pod.Annotations[d.GateID] != gate.Stamp(held.UID, held.Status.DrainID, member.Pod.UID, false) {
+						pod.Annotations[d.GateID] != gate.Stamp(held.UID, held.State.DrainID, member.Pod.UID, false) {
 						t.Fatalf("member %s was left open", pod.Name)
 					}
 				}
@@ -964,8 +965,8 @@ func TestEmergencyShrinkWhileAnotherReplicaGrows(t *testing.T) {
 		defer release()
 		run.fail()
 		reduced := run.until("ServiceVerified")
-		if len(reduced.Status.Admitted) != 3 || reduced.Status.RouteID == "" || len(run.calls) != 6 ||
-			!meta.IsStatusConditionTrue(reduced.Status.Conditions, "Available") {
+		if len(reduced.State.Admitted) != 3 || reduced.State.RouteID == "" || len(run.calls) != 6 ||
+			!meta.IsStatusConditionTrue(reduced.State.Conditions, "Available") {
 			t.Fatal("failed replica waited behind unrelated planned growth")
 		}
 	})
@@ -982,17 +983,17 @@ func TestSecondLossDuringPause(t *testing.T) {
 				run.fail()
 				before := run.until(stage)
 				n := len(run.calls)
-				run.state[1], run.since = "dead", time.Now()
+				run.state[1] = "dead"
 				run.until("MultipleFailures")
 				after := run.tick()
-				if after.Status.GrowthClaim != "" || after.Status.Pending != nil || after.Status.RouteID != "" ||
-					after.Status.DrainID == "" || after.Status.DrainID != before.Status.DrainID || len(run.calls) != n {
-					t.Fatal("failed to release a drained group before resize", after.Status)
+				if after.State.GrowthClaim != "" || after.State.Pending != nil || after.State.RouteID != "" ||
+					after.State.DrainID == "" || after.State.DrainID != before.State.DrainID || len(run.calls) != n {
+					t.Fatal("failed to release a drained group before resize", after.State)
 				}
 				run.state[1], run.state[3] = "healthy", "healthy"
 				for range 4 {
 					g := run.tick()
-					if g.Status.RouteID != "" || g.Status.Pending != nil || len(run.calls) != n {
+					if g.State.RouteID != "" || g.State.Pending != nil || len(run.calls) != n {
 						t.Fatal("reopened revoked replica")
 					}
 				}
@@ -1010,32 +1011,32 @@ func TestAmbiguousShrinkKeepsItsCommand(t *testing.T) {
 		run.until(r.ScaleDown)
 		run.inhibit = true
 		issued := run.tick()
-		if !issued.Status.Pending.Issued || issued.Status.Pending.Kind != r.ScaleDown {
+		if !issued.State.Pending.Issued || issued.State.Pending.Kind != r.ScaleDown {
 			t.Fatal("expected an issued shrink")
 		}
 		n := len(run.calls)
-		run.state[1], run.since = "dead", time.Now()
+		run.state[1] = "dead"
 		time.Sleep(2 * time.Minute)
 		for range 4 {
 			held := run.tick()
-			if held.Status.Pending == nil || held.Status.Pending.ID != issued.Status.Pending.ID || !held.Status.Pending.Issued ||
-				held.Status.RouteID != "" || len(run.calls) != n || held.Status.GrowthClaim != "" {
+			if held.State.Pending == nil || held.State.Pending.ID != issued.State.Pending.ID || !held.State.Pending.Issued ||
+				held.State.RouteID != "" || len(run.calls) != n || held.State.GrowthClaim != "" {
 				t.Fatal("forgot ambiguous shrink")
 			}
 		}
 	})
 }
 
-func (run *flow) occupy(initial *api.EngineGroup) func() {
+func (run *flow) occupy(initial *r.Replica) func() {
 	t := run.t
 	t.Helper()
 	ctx := t.Context()
 	other := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: initial.Namespace}, Spec: initial.Spec}
 	must(t, run.rec.Client.Create(ctx, other))
-	other.Status.GrowthClaim = api.GrowthAdmitted
+	other.Status.Replicas = []api.ReplicaStatus{{GrowthClaim: api.GrowthAdmitted}}
 	must(t, run.rec.Client.Status().Update(ctx, other))
 	return func() {
-		other.Status.GrowthClaim = ""
+		other.Status.Replicas = nil
 		must(t, run.rec.Client.Status().Update(ctx, other))
 	}
 }
@@ -1050,9 +1051,9 @@ func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
 		release := run.occupy(serving)
 		run.addStandby("ready")
 		held := run.until("GrowthLimitReached")
-		if held.Status.RouteID == "" || held.Status.RouteID != serving.Status.RouteID || held.Status.DrainID != "" ||
-			!meta.IsStatusConditionTrue(held.Status.Conditions, "Available") || len(run.calls) != 6 {
-			t.Fatal("interrupted service before growth admission", held.Status)
+		if held.State.RouteID == "" || held.State.RouteID != serving.State.RouteID || held.State.DrainID != "" ||
+			!meta.IsStatusConditionTrue(held.State.Conditions, "Available") || len(run.calls) != 6 {
+			t.Fatal("interrupted service before growth admission", held.State)
 		}
 		release()
 		run.until("AllMembersServing")
@@ -1070,20 +1071,20 @@ func TestSecondLossDuringServiceCheck(t *testing.T) {
 				run.fail()
 				before := run.until(stage)
 				calls := len(run.calls)
-				if before.Status.LastCommandID == "" || before.Status.Excluded == nil || before.Status.GrowthClaim != "" {
+				if before.State.LastCommandID == "" || before.State.Excluded == nil || before.State.GrowthClaim != "" {
 					t.Fatal("expected a committed shrink without a growth claim")
 				}
-				run.state[1], run.since = "dead", time.Now()
+				run.state[1] = "dead"
 				if stage == r.Resume {
 					run.until("OfferWithdrawn")
 				}
 				run.until("MultipleFailures")
 				after := run.tick()
-				if after.Status.Pending != nil || after.Status.GrowthClaim != "" || after.Status.RouteID != "" ||
-					after.Status.DrainID == "" || after.Status.LastCommandID != before.Status.LastCommandID || len(run.calls) != calls {
+				if after.State.Pending != nil || after.State.GrowthClaim != "" || after.State.RouteID != "" ||
+					after.State.DrainID == "" || after.State.LastCommandID != before.State.LastCommandID || len(run.calls) != calls {
 					t.Fatal("second loss during verification retained a growth claim or attempted a repair")
 				}
-				for _, member := range after.Status.Admitted {
+				for _, member := range after.State.Admitted {
 					pod := &corev1.Pod{}
 					must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[member.Slot]), pod))
 					if pod.Annotations[d.Ports] != "" || !gate.ClosedFor(pod.Annotations[d.GateID], after.UID, pod.UID) {
@@ -1095,9 +1096,9 @@ func TestSecondLossDuringServiceCheck(t *testing.T) {
 	}
 }
 
-type throttledSource struct{}
+type throttledSource struct{ enginegroup.Source }
 
-func (throttledSource) Inspect(context.Context, *api.EngineGroup) (*r.Topology, error) {
+func (throttledSource) Inspect(context.Context, *r.Replica) (*r.Topology, error) {
 	return nil, apierrors.NewTooManyRequests("try later", 1)
 }
 
@@ -1118,18 +1119,20 @@ func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
 		run.tick()
 		ctx := t.Context()
 		for _, policy := range []bool{false, true} {
-			rec := *run.rec
+			rec := run.rec
+			reader, source := rec.Reader, rec.Source
 			if policy {
-				rec.Reader = unavailablePolicy{rec.Reader}
+				rec.Reader = unavailablePolicy{reader}
 			} else {
-				rec.Source = throttledSource{}
+				rec.Source = throttledSource{source}
 			}
-			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key}); err == nil {
-				t.Fatal("expected transient read failure to return for backoff")
+			_, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
+			rec.Reader, rec.Source = reader, source
+			if policy != (err != nil) {
+				t.Fatalf("only shared policy failures should back off the LWS key: %v", err)
 			}
-			group := &api.EngineGroup{}
-			must(t, run.rec.Reader.Get(ctx, run.key, group))
-			if group.Status.Pending == nil || group.Status.Pending.ID != initial.Status.Pending.ID {
+			group := run.read()
+			if group.State.Pending == nil || group.State.Pending.ID != initial.State.Pending.ID {
 				t.Fatal("read failure changed offer")
 			}
 		}
@@ -1138,7 +1141,7 @@ func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
 		cm.Data["observationInterval"] = "4s"
 		must(t, run.rec.Client.Update(ctx, cm))
 		serving := run.until("AllMembersServing")
-		if serving.Status.RouteID != initial.Status.Pending.ID {
+		if serving.State.RouteID != initial.State.Pending.ID {
 			t.Fatal("valid reload retracted the offer")
 		}
 		cm.Annotations = map[string]string{"note": "no semantic change"}
@@ -1149,7 +1152,7 @@ func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
 	})
 }
 
-func (run *flow) setMode(group *api.EngineGroup, mode string) {
+func (run *flow) setMode(group *r.Replica, mode string) {
 	run.t.Helper()
 	parent, ctx := d.Parent(), run.t.Context()
 	key := client.ObjectKey{Namespace: run.key.Namespace, Name: group.Spec.Set.Name}
@@ -1163,7 +1166,7 @@ func TestSuspendAfterLaunch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		start := run.until(r.ScaleUp)
-		id := start.Status.Pending.ID
+		id := start.State.Pending.ID
 		run.until("CommandIssued")
 		run.tick()
 		if run.standby || run.instance[3] != id {
@@ -1172,14 +1175,14 @@ func TestSuspendAfterLaunch(t *testing.T) {
 		calls := len(run.calls)
 		run.setMode(start, api.Observe)
 		run.until("RecoveryPaused")
-		held := run.tick().Status
+		held := run.tick().State
 		if held.Pending == nil || held.Pending.ID != id || !held.Pending.Issued || held.GrowthClaim != api.GrowthAdmitted ||
 			held.RouteID != "" || !meta.IsStatusConditionTrue(held.Conditions, "Blocked") || len(run.calls) != calls {
 			t.Fatal("suspended growth lost its claim or changed traffic")
 		}
 		run.setMode(start, api.Recover)
 		after := run.until("AllMembersServing")
-		if after.Status.LastCommandID != id || after.Status.GrowthClaim != "" || len(run.calls) != calls {
+		if after.State.LastCommandID != id || after.State.GrowthClaim != "" || len(run.calls) != calls {
 			t.Fatal("resuming a completed launch must consume its receipt without replay")
 		}
 	})
@@ -1196,7 +1199,7 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		ctx := t.Context()
 		run.setMode(initial, api.Observe)
 		healthy := run.until("ObserveOnly")
-		if why(healthy, "Available") != "Healthy" || healthy.Status.RouteID != initial.Status.RouteID {
+		if why(healthy, "Available") != "Healthy" || healthy.State.RouteID != initial.State.RouteID {
 			t.Fatal("lost access to the admitted ranks")
 		}
 		prior, err := run.rec.Source.Inspect(ctx, healthy)
@@ -1204,8 +1207,8 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 		if prior.Target.Recover || prior.Target.Endpoints[3].ReadInstance == "" {
 			t.Fatal("admitted observations must be read only")
 		}
-		changed := healthy.DeepCopy()
-		changed.Status.Admitted[3].RestartCount++
+		changed := &r.Replica{EngineGroup: healthy.EngineGroup, State: *healthy.State.DeepCopy()}
+		changed.State.Admitted[3].RestartCount++
 		fresh, err := run.rec.Source.Inspect(ctx, changed)
 		must(t, err)
 		if fresh.Target.Same(&prior.Target) || fresh.Target.Endpoints[3].ReadInstance != "" ||
@@ -1213,14 +1216,15 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 			t.Fatal("read access followed a changed container")
 		}
 		run.fail()
+		time.Sleep(3 * time.Second) // next external observation interval
 		observed := run.until("ObserveOnly")
 		if observed.Status.Mode != api.Observe || observed.Spec != initial.Spec ||
-			!slices.Equal(observed.Status.Faulted, []int32{3}) || len(run.calls) > 0 || observed.Status.Pending != nil {
+			!slices.Equal(observed.State.Faulted, []int32{3}) || len(run.calls) > 0 || observed.State.Pending != nil {
 			t.Fatal("prior mode authorized a repair")
 		}
 		run.setMode(initial, api.Recover)
 		resumed := run.until("ServiceVerified")
-		if resumed.UID != initial.UID || resumed.Status.Mode != api.Recover || len(resumed.Status.Admitted) != 3 {
+		if resumed.UID != initial.UID || resumed.Status.Mode != api.Recover || len(resumed.State.Admitted) != 3 {
 			t.Fatal("live enrollment did not recover the same replica")
 		}
 	})
@@ -1236,7 +1240,7 @@ func TestConditionSummary(t *testing.T) {
 		must(t, run.rec.Client.Update(t.Context(), group))
 		first := run.until("ServiceVerified")
 		ready := run.until("AllMembersServing")
-		a, b := first.Status.Conditions, ready.Status.Conditions
+		a, b := first.State.Conditions, ready.State.Conditions
 		for _, kind := range []string{"Available", "FullCapacity", "Blocked"} {
 			initial, current := meta.FindStatusCondition(a, kind), meta.FindStatusCondition(b, kind)
 			if initial == nil || current == nil || current.ObservedGeneration != 1 ||
@@ -1249,7 +1253,7 @@ func TestConditionSummary(t *testing.T) {
 			t.Fatal("verified replica missing a serving condition")
 		}
 		var status map[string]any
-		data, err := json.Marshal(ready.Status)
+		data, err := json.Marshal(ready.State)
 		must(t, err)
 		must(t, json.Unmarshal(data, &status))
 		for _, field := range []string{"phase", "reason", "health", "observedGeneration"} {
@@ -1315,34 +1319,34 @@ func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
 					}
 				}
 				run.setMode(before, api.Observe)
-				if held := run.tick(); held.Status.RouteID != before.Status.RouteID ||
-					held.Status.Pending != nil && held.Status.Pending.Kind == r.Withdraw {
+				if held := run.tick(); held.State.RouteID != before.State.RouteID ||
+					held.State.Pending != nil && held.State.Pending.Kind == r.Withdraw {
 					t.Fatal("observation withdrew the route")
 				}
 				run.setMode(before, api.Recover)
 				closing := run.tick()
-				if a := closing.Status.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != before.Status.RouteID {
+				if a := closing.State.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != before.State.RouteID {
 					t.Fatalf("old route remains advertised: %s", why(closing, "Blocked"))
 				}
-				if stage == "partial-drain" && closing.Status.DrainID != before.Status.Pending.ID {
+				if stage == "partial-drain" && closing.State.DrainID != before.State.Pending.ID {
 					t.Fatal("lost the previous drain identity")
 				}
 				closed := run.until("RouteRevoked")
 				if why(run.tick(), "Blocked") != "MemberChanged" {
 					t.Fatal("lost the cause of the withdrawn route")
 				}
-				if closed.Status.RouteID != "" || closed.Status.GrowthClaim != "" || len(run.calls) != calls ||
-					closed.Status.LastCommandID != before.Status.LastCommandID || !slices.Equal(closed.Status.Admitted, before.Status.Admitted) {
+				if closed.State.RouteID != "" || closed.State.GrowthClaim != "" || len(run.calls) != calls ||
+					closed.State.LastCommandID != before.State.LastCommandID || !slices.Equal(closed.State.Admitted, before.State.Admitted) {
 					t.Fatal("unproven loss authorized a resize")
 				}
-				for _, member := range before.Status.Admitted {
+				for _, member := range before.State.Admitted {
 					if member.Slot == 2 && (stage == "missing" || stage == "partial-drain") ||
 						stage == "pair" && (member.Slot == 1 || member.Slot == 2) {
 						continue
 					}
 					current := &corev1.Pod{}
 					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[member.Slot]), current))
-					want := gate.Stamp(closed.UID, closed.Status.DrainID, member.Pod.UID, false)
+					want := gate.Stamp(closed.UID, closed.State.DrainID, member.Pod.UID, false)
 					if current.UID != member.Pod.UID {
 						want = ""
 					}
@@ -1364,10 +1368,10 @@ func TestLeaderLossWhileWaitingForStandby(t *testing.T) {
 		run.createReplacement("starting")
 		time.Sleep(4 * time.Minute)
 		held := run.until("ReplacementTimedOut")
-		if !meta.IsStatusConditionTrue(held.Status.Conditions, "Available") {
+		if !meta.IsStatusConditionTrue(held.State.Conditions, "Available") {
 			t.Fatal("lost the verified route while waiting")
 		}
-		run.state[0], run.since = "dead", time.Now()
+		run.state[0] = "dead"
 		run.until("RouteRevoked")
 		if reason := why(run.tick(), "Blocked"); reason != "LeaderLost" {
 			t.Fatalf("standby masked the terminal leader: %s", reason)
@@ -1390,8 +1394,8 @@ func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
 		pod.Annotations[d.GateID] = "foreign"
 		must(t, run.rec.Client.Update(ctx, pod))
 		held := run.tick()
-		if !meta.IsStatusConditionTrue(held.Status.Conditions, "Blocked") || why(held, "Blocked") != "RoutingChanged" ||
-			held.Status.Pending == nil || held.Status.Pending.OfferID != before.Status.RouteID {
+		if !meta.IsStatusConditionTrue(held.State.Conditions, "Blocked") || why(held, "Blocked") != "RoutingChanged" ||
+			held.State.Pending == nil || held.State.Pending.OfferID != before.State.RouteID {
 			t.Fatal("withdrawal conflict lost the recorded offer")
 		}
 		must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), pod))
@@ -1405,5 +1409,41 @@ func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
 		pod.Annotations[d.GateID] = stamp
 		must(t, run.rec.Client.Update(ctx, pod))
 		run.until("RouteRevoked")
+	})
+}
+
+func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		initial := run.until("AllMembersServing")
+		ctx := t.Context()
+		store := run.rec.Client
+		next := leader(0)
+		next.UID = "replacement-leader"
+		must(t, store.Delete(ctx, run.pods[0]))
+		must(t, store.Create(ctx, next))
+		pending := run.until(r.Withdraw)
+		if pending.State.LeaderPodUID != initial.State.LeaderPodUID || pending.State.Pending.OfferID != initial.State.RouteID {
+			t.Fatal("reused an old checkpoint")
+		}
+		run.until("RouteRevoked")
+		must(t, store.Get(ctx, client.ObjectKeyFromObject(next), next))
+		if next.Annotations[d.GateID] != "" {
+			t.Fatal("old withdrawal touched the replacement leader")
+		}
+		for _, pod := range run.pods[1:] {
+			must(t, store.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			if pod.Annotations[d.Ports] != "" {
+				t.Fatal("old worker left published")
+			}
+			must(t, store.Delete(ctx, pod))
+		}
+		_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
+		must(t, err)
+		successor := run.tick()
+		if successor.UID != initial.UID || successor.State.LeaderPodUID != next.UID || r.Checkpointed(&successor.State) {
+			t.Fatal("new leader inherited the old route or command")
+		}
 	})
 }

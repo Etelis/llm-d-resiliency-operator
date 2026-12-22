@@ -58,7 +58,7 @@ stamp. Check producer request counts and consumer NIXL byte and transfer counter
 fresh long prompts to verify KV reuse separately. Compare the output with greedy decode
 for the same prompts. Reject pins to an absent endpoint or the prefill port.
 
-`Available` describes the admitted members of one EngineGroup. An outage of a shared
+The `Available` condition on each replica describes its admitted members. An outage of a shared
 prefill service or gateway can interrupt disaggregated requests while those members stay
 healthy. A failed route probe suspends recovery progress. It does not prove a worker died.
 Monitor the client path independently and provision redundant prefill and decode groups.

@@ -59,15 +59,15 @@ func TestStandbyDisappearsBeforeGrowth(t *testing.T) {
 					run.addStandby("another")
 				}
 				restored := run.until("ServiceVerified")
-				if !meta.IsStatusConditionTrue(restored.Status.Conditions, "Available") || len(run.calls) != 6 ||
-					len(restored.Status.Admitted) != 3 || restored.Status.GrowthClaim != "" {
+				if !meta.IsStatusConditionTrue(restored.State.Conditions, "Available") || len(run.calls) != 6 ||
+					len(restored.State.Admitted) != 3 || restored.State.GrowthClaim != "" {
 					t.Fatal("failed to restore reduced group")
 				}
 				if phase == r.Drain {
 					run.addStandby("another")
 				}
 				full := run.until("AllMembersServing")
-				if full.Status.Admitted[3].Pod.UID != "another" || full.Status.LastCommandID == old.Status.Pending.ID {
+				if full.State.Admitted[3].Pod.UID != "another" || full.State.LastCommandID == old.State.Pending.ID {
 					t.Fatal("lost worker or reused abandoned growth request")
 				}
 			})
@@ -85,8 +85,8 @@ func TestStandbyDisappearsAfterIssue(t *testing.T) {
 		run.addStandby("other")
 		time.Sleep(10 * time.Minute)
 		held := run.until("StandbyChanged")
-		if len(run.calls) != 9 || held.Status.Pending.ID != issued.Status.Pending.ID || !held.Status.Pending.Issued ||
-			held.Status.GrowthClaim != api.GrowthAdmitted || held.Status.RouteID != "" {
+		if len(run.calls) != 9 || held.State.Pending.ID != issued.State.Pending.ID || !held.State.Pending.Issued ||
+			held.State.GrowthClaim != api.GrowthAdmitted || held.State.RouteID != "" {
 			t.Fatal("growth escaped an ambiguous outcome")
 		}
 	})
@@ -105,10 +105,10 @@ func TestLossDuringRestoration(t *testing.T) {
 				}
 				run.victim = 1
 				run.state[1] = "dead"
-				run.since = time.Now()
+
 				reduced := run.until("ServiceVerified")
-				if len(reduced.Status.Admitted) != 3 || reduced.Status.Excluded == nil || reduced.Status.Excluded.Slot != 1 ||
-					reduced.Status.GrowthClaim != "" || checkpoint.Status.GrowthClaim != api.GrowthAdmitted || len(run.calls) != 16 {
+				if len(reduced.State.Admitted) != 3 || reduced.State.Excluded == nil || reduced.State.Excluded.Slot != 1 ||
+					reduced.State.GrowthClaim != "" || checkpoint.State.GrowthClaim != api.GrowthAdmitted || len(run.calls) != 16 {
 					t.Fatal("new failure interrupted the transition back to reduced service")
 				}
 			})
@@ -121,7 +121,7 @@ func (run *flow) expireUnsent(phase string) {
 	before := run.until(phase)
 	time.Sleep(10 * time.Minute)
 	renewed := run.tick()
-	checkRenewal(run.t, before.Status.Pending, renewed.Status.Pending)
+	checkRenewal(run.t, before.State.Pending, renewed.State.Pending)
 }
 
 func checkRenewal(t *testing.T, before, after *api.Action) {
@@ -162,11 +162,11 @@ func TestStandbyRestartsBeforeGrowth(t *testing.T) {
 		pod.Status.ContainerStatuses[0].RestartCount++
 		must(t, run.rec.Client.Status().Update(ctx, pod))
 		serving := run.until("ServiceVerified")
-		if len(serving.Status.Admitted) != 3 || len(run.calls) != 6 {
+		if len(serving.State.Admitted) != 3 || len(run.calls) != 6 {
 			t.Fatal("did not return to reduced service")
 		}
 		full := run.until("AllMembersServing")
-		if full.Status.Admitted[3].ContainerID != "fresh-standby" {
+		if full.State.Admitted[3].ContainerID != "fresh-standby" {
 			t.Fatal("stale launch identity")
 		}
 	})
@@ -177,21 +177,21 @@ func TestCompetingClaimBeforeDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		claim := run.until(r.Reserve)
-		if claim.Status.GrowthClaim != api.GrowthPending || claim.Status.Pending != nil || claim.Status.RouteID == "" {
+		if claim.State.GrowthClaim != api.GrowthPending || claim.State.Pending != nil || claim.State.RouteID == "" {
 			t.Fatal("provisional claim interrupted the reduced route")
 		}
 		release := run.occupy(claim)
 		held := run.until("GrowthLimitReached")
-		if held.Status.GrowthClaim != "" || held.Status.Pending != nil || held.Status.RouteID != claim.Status.RouteID {
+		if held.State.GrowthClaim != "" || held.State.Pending != nil || held.State.RouteID != claim.State.RouteID {
 			t.Fatal("failed to back out before planned disruption")
 		}
 		release()
 		admitted := run.until(r.Drain)
-		if admitted.Status.GrowthClaim != api.GrowthAdmitted || len(admitted.Status.Pending.Joining) != 1 {
+		if admitted.State.GrowthClaim != api.GrowthAdmitted || len(admitted.State.Pending.Joining) != 1 {
 			t.Fatal("drain and growth authorization must commit together")
 		}
 		full := run.until("AllMembersServing")
-		if full.Status.GrowthClaim != "" || full.Status.RouteID == claim.Status.RouteID {
+		if full.State.GrowthClaim != "" || full.State.RouteID == claim.State.RouteID {
 			t.Fatal("growth left a claim or reused a route")
 		}
 	})
@@ -209,12 +209,12 @@ func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
 		pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
 		must(t, run.rec.Client.Status().Update(ctx, pod))
 		held := run.tick()
-		if why(held, "Blocked") != "StandbyChanged" || !meta.IsStatusConditionTrue(held.Status.Conditions, "Available") ||
-			held.Status.Pending != nil || held.Status.GrowthClaim != "" ||
-			held.Status.RouteID != drain.Status.RouteID || len(run.calls) != 6 {
+		if why(held, "Blocked") != "StandbyChanged" || !meta.IsStatusConditionTrue(held.State.Conditions, "Available") ||
+			held.State.Pending != nil || held.State.GrowthClaim != "" ||
+			held.State.RouteID != drain.State.RouteID || len(run.calls) != 6 {
 			t.Fatal("lost verified service before the drain started")
 		}
-		for _, member := range held.Status.Admitted {
+		for _, member := range held.State.Admitted {
 			peer := &corev1.Pod{}
 			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[member.Slot]), peer))
 			if peer.Annotations[d.Ports] != "8200" {
@@ -226,8 +226,8 @@ func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
 		pod.Status.ContainerStatuses[0].RestartCount++
 		must(t, run.rec.Client.Status().Update(ctx, pod))
 		growing := run.until(r.Drain)
-		if growing.Status.Pending.ID == drain.Status.Pending.ID ||
-			growing.Status.Pending.Joining[0].ContainerID != "replacement-container" {
+		if growing.State.Pending.ID == drain.State.Pending.ID ||
+			growing.State.Pending.Joining[0].ContainerID != "replacement-container" {
 			t.Fatal("reused an abandoned drain")
 		}
 		run.until("AllMembersServing")
@@ -245,16 +245,19 @@ func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
 				ctx := t.Context()
 				switch timing {
 				case "partial":
+					if staged := run.tick(); !staged.State.Pending.Issued {
+						t.Fatal("missing durable drain authorization")
+					}
 					first := run.tick()
 					leader := &corev1.Pod{}
 					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), leader))
-					if !first.Status.Pending.Issued || meta.IsStatusConditionTrue(first.Status.Conditions, "Available") ||
+					if !first.State.Pending.Issued || meta.IsStatusConditionTrue(first.State.Conditions, "Available") ||
 						leader.Annotations[d.Ports] != "" {
 						t.Fatal("first gate write lacked durable authority")
 					}
 					time.Sleep(2 * time.Minute)
-					renewed := run.tick().Status.Pending
-					if !renewed.Issued || renewed.ID != first.Status.Pending.ID || !renewed.Deadline.After(first.Status.Pending.Deadline.Time) {
+					renewed := run.tick().State.Pending
+					if !renewed.Issued || renewed.ID != first.State.Pending.ID || !renewed.Deadline.After(first.State.Pending.Deadline.Time) {
 						t.Fatal("renewal forgot a possible gate write")
 					}
 				default:
@@ -264,7 +267,7 @@ func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
 						run.rec.Client = store
 						must(t, store.Delete(t.Context(), run.pods[3]))
 						run.addStandby("different")
-						if released := run.tick(); released.Status.GrowthClaim != "" || released.Status.Pending != nil {
+						if released := run.tick(); released.State.GrowthClaim != "" || released.State.Pending != nil {
 							t.Fatal("competing release did not commit")
 						}
 					})
@@ -284,28 +287,28 @@ func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
 					must(t, run.rec.Client.Delete(ctx, run.pods[3]))
 					run.addStandby("different")
 				}
-				after := &api.EngineGroup{}
+				var after *r.Replica
 				if timing == "release" {
-					must(t, run.rec.Reader.Get(ctx, run.key, after))
+					after = run.read()
 				} else {
 					after = run.tick()
 				}
 				if timing == "before" || timing == "release" {
-					if after.Status.GrowthClaim != "" || after.Status.Pending != nil || after.Status.RouteID != drain.Status.RouteID ||
-						!meta.IsStatusConditionTrue(after.Status.Conditions, "Available") {
+					if after.State.GrowthClaim != "" || after.State.Pending != nil || after.State.RouteID != drain.State.RouteID ||
+						!meta.IsStatusConditionTrue(after.State.Conditions, "Available") {
 						t.Fatal("unused claim blocked other growth")
 					}
 				} else {
-					if after.Status.GrowthClaim != api.GrowthAdmitted || after.Status.Pending == nil {
+					if after.State.GrowthClaim != api.GrowthAdmitted || after.State.Pending == nil {
 						t.Fatal("released while a gate write could land")
 					}
 					restored := run.until("ServiceVerified")
-					if restored.Status.RouteID == drain.Status.RouteID || restored.Status.GrowthClaim != "" || len(run.calls) != 6 {
+					if restored.State.RouteID == drain.State.RouteID || restored.State.GrowthClaim != "" || len(run.calls) != 6 {
 						t.Fatal("abandoned drain was not fenced")
 					}
 				}
 				full := run.until("AllMembersServing")
-				if full.Status.Admitted[3].Pod.UID != "different" || len(run.calls) != 10 {
+				if full.State.Admitted[3].Pod.UID != "different" || len(run.calls) != 10 {
 					t.Fatal("stale standby or repeated command")
 				}
 			})
@@ -323,7 +326,7 @@ func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
 				claim := run.until(r.Drain)
 				switch phase {
 				case "planned":
-					if !meta.IsStatusConditionTrue(claim.Status.Conditions, "Available") {
+					if !meta.IsStatusConditionTrue(claim.State.Conditions, "Available") {
 						t.Fatal("reported an outage before the first gate write was authorized")
 					}
 				case "unsent", "issued":
@@ -346,7 +349,7 @@ func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
 				}
 				if phase == "issued" {
 					time.Sleep(10 * time.Minute)
-					st := run.tick().Status
+					st := run.tick().State
 					if st.Pending == nil || !st.Pending.Issued || st.GrowthClaim != api.GrowthAdmitted || st.RouteID != "" ||
 						len(run.calls) != 9 {
 						t.Fatal("ambiguous growth escaped the closed route")
@@ -358,9 +361,9 @@ func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
 					why = "StandbyChanged"
 				}
 				served := run.until(why)
-				if !meta.IsStatusConditionTrue(served.Status.Conditions, "Available") || served.Status.GrowthClaim != "" ||
-					served.Status.Pending != nil || served.Status.RouteID == "" || len(run.calls) != 6 ||
-					(served.Status.RouteID == claim.Status.RouteID) != (phase == "planned") {
+				if !meta.IsStatusConditionTrue(served.State.Conditions, "Available") || served.State.GrowthClaim != "" ||
+					served.State.Pending != nil || served.State.RouteID == "" || len(run.calls) != 6 ||
+					(served.State.RouteID == claim.State.RouteID) != (phase == "planned") {
 					t.Fatal("did not recover the verified survivors")
 				}
 				if phase == "unscheduled" {

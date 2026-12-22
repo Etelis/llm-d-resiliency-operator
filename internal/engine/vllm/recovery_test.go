@@ -191,7 +191,7 @@ func TestRuntimeCommand(t *testing.T) {
 				}
 				return 202, `{"request_id":"operation"}`
 			})
-			status := &api.GroupStatus{DrainID: "closed"}
+			status := &api.ReplicaStatus{DrainID: "closed"}
 			for _, ep := range target.Endpoints {
 				m := ep.Member
 				m.Instance = "first"

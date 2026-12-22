@@ -23,6 +23,7 @@ import (
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
+	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
@@ -42,7 +43,7 @@ func managed(obj *unstructured.Unstructured, name, uid string) {
 }
 
 //nolint:gocritic // Return the controller, parent and set used by the fixture.
-func setup(t *testing.T) (*d.Reconciler, *unstructured.Unstructured, *unstructured.Unstructured) {
+func setup(t *testing.T) (*d.Source, *unstructured.Unstructured, *unstructured.Unstructured) {
 	t.Helper()
 	parent, set := d.Parent(), d.Set()
 	managed(parent, "deepseek", "model")
@@ -78,8 +79,8 @@ func setup(t *testing.T) (*d.Reconciler, *unstructured.Unstructured, *unstructur
 			}
 			return c.Create(ctx, obj, opts...)
 		}}).Build()
-	source := d.Source{Reader: store, Namespace: "serving", Container: "engine"}
-	return &d.Reconciler{Source: source, Client: store}, parent, set
+	source := d.Source{Client: store, Reader: store, Namespace: "serving", Container: "engine"}
+	return &source, parent, set
 }
 
 func leader(index int) *corev1.Pod {
@@ -107,56 +108,69 @@ func leader(index int) *corev1.Pod {
 	}
 }
 
-func syncGroups(t *testing.T, rec *d.Reconciler, set *unstructured.Unstructured) []api.EngineGroup {
+func discover(t *testing.T, src *d.Source, set *unstructured.Unstructured) []r.Replica {
 	t.Helper()
-	if _, err := rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)}); err != nil {
-		t.Fatal(err)
+	group, inv, err := src.Load(t.Context(), client.ObjectKeyFromObject(set))
+	must(t, err)
+	if inv == nil {
+		return nil
 	}
-	groups := &api.EngineGroupList{}
-	if err := rec.Client.List(t.Context(), groups); err != nil {
-		t.Fatal(err)
+	rows := make([]r.Replica, len(inv.Leaders))
+	for i := range inv.Leaders {
+		rows[i] = r.Replica{EngineGroup: group, State: api.ReplicaStatus{ReplicaBinding: inv.Leaders[i]}}
 	}
-	return groups.Items
+	return rows
 }
 
 func TestScaleOutAndIn(t *testing.T) {
 	t.Parallel()
-	rec, _, set := setup(t)
+	src, _, set := setup(t)
 	ctx := t.Context()
-	for i := range 4 {
-		if err := rec.Client.Create(ctx, leader(i)); err != nil {
-			t.Fatal(err)
+	rec := &enginegroup.Reconciler{Source: src, Client: src.Client, Reader: src.Reader, Namespace: src.Namespace}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)}
+	var uid types.UID
+	var count int
+	for _, desired := range []int{0, 1, 4, 1, 0, 2} {
+		must(t, src.Client.Get(ctx, req.NamespacedName, set))
+		must(t, unstructured.SetNestedField(set.Object, int64(desired), "spec", "replicas"))
+		must(t, src.Client.Update(ctx, set))
+		for i := count; i < desired; i++ {
+			must(t, src.Client.Create(ctx, leader(i)))
 		}
-		if i%2 == 1 {
-			if groups := syncGroups(t, rec, set); len(groups) != i+1 {
-				t.Fatalf("expected %d groups, got %d", i+1, len(groups))
+		for i := desired; i < count; i++ {
+			must(t, src.Client.Delete(ctx, leader(i)))
+		}
+		count = desired
+		_, err := rec.Reconcile(ctx, req)
+		must(t, err)
+		list := &api.EngineGroupList{}
+		must(t, src.Reader.List(ctx, list))
+		if len(list.Items) != 1 {
+			t.Fatalf("%d replicas -> %d EngineGroups", desired, len(list.Items))
+		}
+		group := &list.Items[0]
+		if uid == "" {
+			uid = group.UID
+		}
+		if group.UID != uid || group.Name != set.GetName() || group.Spec.Role != "decode" || group.Spec.Set.UID != "model" ||
+			group.Spec.LWS.UID != set.GetUID() || len(group.Status.Replicas) != desired || int(group.Status.ObservedReplicas) != desired {
+			t.Fatalf("wrong binding for %d replicas: %+v", desired, group)
+		}
+		if desired == 0 && group.Status.Conditions[0].Reason != "ScaledToZero" {
+			t.Fatal("zero replicas should keep a dormant group")
+		}
+		for i, st := range group.Status.Replicas {
+			if st.LeaderPodUID != leader(i).UID {
+				t.Fatal("stale leader", st)
 			}
 		}
-	}
-	for i := 1; i < 4; i++ {
-		if err := rec.Client.Delete(ctx, leader(i)); err != nil {
-			t.Fatal(err)
+		version := group.ResourceVersion
+		_, err = rec.Reconcile(ctx, req)
+		must(t, err)
+		must(t, src.Reader.Get(ctx, req.NamespacedName, group))
+		if group.ResourceVersion != version {
+			t.Fatal("unchanged status was rewritten")
 		}
-	}
-	var active, retiring int
-	finalizer := enginegroup.Reconciler{Reader: rec.Reader, Client: rec.Client, Namespace: rec.Namespace, Observer: &flow{}}
-	for _, g := range syncGroups(t, rec, set) {
-		if g.DeletionTimestamp == nil {
-			active++
-			if g.Spec.GroupIndex.String() != "0" || g.Spec.Role != "decode" || g.Spec.Set.UID != "model" {
-				t.Fatalf("binding %+v", g.Spec)
-			}
-		} else if len(g.Finalizers) > 0 {
-			_, err := finalizer.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&g)})
-			must(t, err)
-			retiring++
-		}
-	}
-	if len(syncGroups(t, rec, set)) != 1 {
-		t.Fatal("scaled-in EngineGroups persisted")
-	}
-	if active != 1 || retiring != 3 {
-		t.Fatalf("active=%d retiring=%d", active, retiring)
 	}
 }
 
@@ -181,7 +195,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	groups := syncGroups(t, rec, set)
+	groups := discover(t, rec, set)
 	if len(groups) != 1 {
 		t.Fatal("one leader expected")
 	}
@@ -193,7 +207,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if err := rec.Client.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
 		t.Fatal(err)
 	}
-	before := groups[0].ResourceVersion
+	before := groups[0].UID
 	for _, test := range []struct {
 		mode, model string
 	}{
@@ -212,8 +226,15 @@ func TestAuthorityAndReplacement(t *testing.T) {
 			view.Target.Model != test.model || view.Target.Same(&topology.Target) {
 			t.Fatalf("owner update did not invalidate old recovery inputs: %v", err)
 		}
-		groups = syncGroups(t, rec, set)
-		if len(groups) != 1 || groups[0].ResourceVersion != before || groups[0].DeletionTimestamp != nil {
+		nextGroups := discover(t, rec, set)
+		if test.mode == "recover" {
+			if len(nextGroups) != 0 {
+				t.Fatal("invalid enrollment accepted")
+			}
+			continue
+		}
+		groups = nextGroups
+		if len(groups) != 1 || groups[0].UID != before || groups[0].DeletionTimestamp != nil {
 			t.Fatal("annotation change retired or rewrote the replica binding")
 		}
 	}
@@ -228,8 +249,8 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if _, err := rec.Inspect(ctx, &groups[0]); err == nil {
 		t.Fatal("name reuse authorized")
 	}
-	groups = syncGroups(t, rec, set)
-	if len(groups) != 1 || groups[0].DeletionTimestamp == nil {
+	groups = discover(t, rec, set)
+	if len(groups) != 1 || groups[0].UID != before || groups[0].State.LeaderPodUID != next.UID {
 		t.Fatal("replaced leader inherited a checkpoint")
 	}
 }
@@ -264,7 +285,7 @@ func TestSpoofedOwnership(t *testing.T) {
 			if err := rec.Client.Create(t.Context(), lead); err != nil {
 				t.Fatal(err)
 			}
-			if groups := syncGroups(t, rec, set); len(groups) != 0 {
+			if groups := discover(t, rec, set); len(groups) != 0 {
 				t.Fatal("forged binding accepted")
 			}
 		})
@@ -300,8 +321,8 @@ func TestStandaloneHashAndPrefill(t *testing.T) {
 			for _, obj := range []client.Object{deploy, replicas, pod} {
 				must(t, store.Create(ctx, obj))
 			}
-			groups := syncGroups(t, rec, set)
-			if len(groups) != 1 || groups[0].Spec.GroupIndex.String() != pod.Labels[d.GroupLabel] ||
+			groups := discover(t, rec, set)
+			if len(groups) != 1 || groups[0].State.GroupIndex.String() != pod.Labels[d.GroupLabel] ||
 				groups[0].Spec.Set != groups[0].Spec.LWS || groups[0].Spec.Role != role {
 				t.Fatal("wrong standalone hash group")
 			}
@@ -319,7 +340,7 @@ func TestNoParentWatchNeverUsesStandaloneBudget(t *testing.T) {
 	rec, _, set := setup(t)
 	rec.StandaloneOnly = true
 	must(t, rec.Client.Create(t.Context(), leader(0)))
-	if groups := syncGroups(t, rec, set); len(groups) != 0 {
+	if groups := discover(t, rec, set); len(groups) != 0 {
 		t.Fatal("unexpected fallback to standalone")
 	}
 }
