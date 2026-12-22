@@ -58,6 +58,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		if prior := status.Pending; prior != nil && prior.Kind == Drain {
 			status.DrainID = prior.ID
 		}
+		CancelClaim(status)
 		status.Pending = intent(Withdraw, id, cfg, now)
 		status.Pending.OfferID = status.RouteID
 	case Replace:
