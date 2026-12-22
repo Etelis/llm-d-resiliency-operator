@@ -96,9 +96,8 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 			return retry(err)
 		}
 		if action.Kind == r.Drain && group.State.Excluded != nil && !action.Issued {
-			// A release racing the first close must lose the same status CAS.
-			action.Issued = true
-			summarize(group, snapshot, true)
+			// Authorize the first close only after observing all siblings.
+			job.drainProof = snapshot
 			job.report(false, r.Drain)
 			return nil
 		}
