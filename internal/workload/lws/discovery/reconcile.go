@@ -102,7 +102,7 @@ func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineG
 		if !IsLeader(pod) {
 			continue
 		}
-		binding, err := src.identity(ctx, set, pod)
+		binding, _, err := src.identity(ctx, set, pod)
 		if err == nil {
 			inv.Leaders = append(inv.Leaders, binding)
 		} else if !errors.Is(err, ErrChanging) && !apierrors.IsNotFound(err) {

@@ -79,13 +79,13 @@ func Size(set *unstructured.Unstructured) int32 {
 	return int32(size)
 }
 
-func Stable(set *unstructured.Unstructured) bool {
+func stable(set *unstructured.Unstructured, sts *appsv1.StatefulSet, leader *corev1.Pod) bool {
 	wanted, found, err := unstructured.NestedInt64(set.Object, "spec", "replicas")
 	if !found || err != nil || wanted < 1 || set.GetDeletionTimestamp() != nil {
 		return false
 	}
 	for key, expected := range map[string]int64{
-		"replicas": wanted, "updatedReplicas": wanted,
+		"replicas":           wanted,
 		"observedGeneration": set.GetGeneration(),
 	} {
 		value, ok, err := unstructured.NestedInt64(set.Object, "status", key)
@@ -93,7 +93,19 @@ func Stable(set *unstructured.Unstructured) bool {
 			return false
 		}
 	}
-	return true
+	updated, ok, err := unstructured.NestedInt64(set.Object, "status", "updatedReplicas")
+	if err != nil || !ok || updated < 1 || updated > wanted {
+		return false
+	}
+	if updated == wanted {
+		return true
+	}
+	// A standalone LWS can wait for this replica to become Ready before
+	// updating the next one. Only the target StatefulSet revision may proceed.
+	return metav1.GetControllerOf(set) == nil && sts != nil && sts.Spec.Replicas != nil &&
+		int64(*sts.Spec.Replicas) == wanted && sts.Generation > 0 && sts.Status.ObservedGeneration == sts.Generation &&
+		sts.Status.UpdateRevision != "" && leader.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision &&
+		leader.Labels[RevisionLabel] == sts.Spec.Template.Labels[RevisionLabel]
 }
 
 func owns(child client.Object, kind, version string, owner api.Ref) bool {
@@ -115,30 +127,34 @@ func parent(ctx context.Context, reader client.Reader, obj, owner client.Object,
 	return nil
 }
 
-func CheckLeader(ctx context.Context, reader client.Reader, pod *corev1.Pod, set *unstructured.Unstructured) error {
+func leaderOwner(ctx context.Context, reader client.Reader, pod *corev1.Pod,
+	set *unstructured.Unstructured,
+) (*appsv1.StatefulSet, error) {
 	if !IsLeader(pod) || pod.Labels[SetLabel] != set.GetName() || set.GetDeletionTimestamp() != nil {
-		return ErrChanging
+		return nil, ErrChanging
 	}
 	var source client.Object
+	var sts *appsv1.StatefulSet
 	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "ReplicaSet" {
 		rs := &appsv1.ReplicaSet{}
 		if err := parent(ctx, reader, pod, rs, "ReplicaSet"); err != nil {
-			return err
+			return nil, err
 		}
 		source = &appsv1.Deployment{}
 		if err := parent(ctx, reader, rs, source, "Deployment"); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
-		source = &appsv1.StatefulSet{}
+		sts = &appsv1.StatefulSet{}
+		source = sts
 		if err := parent(ctx, reader, pod, source, "StatefulSet"); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !owns(source, SetGVK.Kind, SetVersion, Ref(set)) {
-		return ErrChanging
+		return nil, ErrChanging
 	}
-	return nil
+	return sts, nil
 }
 
 func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error) {
@@ -243,11 +259,11 @@ type Source struct {
 }
 
 type binding struct {
-	owner  metav1.OwnerReference
-	model  string
-	role   string
-	mode   string
-	stable bool
+	owner          metav1.OwnerReference
+	model          string
+	role           string
+	mode           string
+	parentObserved bool
 }
 
 func owner(obj *unstructured.Unstructured) metav1.OwnerReference {
@@ -276,7 +292,7 @@ func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) 
 		return binding{}, ErrChanging
 	}
 	obj := set
-	stable := Stable(set)
+	parentObserved := true
 	labels := set.GetLabels()
 	role := set.GetAnnotations()[RoleKey]
 	ref := metav1.GetControllerOf(set)
@@ -296,7 +312,7 @@ func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) 
 			return binding{}, ErrChanging
 		}
 		generation, found, err := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
-		stable = stable && err == nil && found && generation == obj.GetGeneration()
+		parentObserved = err == nil && found && generation == obj.GetGeneration()
 	} else if labels[ParentLabel] != "" || labels[RoleLabel] != "" || role == "" {
 		return binding{}, ErrUnmanaged
 	}
@@ -314,7 +330,7 @@ func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) 
 	if len(model) > 256 {
 		return binding{}, ErrChanging
 	}
-	return binding{owner: owner(obj), role: role, mode: mode, model: model, stable: stable}, nil
+	return binding{owner: owner(obj), role: role, mode: mode, model: model, parentObserved: parentObserved}, nil
 }
 
 func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrString, error) {
@@ -333,18 +349,21 @@ func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrStrin
 	return intstr.FromInt32(int32(ordinal)), nil
 }
 
-func (src *Source) identity(ctx context.Context, set *unstructured.Unstructured, pod *corev1.Pod) (api.ReplicaBinding, error) {
-	if err := CheckLeader(ctx, src.Reader, pod, set); err != nil {
-		return api.ReplicaBinding{}, err
+func (src *Source) identity(ctx context.Context, set *unstructured.Unstructured,
+	pod *corev1.Pod,
+) (api.ReplicaBinding, *appsv1.StatefulSet, error) {
+	sts, err := leaderOwner(ctx, src.Reader, pod, set)
+	if err != nil {
+		return api.ReplicaBinding{}, nil, err
 	}
 	index, err := indexOf(set, pod)
 	if err != nil || pod.UID == "" || Size(set) == 0 || pod.Namespace != src.Namespace {
-		return api.ReplicaBinding{}, ErrChanging
+		return api.ReplicaBinding{}, nil, ErrChanging
 	}
 	return api.ReplicaBinding{
 		LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
 		GroupIndex: index, GroupKey: pod.Labels[KeyLabel], Revision: pod.Labels[RevisionLabel], Size: Size(set),
-	}, nil
+	}, sts, nil
 }
 
 func closedTemplate(set *unstructured.Unstructured) bool {
@@ -397,7 +416,7 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 		return nil, ErrChanging
 	}
 	topology := &r.Topology{
-		Owner: scope.owner, Mode: scope.mode, Stable: scope.stable, Isolated: restart == "None", Gated: closedTemplate(set),
+		Owner: scope.owner, Mode: scope.mode, Isolated: restart == "None", Gated: closedTemplate(set),
 		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: scope.model, Recover: scope.mode == api.Recover},
 	}
 	for i := range pods.Items {
@@ -409,7 +428,7 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 			return nil, ErrChanging
 		}
 		if index == 0 {
-			actual, err := src.identity(ctx, set, pod)
+			actual, sts, err := src.identity(ctx, set, pod)
 			if err != nil {
 				return nil, err
 			}
@@ -417,6 +436,7 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 				pod.Annotations[Prefix+"group-restart-budget-exhausted"] != "" {
 				return nil, ErrChanging
 			}
+			topology.Stable = scope.parentObserved && stable(set, sts, pod)
 		} else if err := validWorker(ctx, src.Reader, pod, spec); err != nil {
 			return nil, err
 		}
