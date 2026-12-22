@@ -58,6 +58,7 @@ type flow struct {
 	inhibit     bool
 	standby     bool
 	starting    bool
+	gateOpen    bool
 	loseInitial bool
 	victim      int
 }
@@ -69,6 +70,9 @@ func newFlow(t *testing.T, configure ...func(*unstructured.Unstructured)) *flow 
 	ctx := t.Context()
 	must(t, store.Get(ctx, client.ObjectKeyFromObject(set), set))
 	must(t, unstructured.SetNestedField(set.Object, int64(4), "spec", "leaderWorkerTemplate", "size"))
+	must(t, unstructured.SetNestedField(set.Object, int64(1), "spec", "replicas"))
+	must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "replicas"))
+	must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
 	for _, edit := range configure {
 		edit(set)
 	}
@@ -166,6 +170,9 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 	stamp := pod.Annotations[d.GateID]
 	switch req.URL.Path {
 	case gate.StatusPath:
+		if run.gateOpen && index == run.victim {
+			stamp = "open/unexpected"
+		}
 		return 200, fmt.Sprintf(`{"bootID":"boot","podUID":%q,"route":%q,"inFlight":0}`, pod.UID, stamp)
 	case "/v1/completions":
 		if req.URL.Host == "router" {
@@ -1497,7 +1504,8 @@ func newRollingFlow(t *testing.T, standalone bool) *flow {
 			set.SetLabels(nil)
 			set.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.RoleKey: "decode", d.ModelKey: "model"})
 		}
-		must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
+		must(t, unstructured.SetNestedField(set.Object, int64(2), "spec", "replicas"))
+		must(t, unstructured.SetNestedField(set.Object, int64(2), "status", "replicas"))
 	})
 	run.instance = [4]string{}
 	ctx := t.Context()

@@ -57,11 +57,12 @@ func slots(samples []Sample) []api.Member {
 	return result
 }
 
-func replacing(status *api.ReplicaStatus, sample *Sample) bool {
-	lost, member := status.Excluded, sample.Member
+func replacing(lost *api.Member, sample *Sample) bool {
+	member := sample.Member
 	return lost != nil &&
 		member.Slot == lost.Slot && member.Pod.Name == lost.Pod.Name && member.Pod.UID != "" && member.Pod.UID != lost.Pod.UID &&
-		sample.State == Unknown && !sample.LayoutVerified && member.Instance == "" &&
+		member.ContainerID != lost.ContainerID && member.Instance == "" &&
+		sample.State == Unknown && !sample.LayoutVerified &&
 		sample.CommandID == "" && sample.CommandState == ""
 }
 
@@ -76,7 +77,7 @@ func (snap *Snapshot) valid(status *api.ReplicaStatus) bool {
 		if int(m.Slot) != i {
 			return false
 		}
-		if sample.State == Missing && status.Excluded != nil && status.Excluded.Slot == m.Slot || replacing(status, sample) {
+		if sample.State == Missing && status.Excluded != nil && status.Excluded.Slot == m.Slot || replacing(status.Excluded, sample) {
 			continue
 		}
 		if !sample.LayoutVerified || m.Pod.UID == "" || m.Pod.Name == "" || m.ContainerID == "" || seen[m.Pod.UID] ||
@@ -317,7 +318,7 @@ func reduced(status *api.ReplicaStatus, snap *Snapshot) Decision {
 	if sample.Member == *lost && sample.State == Terminal {
 		return Decision{Step: Replace}
 	}
-	if sample.State == Missing || replacing(status, sample) {
+	if sample.State == Missing || replacing(status.Excluded, sample) {
 		return Decision{Step: Wait, Reason: "ReplacingWorker"}
 	}
 	if sample.Member.Pod.UID == lost.Pod.UID || sample.Member.ContainerID == lost.ContainerID ||
@@ -442,8 +443,8 @@ func UnavailableMember(status *api.ReplicaStatus) *api.Member {
 	return &status.Admitted[a.Removing]
 }
 
-// A persisted drain binds the original terminal member. A replacement held
-// in standby cannot participate in the shrink or inherit that identity.
+// A persisted drain binds the original terminal member. An unstarted
+// replacement cannot join the shrink. Its gate still has to prove closure.
 func effective(status *api.ReplicaStatus, snap *Snapshot) *Snapshot {
 	member := UnavailableMember(status)
 	if snap == nil || member == nil || status.Excluded != nil {
@@ -453,12 +454,13 @@ func effective(status *api.ReplicaStatus, snap *Snapshot) *Snapshot {
 	if old.Slot < 1 || int(old.Slot) >= len(snap.Samples) {
 		return snap
 	}
-	current := snap.Samples[old.Slot]
-	if current.Member.Slot != old.Slot || current.State != Missing &&
-		(current.State != Standby || current.Member.Instance != "" || current.Member.Pod.UID == "" ||
-			current.Member.Pod.UID == old.Pod.UID || current.Member.ContainerID == "" ||
-			current.Member.ContainerID == old.ContainerID || current.CommandID != "" ||
-			current.CommandState != "" || !current.LayoutVerified) {
+	current := &snap.Samples[old.Slot]
+	m := current.Member
+	standby := current.State == Standby && current.LayoutVerified && m.Instance == "" &&
+		m.Pod.Name == old.Pod.Name && m.Pod.UID != "" && m.Pod.UID != old.Pod.UID &&
+		m.ContainerID != "" && m.ContainerID != old.ContainerID &&
+		current.CommandID == "" && current.CommandState == ""
+	if m.Slot != old.Slot || current.State != Missing && !standby && !replacing(member, current) {
 		return snap
 	}
 	view := *snap
