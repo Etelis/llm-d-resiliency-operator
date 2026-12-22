@@ -59,7 +59,7 @@ func slots(samples []Sample) []api.Member {
 
 func replacing(status *api.GroupStatus, sample *Sample) bool {
 	lost, member := status.Excluded, sample.Member
-	return lost != nil && status.Pending != nil && status.Pending.Kind == Replace &&
+	return lost != nil &&
 		member.Slot == lost.Slot && member.Pod.Name == lost.Pod.Name && member.Pod.UID != "" && member.Pod.UID != lost.Pod.UID &&
 		sample.State == Unknown && !sample.LayoutVerified && member.Instance == "" &&
 		sample.CommandID == "" && sample.CommandState == ""

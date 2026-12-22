@@ -96,10 +96,10 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		if err != nil {
 			return retry(cfg, err)
 		}
-		summarize(group, snapshot, true)
 		if action.Kind == r.Drain && group.Status.Excluded != nil && !action.Issued {
 			// A release racing the first close must lose the same status CAS.
 			action.Issued = true
+			summarize(group, snapshot, true)
 			if _, err := rec.save(ctx, group, before, false, r.Drain, cfg.ProgressInterval); err != nil {
 				return ctrl.Result{}, err
 			}

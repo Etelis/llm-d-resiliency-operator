@@ -18,12 +18,17 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
+// A planned drain preserves verified service until the first close is authorized.
+func servingRoute(status *api.GroupStatus) bool {
+	a := status.Pending
+	return status.RouteID != "" && (a == nil || a.Kind == r.Replace || a.Kind == r.Drain && status.Excluded != nil && !a.Issued)
+}
+
 func summarize(group *api.EngineGroup, snap *r.Snapshot, managed bool) {
 	status := &group.Status
 	status.Faulted, status.Unknown = nil, nil
 	full := len(snap.Samples) == int(group.Spec.Size)
-	verified := managed && status.RouteID != "" && len(status.Admitted) > 0 &&
-		(status.Pending == nil || status.Pending.Kind == r.Replace)
+	verified := managed && len(status.Admitted) > 0 && servingRoute(status)
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		switch sample.State {

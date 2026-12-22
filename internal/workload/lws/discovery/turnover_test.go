@@ -312,3 +312,63 @@ func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
 		})
 	}
 }
+
+func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"planned", "closing", "recreated", "unscheduled", "unsent", "issued"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newGrowth(t)
+				claim := run.until(r.Drain)
+				switch phase {
+				case "planned":
+					if !meta.IsStatusConditionTrue(claim.Status.Conditions, "Available") {
+						t.Fatal("reported an outage before the first gate write was authorized")
+					}
+				case "unsent", "issued":
+					run.until(r.ScaleUp)
+					if phase == "issued" {
+						run.until("CommandIssued")
+					}
+				default:
+					run.tick()
+				}
+				if phase == "recreated" || phase == "unscheduled" {
+					must(t, run.rec.Client.Delete(t.Context(), run.pods[3]))
+					run.addStandby("successor")
+				}
+				run.starting = true
+				if phase == "unscheduled" {
+					pod := run.pods[3]
+					pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+					must(t, run.rec.Client.Status().Update(t.Context(), pod))
+				}
+				if phase == "issued" {
+					time.Sleep(10 * time.Minute)
+					st := run.tick().Status
+					if st.Pending == nil || !st.Pending.Issued || st.GrowthClaim != api.GrowthAdmitted || st.RouteID != "" ||
+						len(run.calls) != 9 {
+						t.Fatal("ambiguous growth escaped the closed route")
+					}
+					return
+				}
+				why := "ServiceVerified"
+				if phase == "planned" {
+					why = "StandbyChanged"
+				}
+				served := run.until(why)
+				if !meta.IsStatusConditionTrue(served.Status.Conditions, "Available") || served.Status.GrowthClaim != "" ||
+					served.Status.Pending != nil || served.Status.RouteID == "" || len(run.calls) != 6 ||
+					(served.Status.RouteID == claim.Status.RouteID) != (phase == "planned") {
+					t.Fatal("did not recover the verified survivors")
+				}
+				if phase == "unscheduled" {
+					return
+				}
+				run.starting = false
+				run.until("AllMembersServing")
+			})
+		})
+	}
+}
