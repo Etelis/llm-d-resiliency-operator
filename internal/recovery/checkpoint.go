@@ -13,7 +13,10 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
 
-var ErrCheckpoint = errors.New("invalid recovery checkpoint")
+var (
+	ErrCheckpoint   = errors.New("invalid recovery checkpoint")
+	ErrOfferChanged = errors.New("recorded route no longer matches Pod")
+)
 
 func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) *api.Action {
 	timeout := cfg.ActionTimeout

@@ -4,6 +4,7 @@
 package recovery
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -134,10 +135,16 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	obs.Snapshot = snap
 	reason := terminalLoss(status, snap)
 	confirmedLoss := reason != "" && confirmed(&obs, cfg)
-	// Closing our exact offer only needs proof of the terminal losses.
 	// An unrelated peer may be unreachable. Repairs still need the full roster.
-	if confirmedLoss && canWithdraw(status) {
-		return Decision{Step: Withdraw, Reason: reason}
+	changed := departed(status, snap)
+	if (confirmedLoss || changed) && canWithdraw(status) {
+		return Decision{Step: Withdraw}
+	}
+	if status.Pending == nil && len(status.Admitted) > 0 && status.DrainID != "" && status.RouteID == "" {
+		if changed && reason == "" {
+			reason = "MemberChanged"
+		}
+		return hold(cmp.Or(reason, "RouteRevoked"))
 	}
 	if !snap.valid(status) {
 		return hold("UnprovenMembership")
@@ -168,12 +175,6 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	}
 	if status.Pending != nil {
 		return progress(status, &obs, cfg, now)
-	}
-	if status.DrainID != "" && status.RouteID == "" {
-		if reason != "" {
-			return hold(reason)
-		}
-		return hold("RouteRevoked")
 	}
 	if status.DrainID != "" || status.RouteID == "" {
 		return hold("IncompleteCheckpoint")
@@ -210,6 +211,31 @@ func canWithdraw(status *api.GroupStatus) bool {
 	action := status.Pending
 	return status.RouteID != "" && status.DrainID == "" &&
 		(action == nil || !action.Issued && action.ID != "" && (action.Kind == Drain || action.Kind == Replace))
+}
+
+// The live Pod lookup can disprove an old route. It cannot authorize a
+// resize. A worker already selected for removal may leave during its drain.
+func departed(status *api.GroupStatus, snap *Snapshot) bool {
+	if snap == nil || len(snap.Samples) != snap.Expected {
+		return false
+	}
+	lost := UnavailableMember(status)
+	for i := range status.Admitted {
+		m := &status.Admitted[i]
+		if m == lost || m.Slot < 0 || int(m.Slot) >= snap.Expected || m.Pod.UID == "" {
+			continue
+		}
+		s := &snap.Samples[m.Slot]
+		current := &s.Member
+		if current.Slot != m.Slot {
+			continue
+		}
+		if s.State == Missing || current.Pod.Name == m.Pod.Name && current.Pod.UID != "" &&
+			(current.Pod.UID != m.Pod.UID || current.ContainerID != "" && current.ContainerID != m.ContainerID) {
+			return true
+		}
+	}
+	return false
 }
 
 // The current membership cannot shrink past a lost leader or a second loss.
@@ -331,7 +357,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	case Drain:
 		if status.Excluded != nil {
 			next := reduced(status, obs.Snapshot)
-			if next.Step != Drain && next.Step != Wait {
+			if next.Step != Drain && next.Step != Wait || obs.Published && !obs.Snapshot.matches(action.Joining, Standby) {
 				return hold("StandbyChanged")
 			}
 		} else if _, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||

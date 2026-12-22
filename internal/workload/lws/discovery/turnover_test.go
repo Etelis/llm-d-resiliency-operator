@@ -15,6 +15,7 @@ import (
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
+	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
 func newGrowth(t *testing.T) *flow {
@@ -190,5 +191,34 @@ func TestCompetingClaimBeforeDrain(t *testing.T) {
 		if full.Status.GrowthClaim != "" || full.Status.RouteID == claim.Status.RouteID {
 			t.Fatal("growth left a claim or reused a route")
 		}
+	})
+}
+
+func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newGrowth(t)
+		drain := run.until(r.Drain)
+		ctx := t.Context()
+		pod := &corev1.Pod{}
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[3]), pod))
+		original := pod.Status.DeepCopy()
+		pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+		must(t, run.rec.Client.Status().Update(ctx, pod))
+		held := run.tick()
+		if why(held, "Blocked") != "StandbyChanged" || !meta.IsStatusConditionTrue(held.Status.Conditions, "Available") ||
+			held.Status.Pending == nil || held.Status.Pending.ID != drain.Status.Pending.ID || len(run.calls) != 6 {
+			t.Fatal("lost verified service before the drain started")
+		}
+		for _, member := range held.Status.Admitted {
+			peer := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[member.Slot]), peer))
+			if peer.Annotations[d.Ports] != "8200" {
+				t.Fatal("closed a healthy survivor without a standby")
+			}
+		}
+		pod.Status = *original
+		must(t, run.rec.Client.Status().Update(ctx, pod))
+		run.until("AllMembersServing")
 	})
 }

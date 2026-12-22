@@ -698,7 +698,7 @@ func TestRequireIsolatedRecoveryPolicy(t *testing.T) {
 
 func TestReplacementDuringDrain(t *testing.T) {
 	t.Parallel()
-	for _, timing := range []string{"before-close", "after-shrink"} {
+	for _, timing := range []string{"before-close", "after-shrink", "unscheduled", "assigned", "terminating"} {
 		t.Run(timing, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -707,26 +707,74 @@ func TestReplacementDuringDrain(t *testing.T) {
 				run.fail()
 				drain := run.until(r.Drain)
 				victim := run.pods[3]
-				must(t, run.rec.Client.Delete(t.Context(), victim))
-				replace := func() {
+				waitForGate := func() {
+					t.Helper()
+					calls := len(run.calls)
+					run.until("AwaitingDrain")
+					if len(run.calls) != calls {
+						t.Fatal("sent a command before gate proof")
+					}
+					for _, m := range drain.Status.Admitted {
+						pod := &corev1.Pod{}
+						must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[m.Slot]), pod))
+						if pod.Annotations[d.Ports] != "" {
+							t.Fatalf("slot %d still advertised", m.Slot)
+						}
+					}
+				}
+				if timing == "terminating" {
+					old := &corev1.Pod{}
+					key := client.ObjectKeyFromObject(victim)
+					must(t, run.rec.Reader.Get(t.Context(), key, old))
+					old.Finalizers = []string{"example.org/hold"}
+					must(t, run.rec.Client.Update(t.Context(), old))
+					must(t, run.rec.Client.Delete(t.Context(), old))
+					waitForGate()
+					must(t, run.rec.Reader.Get(t.Context(), key, old))
+					old.Finalizers = nil
+					must(t, run.rec.Client.Update(t.Context(), old))
+				} else {
+					must(t, run.rec.Client.Delete(t.Context(), victim))
+				}
+				replace := func() *corev1.Pod {
 					next := victim.DeepCopy()
 					next.UID = "early"
 					next.ResourceVersion = ""
 					next.Status.ContainerStatuses[0].ContainerID = "early-container"
+					if timing == "unscheduled" || timing == "assigned" {
+						next.Status = corev1.PodStatus{Phase: corev1.PodPending}
+					}
+					if timing == "assigned" {
+						next.Spec.NodeName = "node"
+					}
 					must(t, run.rec.Client.Create(t.Context(), next))
 					run.standby = true
 					run.instance[3] = ""
+					return next
 				}
-				if timing == "before-close" {
-					replace()
+				var early *corev1.Pod
+				if timing != "after-shrink" {
+					early = replace()
+				}
+				start := func() {
+					early.Status = *victim.Status.DeepCopy()
+					early.Status.ContainerStatuses[0].ContainerID = "early-container"
+					must(t, run.rec.Client.Status().Update(t.Context(), early))
+				}
+				if timing == "assigned" {
+					waitForGate()
+					start()
 				}
 				serving := run.until("ServiceVerified")
 				if len(serving.Status.Admitted) != 3 || serving.Status.Excluded == nil ||
 					serving.Status.Excluded.Pod.UID != drain.Status.Admitted[drain.Status.Pending.Removing].Pod.UID {
 					t.Fatal("lost original victim")
 				}
-				if timing == "after-shrink" {
+				switch timing {
+				case "after-shrink":
 					replace()
+				case "unscheduled":
+					start()
 				}
 				full := run.until("AllMembersServing")
 				if full.Status.Admitted[3].Pod.UID != "early" {
@@ -1192,5 +1240,153 @@ func TestConditionSummary(t *testing.T) {
 				t.Errorf("duplicate status field %s", field)
 			}
 		}
+	})
+}
+
+func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{
+		"missing", "pending", "running", "reduced", "restarted", "terminating", "stopped", "leader-stopped", "pair", "partial-drain",
+	} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				run := newFlow(t)
+				before := run.until("AllMembersServing")
+				if stage == "reduced" {
+					run.fail()
+					before = run.until("ReplacingWorker")
+				}
+				if stage == "partial-drain" {
+					run.fail()
+					before = run.until(r.Drain)
+					run.tick()
+				}
+				calls := len(run.calls)
+				pod := run.pods[2].DeepCopy()
+				switch stage {
+				case "terminating":
+					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+					pod.Finalizers = []string{"example.org/hold"}
+					must(t, run.rec.Client.Update(ctx, pod))
+					must(t, run.rec.Client.Delete(ctx, pod))
+				case "pair":
+					must(t, run.rec.Client.Delete(ctx, run.pods[1]))
+					must(t, run.rec.Client.Delete(ctx, pod))
+				case "stopped", "leader-stopped":
+					if stage == "leader-stopped" {
+						pod = run.pods[0].DeepCopy()
+					}
+					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+					pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+					must(t, run.rec.Client.Status().Update(ctx, pod))
+				case "restarted":
+					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+					pod.Status.ContainerStatuses[0].ContainerID = "restarted"
+					pod.Status.ContainerStatuses[0].RestartCount++
+					must(t, run.rec.Client.Status().Update(ctx, pod))
+				default:
+					must(t, run.rec.Client.Delete(ctx, pod))
+					if stage != "missing" && stage != "partial-drain" {
+						pod.ResourceVersion, pod.UID = "", "unexpected"
+						pod.Status.ContainerStatuses[0].ContainerID = "unexpected"
+						if stage == "pending" {
+							pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+						}
+						must(t, run.rec.Client.Create(ctx, pod))
+					}
+				}
+				run.setMode(before, api.Observe)
+				if held := run.tick(); held.Status.RouteID != before.Status.RouteID ||
+					held.Status.Pending != nil && held.Status.Pending.Kind == r.Withdraw {
+					t.Fatal("observation withdrew the route")
+				}
+				run.setMode(before, api.Recover)
+				closing := run.tick()
+				if a := closing.Status.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != before.Status.RouteID {
+					t.Fatalf("old route remains advertised: %s", why(closing, "Blocked"))
+				}
+				if stage == "partial-drain" && closing.Status.DrainID != before.Status.Pending.ID {
+					t.Fatal("lost the previous drain identity")
+				}
+				closed := run.until("RouteRevoked")
+				if why(run.tick(), "Blocked") != "MemberChanged" {
+					t.Fatal("lost the cause of the withdrawn route")
+				}
+				if closed.Status.RouteID != "" || closed.Status.GrowthClaim != "" || len(run.calls) != calls ||
+					closed.Status.LastCommandID != before.Status.LastCommandID || !slices.Equal(closed.Status.Admitted, before.Status.Admitted) {
+					t.Fatal("unproven loss authorized a resize")
+				}
+				for _, member := range before.Status.Admitted {
+					if member.Slot == 2 && (stage == "missing" || stage == "partial-drain") ||
+						stage == "pair" && (member.Slot == 1 || member.Slot == 2) {
+						continue
+					}
+					current := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[member.Slot]), current))
+					want := gate.Stamp(closed.UID, closed.Status.DrainID, member.Pod.UID, false)
+					if current.UID != member.Pod.UID {
+						want = ""
+					}
+					if current.Annotations[d.Ports] != "" || current.Annotations[d.GateID] != want {
+						t.Errorf("wrong gate at slot %d", member.Slot)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLeaderLossWhileWaitingForStandby(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		run.fail()
+		run.createReplacement("starting")
+		time.Sleep(4 * time.Minute)
+		held := run.until("ReplacementTimedOut")
+		if !meta.IsStatusConditionTrue(held.Status.Conditions, "Available") {
+			t.Fatal("lost the verified route while waiting")
+		}
+		run.state[0], run.since = "dead", time.Now()
+		run.until("RouteRevoked")
+		if reason := why(run.tick(), "Blocked"); reason != "LeaderLost" {
+			t.Fatalf("standby masked the terminal leader: %s", reason)
+		}
+	})
+}
+
+func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		before := run.until("AllMembersServing")
+		ctx := t.Context()
+		must(t, run.rec.Client.Delete(ctx, run.pods[3]))
+		run.until(r.Withdraw)
+		pod := &corev1.Pod{}
+		key := client.ObjectKeyFromObject(run.pods[2])
+		must(t, run.rec.Reader.Get(ctx, key, pod))
+		stamp := pod.Annotations[d.GateID]
+		pod.Annotations[d.GateID] = "foreign"
+		must(t, run.rec.Client.Update(ctx, pod))
+		held := run.tick()
+		if !meta.IsStatusConditionTrue(held.Status.Conditions, "Blocked") || why(held, "Blocked") != "RoutingChanged" ||
+			held.Status.Pending == nil || held.Status.Pending.OfferID != before.Status.RouteID {
+			t.Fatal("withdrawal conflict lost the recorded offer")
+		}
+		must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), pod))
+		if pod.Annotations[d.Ports] != "" {
+			t.Fatal("conflict left a matching offer advertised")
+		}
+		must(t, run.rec.Reader.Get(ctx, key, pod))
+		if pod.Annotations[d.GateID] != "foreign" || pod.Annotations[d.Ports] != "8200" {
+			t.Fatal("overwrote a different route")
+		}
+		pod.Annotations[d.GateID] = stamp
+		must(t, run.rec.Client.Update(ctx, pod))
+		run.until("RouteRevoked")
 	})
 }

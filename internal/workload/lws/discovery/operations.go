@@ -104,9 +104,13 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 		}
 		admitted := slices.ContainsFunc(members, func(member api.Member) bool { return matches(&member, ep) })
 		lost := r.UnavailableMember(status)
-		if !admitted && status.Excluded == nil && action.Kind == r.Drain && lost != nil && int(lost.Slot) == i &&
-			ep.Member.Pod.UID != lost.Pod.UID && (ep.Absent || ep.IP != "") && ep.Stamp == "" && ep.Ports == "" {
-			continue
+		if !admitted && status.Excluded == nil && action.Kind == r.Drain && lost != nil && int(lost.Slot) == i {
+			// Close the original Pod even while it terminates. A successor
+			// stays untouched. Gate proof is still required before shrinking.
+			if ep.Member.Pod.UID != lost.Pod.UID && (ep.Absent || ep.Member.Pod.UID != "") && ep.Stamp == "" && ep.Ports == "" {
+				continue
+			}
+			admitted = ep.Member.Pod == lost.Pod && ep.IP == ""
 		}
 		if !admitted && (status.Excluded == nil || int(status.Excluded.Slot) != i || ep.Ports != "") {
 			return false, ErrUnsafe
@@ -219,7 +223,7 @@ func (ops *Operations) Withdraw(ctx context.Context, group *api.EngineGroup) (bo
 		closed := previous != "" && stamp == gate.Stamp(group.UID, previous, pod.UID, false) && ports == ""
 		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.Spec.GroupKey ||
 			stamp != offered && !closed && (group.Status.RouteID != "" || ports != "" || stamp != "") {
-			blocked = ErrUnsafe
+			blocked = r.ErrOfferChanged
 			continue
 		}
 		ep := &r.Endpoint{Member: member, Ports: ports, ResourceVersion: pod.ResourceVersion}
