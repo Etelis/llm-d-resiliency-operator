@@ -23,15 +23,15 @@ class TestLauncher(unittest.TestCase):
         root = Path(directory.name)
         for name in ("engine", "launcher"):
             (root / name).write_text(name)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        # Avoid releasing a temporary port and racing the next bind.
+        sockets = patch("launcher.socket")
+        sockets.start()
+        self.addCleanup(sockets.stop)
         self.env = {
             "POD_UID": "worker",
             "POD_IP": "192.0.2.4",
             "LWS_WORKER_INDEX": "3",
             "LWS_GROUP_SIZE": "4",
-            "IRO_ENGINE_PORT": str(port),
             "IRO_STATE_DIR": directory.name,
             "IRO_ENGINE_KEY_FILE": str(root / "engine"),
             "IRO_LAUNCHER_KEY_FILE": str(root / "launcher"),
@@ -72,6 +72,15 @@ class TestLauncher(unittest.TestCase):
         self.assertIn("--data-parallel-external-lb", command)
         self.assertNotIn("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", self.spawn.call_args.kwargs["env"])
         self.assertNotIn("launcher", command)
+
+    def test_occupied_port_refuses_launch(self):
+        with socket.socket() as busy, patch("launcher.socket", socket):
+            busy.bind(("127.0.0.1", 0))
+            self.launcher.port = busy.getsockname()[1]
+            with self.assertRaises(OSError):
+                self.launcher.launch(self.request)
+        self.assertEqual(self.launcher.status()["state"], "standby")
+        self.spawn.assert_not_called()
 
     def test_failed_fork_is_not_standby(self):
         self.spawn.side_effect = OSError("no process")
