@@ -1447,3 +1447,40 @@ func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
 		}
 	})
 }
+
+func TestScalingPreservesVerifiedService(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		first := run.until("AllMembersServing")
+		set := d.Set()
+		ctx := t.Context()
+		must(t, run.rec.Client.Get(ctx, run.key, set))
+		must(t, unstructured.SetNestedField(set.Object, int64(3), "spec", "replicas"))
+		must(t, run.rec.Client.Update(ctx, set))
+		healthy := run.tick()
+		if healthy.State.RouteID != first.State.RouteID || healthy.Status.AvailableReplicas != 1 ||
+			!meta.IsStatusConditionTrue(healthy.Status.Conditions, "Available") ||
+			!meta.IsStatusConditionFalse(healthy.Status.Conditions, "FullCapacity") ||
+			!meta.IsStatusConditionFalse(healthy.State.Conditions, "Blocked") {
+			t.Fatalf("scale-up hid a verified route: %+v", healthy.Status.Conditions)
+		}
+		run.fail()
+		for range 6 {
+			group := run.tick()
+			if len(run.calls) != 0 || group.State.Pending != nil || group.State.RouteID != first.State.RouteID {
+				t.Fatal("started a repair before LWS status caught up")
+			}
+		}
+		if why(run.read(), "Blocked") != "WaitingForWorkload" {
+			t.Fatal("expected a hold for the unstable LWS")
+		}
+		for _, k := range []string{"replicas", "updatedReplicas"} {
+			must(t, unstructured.SetNestedField(set.Object, int64(3), "status", k))
+		}
+		must(t, run.rec.Client.Update(ctx, set))
+		if next := run.tick(); why(next, "Blocked") != r.Drain {
+			t.Fatal("discarded terminal observations while the LWS was scaling")
+		}
+	})
+}
