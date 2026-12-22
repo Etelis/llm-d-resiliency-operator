@@ -314,7 +314,9 @@ spec:
                     id:
                       type: string
                     issued:
-                      description: Issued is written before non-repeatable dispatch. An ambiguous send requires evidence.
+                      description: |-
+                        Issued precedes command dispatch or the first gate write for planned growth.
+                        Gate patches can be retried. An ambiguous command requires evidence.
                       type: boolean
                     joining:
                       description: Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.

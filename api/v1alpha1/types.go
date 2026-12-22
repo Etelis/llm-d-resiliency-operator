@@ -110,7 +110,8 @@ type Action struct {
 	// Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.
 	Joining      []Member `json:"joining,omitempty"`
 	Participants []int32  `json:"participants,omitempty"`
-	// Issued is written before non-repeatable dispatch. An ambiguous send requires evidence.
+	// Issued precedes command dispatch or the first gate write for planned growth.
+	// Gate patches can be retried. An ambiguous command requires evidence.
 	Issued    bool    `json:"issued,omitempty"`
 	Completed []int32 `json:"completed,omitempty"`
 }

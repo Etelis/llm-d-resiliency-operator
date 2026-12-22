@@ -4,13 +4,16 @@
 package discovery_test
 
 import (
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -207,7 +210,8 @@ func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
 		must(t, run.rec.Client.Status().Update(ctx, pod))
 		held := run.tick()
 		if why(held, "Blocked") != "StandbyChanged" || !meta.IsStatusConditionTrue(held.Status.Conditions, "Available") ||
-			held.Status.Pending == nil || held.Status.Pending.ID != drain.Status.Pending.ID || len(run.calls) != 6 {
+			held.Status.Pending != nil || held.Status.GrowthClaim != "" ||
+			held.Status.RouteID != drain.Status.RouteID || len(run.calls) != 6 {
 			t.Fatal("lost verified service before the drain started")
 		}
 		for _, member := range held.Status.Admitted {
@@ -218,7 +222,93 @@ func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
 			}
 		}
 		pod.Status = *original
+		pod.Status.ContainerStatuses[0].ContainerID = "replacement-container"
+		pod.Status.ContainerStatuses[0].RestartCount++
 		must(t, run.rec.Client.Status().Update(ctx, pod))
+		growing := run.until(r.Drain)
+		if growing.Status.Pending.ID == drain.Status.Pending.ID ||
+			growing.Status.Pending.Joining[0].ContainerID != "replacement-container" {
+			t.Fatal("reused an abandoned drain")
+		}
 		run.until("AllMembersServing")
 	})
+}
+
+func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
+	t.Parallel()
+	for _, timing := range []string{"before", "release", "after", "partial"} {
+		t.Run(timing, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newGrowth(t)
+				drain := run.until(r.Drain)
+				ctx := t.Context()
+				switch timing {
+				case "partial":
+					first := run.tick()
+					leader := &corev1.Pod{}
+					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), leader))
+					if !first.Status.Pending.Issued || meta.IsStatusConditionTrue(first.Status.Conditions, "Available") ||
+						leader.Annotations[d.Ports] != "" {
+						t.Fatal("first gate write lacked durable authority")
+					}
+					time.Sleep(2 * time.Minute)
+					renewed := run.tick().Status.Pending
+					if !renewed.Issued || renewed.ID != first.Status.Pending.ID || !renewed.Deadline.After(first.Status.Pending.Deadline.Time) {
+						t.Fatal("renewal forgot a possible gate write")
+					}
+				default:
+					store := run.rec.Client
+					run.interceptStatus(timing, func() {
+						// A new leader sees the replacement before this writer commits.
+						run.rec.Client = store
+						must(t, store.Delete(t.Context(), run.pods[3]))
+						run.addStandby("different")
+						if released := run.tick(); released.Status.GrowthClaim != "" || released.Status.Pending != nil {
+							t.Fatal("competing release did not commit")
+						}
+					})
+					time.Sleep(time.Second)
+					_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
+					if timing == "release" && !apierrors.IsConflict(err) || timing != "release" && !errors.Is(err, errInterrupted) {
+						t.Fatalf("missed status write boundary: %v", err)
+					}
+					run.rec.Client = store
+					first := &corev1.Pod{}
+					must(t, store.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), first))
+					if first.Annotations[d.Ports] != "8200" {
+						t.Fatal("patched before confirming the write")
+					}
+				}
+				if timing != "release" {
+					must(t, run.rec.Client.Delete(ctx, run.pods[3]))
+					run.addStandby("different")
+				}
+				after := &api.EngineGroup{}
+				if timing == "release" {
+					must(t, run.rec.Reader.Get(ctx, run.key, after))
+				} else {
+					after = run.tick()
+				}
+				if timing == "before" || timing == "release" {
+					if after.Status.GrowthClaim != "" || after.Status.Pending != nil || after.Status.RouteID != drain.Status.RouteID ||
+						!meta.IsStatusConditionTrue(after.Status.Conditions, "Available") {
+						t.Fatal("unused claim blocked other growth")
+					}
+				} else {
+					if after.Status.GrowthClaim != api.GrowthAdmitted || after.Status.Pending == nil {
+						t.Fatal("released while a gate write could land")
+					}
+					restored := run.until("ServiceVerified")
+					if restored.Status.RouteID == drain.Status.RouteID || restored.Status.GrowthClaim != "" || len(run.calls) != 6 {
+						t.Fatal("abandoned drain was not fenced")
+					}
+				}
+				full := run.until("AllMembersServing")
+				if full.Status.Admitted[3].Pod.UID != "different" || len(run.calls) != 10 {
+					t.Fatal("stale standby or repeated command")
+				}
+			})
+		})
+	}
 }

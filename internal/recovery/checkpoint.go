@@ -46,7 +46,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.Admitted = slices.Clone(decision.Target)
 		status.Pending = intent(Verify, id, cfg, now)
 	case StopRepair:
-		if !canStop(status) {
+		if !canStop(status) && !unusedGrowth(status, &obs) {
 			return ErrCheckpoint
 		}
 		status.Pending = nil
@@ -193,7 +193,7 @@ func Retract(status *api.GroupStatus, id string, now time.Time) {
 }
 
 func renewable(action *api.Action) bool {
-	if action.Issued {
+	if action.Issued && action.Kind != Drain {
 		return false
 	}
 	switch action.Kind {

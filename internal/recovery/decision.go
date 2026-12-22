@@ -146,6 +146,9 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 		}
 		return hold(cmp.Or(reason, "RouteRevoked"))
 	}
+	if unusedGrowth(status, &obs) {
+		return Decision{Step: StopRepair, Reason: "StandbyChanged"}
+	}
 	if !snap.valid(status) {
 		return hold("UnprovenMembership")
 	}
@@ -207,10 +210,21 @@ func canStop(status *api.GroupStatus) bool {
 		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp || a.Kind == Verify))
 }
 
+// An issued drain can have a delayed gate patch even while every Pod
+// still advertises the old route. Finish that drain before releasing it.
+func unusedGrowth(status *api.GroupStatus, obs *Observation) bool {
+	a := status.Pending
+	snap := obs.Snapshot
+	return a != nil && a.Kind == Drain && !a.Issued && a.ID != "" && len(a.Joining) == 1 &&
+		status.GrowthClaim == api.GrowthAdmitted && status.Excluded != nil && status.RouteID != "" && status.DrainID == "" &&
+		obs.Published && snap != nil && snap.Expected == len(snap.Samples) &&
+		snap.matches(status.Admitted, Serving) && !snap.matches(a.Joining, Standby)
+}
+
 func canWithdraw(status *api.GroupStatus) bool {
 	action := status.Pending
 	return status.RouteID != "" && status.DrainID == "" &&
-		(action == nil || !action.Issued && action.ID != "" && (action.Kind == Drain || action.Kind == Replace))
+		(action == nil || action.ID != "" && (action.Kind == Drain || !action.Issued && action.Kind == Replace))
 }
 
 // The live Pod lookup can disprove an old route. It cannot authorize a
@@ -357,7 +371,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 	case Drain:
 		if status.Excluded != nil {
 			next := reduced(status, obs.Snapshot)
-			if next.Step != Drain && next.Step != Wait || obs.Published && !obs.Snapshot.matches(action.Joining, Standby) {
+			if next.Step != Drain && next.Step != Wait {
 				return hold("StandbyChanged")
 			}
 		} else if _, lost, reason := split(obs.Snapshot, status.Admitted); reason != "" ||
