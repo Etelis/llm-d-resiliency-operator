@@ -1,7 +1,7 @@
 // Copyright 2026 The llm-d Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package v1alpha1 defines the namespace operator's recovery checkpoint.
+// Package v1alpha1 binds a namespace operator's recovery state to each LWS.
 // +kubebuilder:object:generate=true
 // +groupName=iro.llm-d.ai
 package v1alpha1
@@ -35,13 +35,12 @@ const (
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Set",type=string,priority=1,JSONPath=`.spec.setRef.name`
 // +kubebuilder:printcolumn:name="Role",type=string,priority=1,JSONPath=`.spec.role`
-// +kubebuilder:printcolumn:name="LWS",type=string,JSONPath=`.spec.lwsRef.name`
-// +kubebuilder:printcolumn:name="Index",type=string,JSONPath=`.spec.groupIndex`
+// +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.status.observedReplicas`
+// +kubebuilder:printcolumn:name="Serving",type=integer,JSONPath=`.status.availableReplicas`
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.mode`
 // +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
 // +kubebuilder:printcolumn:name="FullCapacity",type=string,JSONPath=`.status.conditions[?(@.type=="FullCapacity")].status`
 // +kubebuilder:printcolumn:name="Blocked",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].status`
-// +kubebuilder:printcolumn:name="Action",type=string,JSONPath=`.status.pendingAction.kind`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].reason`
 type EngineGroup struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -65,11 +64,31 @@ type Ref struct {
 	UID types.UID `json:"uid"`
 }
 
-// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Replica binding is immutable"
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="LWS binding is immutable"
 type GroupSpec struct {
 	// Set is the owning DisaggregatedSet, or the LWS itself for standalone deployments.
 	Set Ref `json:"setRef"`
 	LWS Ref `json:"lwsRef"`
+	// +kubebuilder:validation:MinLength=1
+	Role string `json:"role"`
+}
+
+type GroupStatus struct {
+	// Mode follows enrollment on the live owner and role.
+	// +kubebuilder:validation:Enum=Observe;Recover
+	Mode              string `json:"mode,omitempty"`
+	ObservedReplicas  int32  `json:"observedReplicas"`
+	AvailableReplicas int32  `json:"availableReplicas"`
+	// The same ordinal can be reused. A new leader never inherits its predecessor's action.
+	// +listType=map
+	// +listMapKey=leaderPodUID
+	Replicas []ReplicaStatus `json:"replicas,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+type ReplicaBinding struct {
 	// Ordinal LWS groups use an integer. Hash groups use their group key.
 	GroupIndex intstr.IntOrString `json:"groupIndex"`
 	// +kubebuilder:validation:MinLength=1
@@ -84,8 +103,6 @@ type GroupSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=256
 	Size int32 `json:"size"`
-	// +kubebuilder:validation:MinLength=1
-	Role string `json:"role"`
 }
 
 type Member struct {
@@ -116,14 +133,13 @@ type Action struct {
 	Completed []int32 `json:"completed,omitempty"`
 }
 
-type GroupStatus struct {
-	// Mode reflects enrollment on the live owner and role.
-	// +kubebuilder:validation:Enum=Observe;Recover
-	Mode     string   `json:"mode,omitempty"`
-	Faulted  []int32  `json:"faulted,omitempty"`
-	Unknown  []int32  `json:"unknown,omitempty"`
-	Admitted []Member `json:"admitted,omitempty"`
-	Excluded *Member  `json:"excluded,omitempty"`
+// ReplicaStatus is the independent recovery checkpoint for one LWS leader and its workers.
+type ReplicaStatus struct {
+	ReplicaBinding `json:",inline"`
+	Faulted        []int32  `json:"faulted,omitempty"`
+	Unknown        []int32  `json:"unknown,omitempty"`
+	Admitted       []Member `json:"admitted,omitempty"`
+	Excluded       *Member  `json:"excluded,omitempty"`
 	// GrowthClaim counts planned disruptions only. A pending claim never closes gates.
 	// +kubebuilder:validation:Enum=Pending;Admitted
 	GrowthClaim   string  `json:"growthClaim,omitempty"`

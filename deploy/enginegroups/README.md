@@ -2,7 +2,7 @@
 
 This draft runs one IRO Deployment per namespace. Its elected manager watches every enrolled
 DisaggregatedSet and standalone LeaderWorkerSet (LWS) there. It creates one namespaced
-[EngineGroup](crds/iro.llm-d.ai_enginegroups.yaml) for each observed LWS replica.
+[EngineGroup](crds/iro.llm-d.ai_enginegroups.yaml) for each enrolled LWS. The LWS owns the object and gives it its name.
 
 ## Choose a profile
 
@@ -44,14 +44,29 @@ metadata:
     iro.llm-d.ai/model: deepseek
 ```
 
-The observer polls `/v1/fault_tolerance/status` and `/health`. A changed sample enqueues the group key.
-Only the reconciler updates status. A missing FT endpoint leaves engine health unknown.
+One controller reconciles the LWS namespace and name. It watches the LWS, its EngineGroup,
+member Pods, the optional parent and `iro-config`. Pod readiness changes come from the kubelet.
+The reconciler also reads `/v1/fault_tolerance/status` and `/health` because a running Pod can
+change engine state without a Kubernetes update. `RequeueAfter` schedules the next check.
+An unavailable endpoint leaves the engine state unknown. Events report transitions for operators.
+
 The base assumes unauthenticated observation. For keyed engines, mount a Secret and set `--vllm-api-key-file`.
 Keep the engine container name `engine` or set `--recovery-container`.
 
-Manual and automatic scaling stay with the workload controllers. With two leaders, four leaders, then one
-leader, the settled EngineGroup count follows 2, 4, 1. IRO never changes the desired replicas or group size.
-A replacement leader UID creates a new group. A replacement worker rejoins the existing group.
+Manual and automatic scaling stay with the workload controllers. For example, these are the
+settled counts for one enrolled LWS with four Pods per replica.
+
+| LWS replicas | Pods | EngineGroups | Entries in `status.replicas` |
+| --- | --- | --- | --- |
+| 2 | 8 | 1 | 2 |
+| 4 | 16 | 1 | 4 |
+| 1 | 4 | 1 | 1 |
+| 0 | 0 | 1 | 0 |
+
+IRO never changes the desired replicas or group size. A replacement leader gets a fresh entry.
+A replacement worker rejoins its existing entry. Retirement retains a disputed command until
+its original participants are gone. Deleting the LWS retires its EngineGroup.
+
 Removing enrollment suspends an active checkpoint. Set `Observe` to pause recovery while retaining visibility.
 A live manager keeps authenticated reads only for matching, previously admitted gated decode ranks.
 Other observation targets get unauthenticated probes. An inaccessible rank reports unknown.
@@ -60,11 +75,17 @@ Re-enable `Recover` on the same owner to continue from the checkpoint. Keep the 
 
 ### Read the group
 
-`kubectl get eg` displays the conditions and current action. `Available=True` with `FullCapacity=False`
-means verified service on fewer ranks. `Blocked=True` means the operator cannot safely advance.
-The reason on `Blocked` describes the hold or the current progress when unblocked. The reason on
-`Available` summarizes engine health. In observation mode the manager makes no routing guarantee,
-so both capacity and availability are unknown. Each condition carries its observed generation.
+`kubectl get eg` shows observed and serving replica counts. At the LWS level,
+`Available=True` means at least one replica provides verified service. `FullCapacity=True`
+requires all desired replicas to serve at full size. `Blocked=True` flags a hold on any replica.
+In observation mode IRO makes no routing guarantee. Each condition carries its observed generation.
+
+Read `status.replicas[]` for individual conditions, the admitted members, a pending action
+and any growth claim. A healthy replica can keep serving while its sibling is blocked.
+
+```sh
+kubectl -n serving get eg decode -o jsonpath='{range .status.replicas[*]}{.leaderPodName}{"\t"}{.pendingAction.kind}{"\t"}{.conditions[?(@.type=="Blocked")].reason}{"\n"}{end}'
+```
 
 ### Live recovery prerequisites
 
@@ -114,18 +135,23 @@ kubectl -n serving get enginegroups -o yaml
 kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
 ```
 
-The immutable spec binds the parent and LWS UIDs, group index and key, revision, leader, role and size.
+The immutable spec binds the parent and LWS names and UIDs plus the role.
+Each replica entry is keyed by leader Pod UID and records the leader name, group index and key,
+template revision and size. An ordinal alone cannot identify a replaced leader.
 The controller reads enrollment and the probe model name from the live owner before acting.
 The model annotation selects the inference probe target. Changing it does not reload model weights.
 An invalid mode suspends recovery and preserves the binding. Status reports the mode observed for each role.
-Status records one admitted roster, any exclusion, and one pending action with its identity and deadline.
+Each entry records its own admitted roster, any exclusion, and at most one pending action with an ID and deadline.
+The elected reconciler inspects replicas with bounded concurrency and writes their changes together
+through the status subresource. A resource version conflict discards the planned dispatches.
+Only the writer that records an issued command may send it after a fresh engine and membership check.
 A shrink references its worker slot. Growth pins the new standby identity. A fresh manager must confirm
 an uncommitted terminal loss again. IRO persists intent before changing routes, launching, issuing FT
 commands or deleting a worker. Failed replicas can shrink immediately while another replica grows.
 
 The `maxConcurrentGrowthPerSet` setting limits planned drains per set UID. Each candidate keeps serving
 at reduced capacity and writes `growthClaim: Pending`. It then reads a consistent, uncached list of
-EngineGroups in the namespace. Every claim counts, including pending and terminating groups. If the limit
+EngineGroups in the namespace. All claims count, including those on retiring replicas. If the limit
 is exceeded, the candidate clears only its own pending claim and retries. Otherwise it records
 `growthClaim: Admitted` and the drain together, conditional on the resource version it read.
 The last candidate must see all earlier outstanding claims. This also protects against a late write
@@ -142,7 +168,7 @@ from an old manager. A lower limit applies to new admissions. A manager Lease el
 | Grow | A new standby appears. IRO claims a growth slot and drains again. Survivors accept one scale-up ID before launch |
 | Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
 
-Each drain interrupts new admissions to that group. The group serves at reduced capacity while LWS replaces
+Each drain interrupts new admissions to the affected replica. It serves at reduced capacity while LWS replaces
 the worker. Before the first planned gate write, IRO sets `pendingAction.issued`. Until that write
 is authorized, a changed standby releases the unused claim and the reduced route stays available.
 Once authorized, a delayed gate patch can still arrive. IRO completes the drain and verifies service
@@ -158,10 +184,10 @@ IRO withdraws only its own recorded route. The new Pod stays untouched. This evi
 no shrink or restart. A conflicting route stamp reports `RoutingChanged` until resolved.
 
 After confirmed leader loss or a second terminal loss, IRO withdraws the admitted route and blocks the
-group for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
+replica for reconstruction. The withdrawal records the exact offer and closes its gates, including ones
 partway through a drain. An unreachable peer cannot veto a close when the exact terminal members
 are independently confirmed. A closed route alone cannot authorize a resize. Changed identities and unproven
-command outcomes block automatic repair. Check `status.pendingAction` and the `Blocked` condition's
+command outcomes block automatic repair. Check `status.replicas[].pendingAction` and the replica's `Blocked`
 reason before intervening. A second confirmed loss before resize or during verification releases any growth claim
 and keeps the group closed. If the resize receipts are complete but peers have yet to recover,
 the reason is `AwaitingHealthyMembers`. After the deadline it becomes `UnhealthyAfterResize` and
@@ -170,7 +196,7 @@ An issued resize with an unknown outcome retains its checkpoint and any growth c
 or the original participants have been removed.
 
 Use a fresh installation for this draft. Quiesce older draft managers and groups before replacing the
-CRD and policy together. The earlier repair Lease and status schema are incompatible with this version.
+CRD and policy together. The API requires one LWS owner per object. It has no conversion for existing per-replica objects.
 
 Edit [iro-config](base/config.yaml) to tune timeouts and the per-set limit. IRO watches the ConfigMap.
 The controller rechecks live settings before acting. Existing actions keep their IDs and deadlines.

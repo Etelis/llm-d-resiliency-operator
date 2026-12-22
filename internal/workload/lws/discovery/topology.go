@@ -6,9 +6,7 @@ package discovery
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -67,11 +65,6 @@ func Sets() *unstructured.UnstructuredList {
 }
 
 func Ref(obj client.Object) api.Ref { return api.Ref{Name: obj.GetName(), UID: obj.GetUID()} }
-
-func Name(set, leader api.Ref) string {
-	key := sha256.Sum256([]byte(string(set.UID) + "/" + string(leader.UID)))
-	return fmt.Sprintf("eg-%x", key[:16])
-}
 
 func IsLeader(p *corev1.Pod) bool {
 	return p.Labels[SetLabel] != "" && p.Labels[KeyLabel] != "" && p.Labels[RevisionLabel] != "" &&
@@ -173,8 +166,8 @@ func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error
 
 // A missing engine address alone cannot disprove an admitted identity.
 // Keep the Pod and its actual route metadata for the withdrawal checks.
-func offline(group *api.EngineGroup, pod *corev1.Pod, slot int32, container string) (r.Endpoint, error) {
-	status := &group.Status
+func offline(group *r.Replica, pod *corev1.Pod, slot int32, container string) (r.Endpoint, error) {
+	status := &group.State
 	old := recorded(status, slot)
 	if old == nil || pod.Name != old.Pod.Name || pod.Spec.HostNetwork {
 		return r.Endpoint{}, ErrChanging
@@ -211,7 +204,7 @@ func offline(group *api.EngineGroup, pod *corev1.Pod, slot int32, container stri
 	return r.Endpoint{}, ErrChanging
 }
 
-func recorded(status *api.GroupStatus, slot int32) *api.Member {
+func recorded(status *api.ReplicaStatus, slot int32) *api.Member {
 	if m := status.Excluded; m != nil && m.Slot == slot {
 		return m
 	}
@@ -223,7 +216,7 @@ func recorded(status *api.GroupStatus, slot int32) *api.Member {
 	return nil
 }
 
-func validWorker(ctx context.Context, reader client.Reader, pod *corev1.Pod, spec *api.GroupSpec) error {
+func validWorker(ctx context.Context, reader client.Reader, pod *corev1.Pod, spec *api.ReplicaBinding) error {
 	sts := &appsv1.StatefulSet{}
 	if err := parent(ctx, reader, pod, sts, "StatefulSet"); err != nil {
 		return err
@@ -242,6 +235,7 @@ func Parent() *unstructured.Unstructured {
 }
 
 type Source struct {
+	Client         client.Client
 	Reader         client.Reader
 	Namespace      string
 	Container      string
@@ -339,18 +333,17 @@ func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrStrin
 	return intstr.FromInt32(int32(ordinal)), nil
 }
 
-func (src *Source) spec(ctx context.Context, set *unstructured.Unstructured, pod *corev1.Pod, b *binding) (api.GroupSpec, error) {
+func (src *Source) identity(ctx context.Context, set *unstructured.Unstructured, pod *corev1.Pod) (api.ReplicaBinding, error) {
 	if err := CheckLeader(ctx, src.Reader, pod, set); err != nil {
-		return api.GroupSpec{}, err
+		return api.ReplicaBinding{}, err
 	}
 	index, err := indexOf(set, pod)
 	if err != nil || pod.UID == "" || Size(set) == 0 || pod.Namespace != src.Namespace {
-		return api.GroupSpec{}, ErrChanging
+		return api.ReplicaBinding{}, ErrChanging
 	}
-	return api.GroupSpec{
-		Set: api.Ref{Name: b.owner.Name, UID: b.owner.UID}, LWS: Ref(set), LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
+	return api.ReplicaBinding{
+		LeaderPodName: pod.Name, LeaderPodUID: pod.UID,
 		GroupIndex: index, GroupKey: pod.Labels[KeyLabel], Revision: pod.Labels[RevisionLabel], Size: Size(set),
-		Role: b.role,
 	}, nil
 }
 
@@ -372,22 +365,22 @@ func closedTemplate(set *unstructured.Unstructured) bool {
 	return true
 }
 
-func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topology, error) {
-	spec := &group.Spec
+func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, error) {
+	spec := &group.State.ReplicaBinding
 	if group.Namespace != src.Namespace || group.UID == "" || group.DeletionTimestamp != nil || spec.Size < 1 || spec.Size > 256 ||
-		!owns(group, SetGVK.Kind, SetVersion, spec.LWS) ||
-		group.Name != Name(spec.LWS, api.Ref{UID: spec.LeaderPodUID}) || !slices.Contains(group.Finalizers, api.Finalizer) {
+		!owns(group, SetGVK.Kind, SetVersion, group.Spec.LWS) ||
+		group.Name != group.Spec.LWS.Name || !slices.Contains(group.Finalizers, api.Finalizer) {
 		return nil, ErrChanging
 	}
 	set := Set()
-	if err := src.Reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: spec.LWS.Name}, set); err != nil {
+	if err := src.Reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: group.Spec.LWS.Name}, set); err != nil {
 		return nil, err
 	}
 	scope, err := src.resolve(ctx, set)
 	if err != nil {
 		return nil, err
 	}
-	if Ref(set) != spec.LWS || Size(set) != spec.Size {
+	if scope.spec(set) != group.Spec || Size(set) != spec.Size {
 		return nil, ErrChanging
 	}
 	restart, _, err := unstructured.NestedString(set.Object, "spec", "leaderWorkerTemplate", "restartPolicy")
@@ -396,7 +389,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 	}
 	pods := &corev1.PodList{}
 	if err := src.Reader.List(ctx, pods, client.InNamespace(group.Namespace), client.MatchingLabels{
-		SetLabel: spec.LWS.Name, KeyLabel: spec.GroupKey,
+		SetLabel: group.Spec.LWS.Name, KeyLabel: spec.GroupKey,
 	}); err != nil {
 		return nil, err
 	}
@@ -416,7 +409,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 			return nil, ErrChanging
 		}
 		if index == 0 {
-			actual, err := src.spec(ctx, set, pod, &scope)
+			actual, err := src.identity(ctx, set, pod)
 			if err != nil {
 				return nil, err
 			}
@@ -437,7 +430,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		}
 		_, has := pod.Annotations[Ports]
 		topology.Gated = topology.Gated && has && pod.Labels[RuntimeLabel] == "gated"
-		if len(group.Status.Admitted) == 0 && group.Status.Pending == nil && (ep.Ports != "" || ep.Stamp != "") {
+		if len(group.State.Admitted) == 0 && group.State.Pending == nil && (ep.Ports != "" || ep.Stamp != "") {
 			topology.Gated = false
 		}
 		topology.Target.Endpoints[index] = ep
@@ -447,7 +440,7 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		if ep.Member.Pod.UID != "" {
 			continue
 		}
-		missing := recorded(&group.Status, i)
+		missing := recorded(&group.State, i)
 		if i == 0 || missing == nil || missing.Pod.Name == "" || missing.Pod.UID == "" {
 			return nil, ErrChanging
 		}
@@ -462,10 +455,10 @@ func (src *Source) Inspect(ctx context.Context, group *api.EngineGroup) (*r.Topo
 		ep.Member.Slot = missing.Slot
 		ep.Absent = true
 	}
-	managed := topology.Gated && topology.Isolated && spec.Role == "decode"
+	managed := topology.Gated && topology.Isolated && group.Spec.Role == "decode"
 	topology.Target.Recover = topology.Target.Recover && managed
 	if managed && scope.mode == api.Observe {
-		for _, member := range group.Status.Admitted {
+		for _, member := range group.State.Admitted {
 			if member.Slot >= 0 && member.Slot < spec.Size && matches(&member, &topology.Target.Endpoints[member.Slot]) {
 				topology.Target.Endpoints[member.Slot].ReadInstance = member.Instance
 			}

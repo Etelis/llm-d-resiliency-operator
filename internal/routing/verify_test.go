@@ -39,12 +39,14 @@ func verifier(t *testing.T, server trip) *routing.Verifier {
 	return v
 }
 
-func fixture() (*api.EngineGroup, *r.Target) {
+func fixture() (*r.Replica, *r.Target) {
 	member := api.Member{Slot: 0, Pod: api.Ref{UID: "leader", Name: "leader"}}
 	lost := api.Member{Slot: 1, Pod: api.Ref{UID: "old", Name: "old"}}
-	group := &api.EngineGroup{
-		ObjectMeta: metav1.ObjectMeta{UID: "group"}, Spec: api.GroupSpec{Size: 2},
-		Status: api.GroupStatus{Admitted: []api.Member{member}, Excluded: &lost},
+	group := &r.Replica{
+		EngineGroup: &api.EngineGroup{
+			ObjectMeta: metav1.ObjectMeta{UID: "group"},
+		},
+		State: api.ReplicaStatus{ReplicaBinding: api.ReplicaBinding{Size: 2}, Admitted: []api.Member{member}, Excluded: &lost},
 	}
 	target := &r.Target{Model: "m", Endpoints: []r.Endpoint{
 		{Member: member, IP: "192.0.2.1", Stamp: gate.Stamp("group", "close", "leader", false)},

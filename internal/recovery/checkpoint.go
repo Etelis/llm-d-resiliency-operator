@@ -31,7 +31,7 @@ func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) 
 
 // Stage records a decision. A command can only be sent by the reconcile
 // that successfully changes its intent from unissued to issued.
-func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Config, id string, now time.Time) error {
+func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *Config, id string, now time.Time) error {
 	switch decision.Step {
 	case Reserve:
 		if status.Pending != nil || status.GrowthClaim != "" || status.Excluded == nil || status.RouteID == "" {
@@ -52,7 +52,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 		status.Pending = nil
 		status.GrowthClaim = ""
 	case Withdraw:
-		if !canWithdraw(status) || len(status.Admitted) == 0 {
+		if !CanWithdraw(status) || len(status.Admitted) == 0 {
 			return ErrCheckpoint
 		}
 		if prior := status.Pending; prior != nil && prior.Kind == Drain {
@@ -107,7 +107,7 @@ func Stage(status *api.GroupStatus, obs Observation, decision *Decision, cfg *Co
 }
 
 // CancelClaim can only abandon a request that never authorized a drain.
-func CancelClaim(status *api.GroupStatus) {
+func CancelClaim(status *api.ReplicaStatus) {
 	if status.GrowthClaim == api.GrowthPending {
 		status.GrowthClaim = ""
 	}
@@ -115,7 +115,7 @@ func CancelClaim(status *api.GroupStatus) {
 
 // Finish consumes positive evidence from the engine or executor and
 // checkpoints the next action in the same status write.
-func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now time.Time) error {
+func Finish(status *api.ReplicaStatus, snap *Snapshot, cfg *Config, id string, now time.Time) error {
 	action := status.Pending
 	if action == nil || action.ID == "" || id == "" || id == action.ID {
 		return ErrCheckpoint
@@ -185,7 +185,7 @@ func Finish(status *api.GroupStatus, snap *Snapshot, cfg *Config, id string, now
 }
 
 // Retract invalidates a provisional offer before closing its Pod gates.
-func Retract(status *api.GroupStatus, id string, now time.Time) {
+func Retract(status *api.ReplicaStatus, id string, now time.Time) {
 	offer := status.Pending
 	status.Pending = &api.Action{
 		Kind: Withdraw, ID: id, OfferID: offer.ID,

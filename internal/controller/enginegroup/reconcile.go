@@ -1,47 +1,47 @@
 // Copyright 2026 The llm-d Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package enginegroup reconciles one observed replica and owns its status.
+// Package enginegroup reconciles an LWS and its replica checkpoints.
 package enginegroup
 
 import (
 	"context"
 	"errors"
 	"net"
-	"slices"
+	"sync"
 	"time"
-
-	"k8s.io/apimachinery/pkg/util/wait"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/events"
+	clientretry "k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
 type Source interface {
-	Inspect(context.Context, *api.EngineGroup) (*r.Topology, error)
+	Load(context.Context, client.ObjectKey) (*api.EngineGroup, *r.Inventory, error)
+	Inspect(context.Context, *r.Replica) (*r.Topology, error)
 }
-type Observer interface {
-	Watch(types.NamespacedName, types.UID, *r.Target, time.Duration) r.Observation
-	Forget(types.NamespacedName)
-}
+
 type Operations interface {
-	Route(context.Context, *api.EngineGroup, *r.Topology, bool) (bool, error)
-	Replace(context.Context, *api.EngineGroup, *r.Topology) error
-	Withdraw(context.Context, *api.EngineGroup) (bool, error)
+	Route(context.Context, *r.Replica, *r.Topology, bool) (bool, error)
+	Replace(context.Context, *r.Replica, *r.Topology) error
+	Withdraw(context.Context, *r.Replica) (bool, error)
 }
+
 type Traffic interface {
-	Published(*api.EngineGroup, *r.Target) bool
-	Closed(context.Context, *api.EngineGroup, *r.Target, string, func() error) error
-	Opened(context.Context, *api.EngineGroup, *r.Target, string) error
-	Routed(context.Context, *api.EngineGroup, *r.Target, string) error
+	Published(*r.Replica, *r.Target) bool
+	Closed(context.Context, *r.Replica, *r.Target, string, func() error) error
+	Opened(context.Context, *r.Replica, *r.Target, string) error
+	Routed(context.Context, *r.Replica, *r.Target, string) error
 }
 
 type Reconciler struct {
@@ -49,12 +49,13 @@ type Reconciler struct {
 	Reader    client.Reader
 	Namespace string
 	Source    Source
-	Observer  Observer
 	Engine    r.Driver
 	Ops       Operations
 	Traffic   Traffic
 	Recorder  events.EventRecorder
 	Enabled   bool
+	Timeout   time.Duration
+	recent    sync.Map // namespaced LWS key to the last sample for each leader UID
 }
 
 const backstop = 30 * time.Second
@@ -68,7 +69,7 @@ func (rec *Reconciler) config(ctx context.Context) (r.Config, error) {
 }
 
 // Temporary API or transport errors do not revoke an in-progress route.
-// Return them to the workqueue for rate-limited retries.
+// Shared failures back off the key. A single replica retries on its own delay.
 func retryRead(err error) bool {
 	var network net.Error
 	var status apierrors.APIStatus
@@ -76,169 +77,221 @@ func retryRead(err error) bool {
 		apierrors.IsTimeout(err) || errors.As(err, &status) && status.Status().Code >= 500
 }
 
+// Each pass works on private replica copies. Only the LWS reconciler writes
+// status, so two replicas never compete for the same resource version.
+type work struct {
+	r.Replica
+	active   bool
+	remove   bool
+	delay    time.Duration
+	sample   observation
+	request  *r.Decision
+	dispatch *r.Topology
+}
+
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace != rec.Namespace {
 		return ctrl.Result{}, nil
 	}
-	group := &api.EngineGroup{}
-	if err := rec.Reader.Get(ctx, req.NamespacedName, group); err != nil {
-		if apierrors.IsNotFound(err) {
-			rec.Observer.Forget(req.NamespacedName)
-		}
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	group, inv, err := rec.Source.Load(ctx, req.NamespacedName)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	status := &group.Status
-	before := status.DeepCopy()
-	if status.Pending != nil && status.Pending.Kind == r.Withdraw {
-		return rec.withdraw(ctx, group, before)
+	if group == nil {
+		rec.recent.Delete(req.NamespacedName)
+		return ctrl.Result{}, nil
 	}
-	if group.DeletionTimestamp != nil {
-		rec.Observer.Forget(req.NamespacedName)
-		return rec.retire(ctx, group, before)
-	}
+	key := req.NamespacedName
+	prior, _ := rec.recent.Load(key)
+	cached, hasPrior := prior.(map[types.UID]observation)
+	jobs := replicas(group, inv)
 	cfg, err := rec.config(ctx)
+	if retryRead(err) && group.DeletionTimestamp == nil {
+		return ctrl.Result{}, err
+	}
+	settings := &cfg
 	if err != nil {
-		if retryRead(err) {
+		settings = nil
+	}
+	workqueue.ParallelizeUntil(ctx, 8, len(jobs), func(i int) {
+		job := &jobs[i]
+		if hasPrior {
+			job.sample = cached[job.State.LeaderPodUID]
+		}
+		bounded, cancel := context.WithTimeout(ctx, rec.timeout())
+		defer cancel()
+		if err := rec.step(bounded, job, settings, inv); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "reconcile replica", "leader", job.State.LeaderPodName)
+			job.fail(group, "ReconcileFailed")
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return ctrl.Result{}, err
+	}
+	rec.admit(ctx, group, jobs, settings)
+	next := make(map[types.UID]observation)
+	delay := backstop
+	var commands []*work
+	for i := range jobs {
+		job := &jobs[i]
+		if job.remove {
+			delay = min(delay, time.Second)
+			continue
+		}
+		if job.sample.Snapshot != nil && job.active {
+			next[job.State.LeaderPodUID] = job.sample
+		}
+		if job.dispatch != nil {
+			commands = append(commands, job)
+		}
+		delay = min(delay, job.delay)
+	}
+	if err := rec.commit(ctx, group, inv, jobs); err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(next) > 0 {
+		rec.recent.Store(key, next)
+	} else {
+		rec.recent.Delete(key)
+	}
+	if inv != nil && inv.Desired == 0 && len(jobs) == 0 {
+		return ctrl.Result{}, nil
+	}
+	if group.DeletionTimestamp != nil && len(group.Status.Replicas) == 0 && controllerutil.RemoveFinalizer(group, api.Finalizer) {
+		return ctrl.Result{}, client.IgnoreNotFound(rec.Client.Update(ctx, group))
+	}
+	if len(commands) > 0 {
+		// Only this successful status writer may dispatch. A lost write
+		// acknowledgement leaves Issued set and requires engine evidence.
+		workqueue.ParallelizeUntil(ctx, 8, len(commands), func(i int) {
+			rec.send(ctx, commands[i], settings)
+		})
+		// Retry only the result write, under the same version. Never
+		// repeat a dispatch or detach commands from leader cancellation.
+		if err := clientretry.OnError(clientretry.DefaultRetry, retryRead, func() error {
+			return rec.commit(ctx, group, inv, jobs)
+		}); err != nil {
 			return ctrl.Result{}, err
 		}
-		rec.Observer.Forget(req.NamespacedName)
-		return rec.hold(ctx, group, before, "InvalidConfiguration")
 	}
-	topology, err := rec.Source.Inspect(ctx, group)
+	return ctrl.Result{RequeueAfter: delay}, nil
+}
+
+func (rec *Reconciler) timeout() time.Duration {
+	if rec.Timeout > 0 {
+		return rec.Timeout
+	}
+	return backstop
+}
+
+func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *r.Inventory) error {
+	st := &job.State
+	if !job.active {
+		return rec.retire(ctx, job, cfg, inv)
+	}
+	if st.Pending != nil && st.Pending.Kind == r.Withdraw {
+		return rec.withdraw(ctx, job, cfg)
+	}
+	if cfg == nil {
+		job.hold("InvalidConfiguration")
+		return nil
+	}
+	view, err := rec.Source.Inspect(ctx, &job.Replica)
 	if err != nil {
 		if retryRead(err) {
-			return ctrl.Result{}, err
+			return err
 		}
-		rec.Observer.Forget(req.NamespacedName)
-		status.Mode = ""
-		return rec.hold(ctx, group, before, "TopologyUnavailable")
+		job.hold("TopologyUnavailable")
+		return nil
 	}
-	status.Mode = topology.Mode
-	delay := cfg.ObservationInterval
-	if status.Pending != nil || len(status.Faulted) > 0 || status.GrowthClaim != "" {
-		delay = cfg.ProgressInterval
+	job.delay = cfg.ObservationInterval
+	if st.Pending != nil || len(st.Faulted) > 0 || st.GrowthClaim != "" {
+		job.delay = cfg.ProgressInterval
 	}
-	obs := rec.Observer.Watch(req.NamespacedName, group.UID, &topology.Target, delay)
+	obs := rec.observe(ctx, job, view)
 	if obs.Snapshot == nil {
-		r.CancelClaim(status)
-		clearObservation(group, "AwaitingObservation")
-		if status.Pending != nil && status.Pending.Kind == r.Resume && !time.Now().Before(status.Pending.Deadline.Time) {
-			return rec.hold(ctx, group, before, "OfferTimedOut")
-		}
-		return rec.save(ctx, group, before, false, "AwaitingObservation", delay)
+		job.hold("AwaitingObservation")
+		return nil
 	}
-	enabled := rec.Enabled && topology.Mode == api.Recover
-	obs.Published = enabled && status.RouteID != "" && rec.Traffic.Published(group, &topology.Target)
-	summarize(group, obs.Snapshot, enabled)
+	enabled := rec.Enabled && view.Mode == api.Recover
+	obs.Published = enabled && st.RouteID != "" && rec.Traffic.Published(&job.Replica, &view.Target)
+	job.sample.Observation = obs
+	summarize(&job.Replica, obs.Snapshot, enabled)
 	if !enabled {
-		if status.Pending != nil || status.GrowthClaim != "" {
-			return rec.hold(ctx, group, before, "RecoveryPaused")
+		if st.Pending != nil || st.GrowthClaim != "" {
+			job.hold("RecoveryPaused")
+			return nil
 		}
 		reason := "ObserveOnly"
-		if topology.Mode == api.Recover {
+		if view.Mode == api.Recover {
 			reason = "RecoveryDisabled"
 		}
-		return rec.save(ctx, group, before, false, reason, backstop)
+		job.report(false, reason)
+		return nil
 	}
-	if !eligible(group, topology, obs.Snapshot) {
-		return rec.hold(ctx, group, before, "RecoveryUnsupported")
+	if !eligible(&job.Replica, view, obs.Snapshot) {
+		job.hold("RecoveryUnsupported")
+		return nil
 	}
-	return rec.decide(ctx, group, before, &cfg, topology, obs)
+	return rec.decide(ctx, job, cfg, view, obs)
 }
 
-func eligible(group *api.EngineGroup, view *r.Topology, snap *r.Snapshot) bool {
+func eligible(group *r.Replica, view *r.Topology, snap *r.Snapshot) bool {
 	return view.Stable && view.Gated && view.Isolated && view.Target.Recover && view.Target.Model != "" &&
-		len(view.Target.Endpoints) == int(group.Spec.Size) && snap != nil &&
-		len(snap.Samples) == int(group.Spec.Size) && group.Spec.Size > 1
+		len(view.Target.Endpoints) == int(group.State.Size) && snap != nil &&
+		len(snap.Samples) == int(group.State.Size) && group.State.Size > 1
 }
 
-func (rec *Reconciler) hold(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
-	reason string,
-) (ctrl.Result, error) {
-	status := &group.Status
-	if status.Pending == nil {
-		r.CancelClaim(status)
-	} else if status.Pending.Kind == r.Resume {
-		r.Retract(status, string(uuid.NewUUID()), time.Now())
+func (job *work) hold(reason string) {
+	job.sample = observation{}
+	if job.State.Pending == nil {
+		r.CancelClaim(&job.State)
+	} else if job.State.Pending.Kind == r.Resume {
+		r.Retract(&job.State, string(uuid.NewUUID()), time.Now())
 	}
-	clearObservation(group, reason)
-	return rec.save(ctx, group, before, true, reason, 5*time.Second)
+	clearObservation(&job.Replica, reason)
+	job.delay = 5 * time.Second
+	job.report(true, reason)
 }
 
-func (rec *Reconciler) decide(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
-	cfg *r.Config, topology *r.Topology, obs r.Observation,
-) (ctrl.Result, error) {
-	status := &group.Status
+func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, obs r.Observation) error {
+	status := &job.State
 	now := time.Now()
 	decision := r.Decide(status, obs, cfg, now)
 	if decision.Step != r.Withdraw && servingRoute(status) && !obs.Published {
-		return rec.hold(ctx, group, before, "RoutingChanged")
+		job.hold("RoutingChanged")
+		return nil
 	}
-	blocked, reason, delay := false, decision.Step, cfg.ProgressInterval
+	job.delay = cfg.ProgressInterval
+	blocked, reason := false, decision.Step
 	switch decision.Step {
 	case r.Execute, r.Launch:
-		return rec.execute(ctx, group, before, cfg, topology, decision.Step)
+		return rec.execute(ctx, job, cfg, view, decision.Step)
 	case r.Hold:
 		if status.Pending != nil && status.Pending.Kind == r.Resume {
-			return rec.hold(ctx, group, before, decision.Reason)
+			job.hold(decision.Reason)
+			return nil
 		}
-		blocked, reason, delay = true, decision.Reason, cfg.ObservationInterval
+		blocked, reason, job.delay = true, decision.Reason, cfg.ObservationInterval
 	case r.Ready:
-		reason, delay = decision.Reason, backstop
+		reason, job.delay = decision.Reason, cfg.ObservationInterval
 	case r.Wait:
 		reason = decision.Reason
 	case r.StopRepair:
 		blocked, reason = true, decision.Reason
 	case r.Reserve, r.Drain:
 		if status.Excluded != nil {
-			available, err := rec.canGrow(ctx, group, cfg.MaxConcurrentGrowthPerSet)
-			if err != nil {
-				return retry(cfg, err)
-			}
-			if !available {
-				r.CancelClaim(status)
-				return rec.save(ctx, group, before, false, "GrowthLimitReached", wait.Jitter(cfg.ObservationInterval, 0.5))
-			}
+			job.request = &decision
+			return nil
 		}
 	}
 	if err := r.Stage(status, obs, &decision, cfg, string(uuid.NewUUID()), now); err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 	if status.Pending != nil && decision.Step != r.Hold && decision.Step != r.Wait {
 		reason = status.Pending.Kind
 	}
-	summarize(group, obs.Snapshot, true)
-	return rec.save(ctx, group, before, blocked, reason, delay)
-}
-
-// canGrow is a preflight before claiming and a mandatory check after the
-// claim is persisted. The last claimant to write must see every earlier
-// outstanding claim, including contenders, on a consistent API-server list.
-// Only this group can back out, using the same resource version as the list.
-func (rec *Reconciler) canGrow(ctx context.Context, group *api.EngineGroup, limit int) (bool, error) {
-	if group.Spec.Set.UID == "" || group.UID == "" || group.ResourceVersion == "" || group.DeletionTimestamp != nil ||
-		!slices.Contains(group.Finalizers, api.Finalizer) || group.Status.Pending != nil ||
-		group.Status.GrowthClaim != "" && group.Status.GrowthClaim != api.GrowthPending {
-		return false, r.ErrCheckpoint
-	}
-	var groups api.EngineGroupList
-	if err := rec.Reader.List(ctx, &groups, client.InNamespace(group.Namespace)); err != nil {
-		return false, err
-	}
-	seen, others := false, 0
-	for i := range groups.Items {
-		current := &groups.Items[i]
-		if current.Spec.Set.UID != group.Spec.Set.UID {
-			continue
-		}
-		if current.UID == group.UID {
-			seen = current.ResourceVersion == group.ResourceVersion && current.Status.GrowthClaim == group.Status.GrowthClaim
-		} else if current.Status.GrowthClaim != "" {
-			others++
-		}
-	}
-	if !seen {
-		return false, errStale
-	}
-	return others < limit, nil
+	summarize(&job.Replica, obs.Snapshot, true)
+	job.report(blocked, reason)
+	return nil
 }

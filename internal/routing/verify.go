@@ -19,7 +19,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
-	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 )
@@ -78,7 +77,7 @@ func (v *Verifier) gate(ctx context.Context, ep *r.Endpoint, closed bool) (types
 
 // Closed brackets an engine drain check with acknowledgements from the same
 // proxy processes. A proxy restart loses its in-flight counter.
-func (v *Verifier) Closed(ctx context.Context, group *api.EngineGroup, target *r.Target, id string, idle func() error) error {
+func (v *Verifier) Closed(ctx context.Context, group *r.Replica, target *r.Target, id string, idle func() error) error {
 	if id == "" || len(target.Endpoints) == 0 || idle == nil {
 		return ErrUnverified
 	}
@@ -94,8 +93,8 @@ func (v *Verifier) Closed(ctx context.Context, group *api.EngineGroup, target *r
 			}
 			expected := gate.Stamp(group.UID, id, ep.Member.Pod.UID, false)
 			fresh := ep.Stamp == "" && missingAllowed(group, ep.Member.Slot)
-			if lost := group.Status.Excluded; lost != nil && lost.Slot == ep.Member.Slot && group.Status.Pending != nil &&
-				group.Status.Pending.Kind == r.Verify {
+			if lost := group.State.Excluded; lost != nil && lost.Slot == ep.Member.Slot && group.State.Pending != nil &&
+				group.State.Pending.Kind == r.Verify {
 				// A withdrawn offer restamps admitted Pods. The excluded Pod keeps
 				// its original closed token, which its gate must still acknowledge.
 				fresh = fresh || gate.ClosedFor(ep.Stamp, group.UID, ep.Member.Pod.UID)
@@ -118,24 +117,24 @@ func (v *Verifier) Closed(ctx context.Context, group *api.EngineGroup, target *r
 	return nil
 }
 
-func missingAllowed(group *api.EngineGroup, slot int32) bool {
-	status := &group.Status
+func missingAllowed(group *r.Replica, slot int32) bool {
+	status := &group.State
 	member := r.UnavailableMember(status)
 	return member != nil && member.Slot == slot
 }
 
-func (v *Verifier) Opened(ctx context.Context, group *api.EngineGroup, target *r.Target, id string) error {
+func (v *Verifier) Opened(ctx context.Context, group *r.Replica, target *r.Target, id string) error {
 	return v.check(ctx, group, target, id, false)
 }
 
-func (v *Verifier) Routed(ctx context.Context, group *api.EngineGroup, target *r.Target, id string) error {
+func (v *Verifier) Routed(ctx context.Context, group *r.Replica, target *r.Target, id string) error {
 	return v.check(ctx, group, target, id, true)
 }
 
 // Published checks the current routing metadata between active probes.
-func (v *Verifier) Published(group *api.EngineGroup, target *r.Target) bool {
-	status := &group.Status
-	if status.RouteID == "" || len(status.Admitted) == 0 || len(target.Endpoints) != int(group.Spec.Size) {
+func (v *Verifier) Published(group *r.Replica, target *r.Target) bool {
+	status := &group.State
+	if status.RouteID == "" || len(status.Admitted) == 0 || len(target.Endpoints) != int(group.State.Size) {
 		return false
 	}
 	cursor := 0
@@ -165,9 +164,9 @@ func (v *Verifier) Published(group *api.EngineGroup, target *r.Target) bool {
 	return cursor == len(status.Admitted)
 }
 
-func (v *Verifier) check(ctx context.Context, group *api.EngineGroup, target *r.Target, id string, public bool) error {
-	admitted := group.Status.Admitted
-	if id == "" || len(admitted) == 0 || target.Model == "" || len(target.Endpoints) != int(group.Spec.Size) {
+func (v *Verifier) check(ctx context.Context, group *r.Replica, target *r.Target, id string, public bool) error {
+	admitted := group.State.Admitted
+	if id == "" || len(admitted) == 0 || target.Model == "" || len(target.Endpoints) != int(group.State.Size) {
 		return ErrUnverified
 	}
 	next := 0

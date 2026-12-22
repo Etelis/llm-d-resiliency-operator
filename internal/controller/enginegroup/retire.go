@@ -12,118 +12,141 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-func (rec *Reconciler) withdraw(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus) (ctrl.Result, error) {
-	if group.DeletionTimestamp != nil {
-		rec.Observer.Forget(client.ObjectKeyFromObject(group))
-		gone, err := rec.departed(ctx, group)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if gone {
-			return rec.finalize(ctx, group)
-		}
+// A replacement can reuse the ordinal or name, never a checkpoint. Keep
+// retiring participants in the inventory until they can no longer run.
+func replicas(group *api.EngineGroup, inv *r.Inventory) []work {
+	var jobs []work
+	for i := range group.Status.Replicas {
+		state := group.Status.Replicas[i].DeepCopy()
+		jobs = append(jobs, work{Replica: r.Replica{EngineGroup: group, State: *state}})
 	}
-	// A prior offer authorizes only its exact compensating close, even after
-	// forward actions have been suspended. The observe Role cannot patch Pods.
-	done, err := rec.Ops.Withdraw(ctx, group)
-	if errors.Is(err, r.ErrOfferChanged) {
-		return rec.hold(ctx, group, before, "RoutingChanged")
+	if inv == nil {
+		return jobs
 	}
-	if apierrors.IsForbidden(err) {
-		return rec.hold(ctx, group, before, "WithdrawalRequired")
-	}
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !done {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-	if group.DeletionTimestamp != nil {
-		return rec.retire(ctx, group, before)
-	}
-	if group.Status.RouteID != "" {
-		if err := r.Finish(&group.Status, nil, nil, string(uuid.NewUUID()), time.Now()); err != nil {
-			return ctrl.Result{}, err
-		}
-		return rec.save(ctx, group, before, true, "RouteRevoked", time.Second)
-	}
-	cfg, err := rec.config(ctx)
-	if err != nil || !rec.Enabled {
-		return rec.hold(ctx, group, before, "OfferWithdrawn")
-	}
-	if err := r.Finish(&group.Status, nil, &cfg, string(uuid.NewUUID()), time.Now()); err != nil {
-		return ctrl.Result{}, err
-	}
-	return rec.save(ctx, group, before, false, "OfferWithdrawn", cfg.ProgressInterval)
-}
-
-func (rec *Reconciler) retire(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(group, api.Finalizer) {
-		return ctrl.Result{}, nil
-	}
-	status := &group.Status
-	r.CancelClaim(status)
-	if status.Pending != nil && status.Pending.Kind == r.Resume {
-		return rec.hold(ctx, group, before, "WithdrawingBeforeRetirement")
-	}
-	if status.Pending != nil || status.DrainID != "" || status.Excluded != nil || status.RouteID != "" {
-		gone, err := rec.departed(ctx, group)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !gone {
-			clearObservation(group, "Retiring")
-			return rec.save(ctx, group, before, false, "WaitingForPodRemoval", 5*time.Second)
-		}
-	}
-	return rec.finalize(ctx, group)
-}
-
-// Retain an ambiguous command and any growth claim while any original
-// participant could still run. A successor with the same name is a new Pod.
-func (rec *Reconciler) departed(ctx context.Context, group *api.EngineGroup) (bool, error) {
-	status := &group.Status
-	members := slices.Clone(status.Admitted)
-	if status.Excluded != nil {
-		members = append(members, *status.Excluded)
-	}
-	if status.Pending != nil {
-		members = append(members, status.Pending.Joining...)
-	}
-	refs := map[api.Ref]bool{{Name: group.Spec.LeaderPodName, UID: group.Spec.LeaderPodUID}: true}
-	for _, member := range members {
-		refs[member.Pod] = true
-	}
-	for ref := range refs {
-		if ref.Name == "" || ref.UID == "" {
-			return false, r.ErrCheckpoint
-		}
-		pod := &corev1.Pod{}
-		err := rec.Reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: ref.Name}, pod)
-		if apierrors.IsNotFound(err) {
+	for _, b := range inv.Leaders {
+		i := slices.IndexFunc(jobs, func(job work) bool {
+			st := &job.State
+			return st.LeaderPodUID == b.LeaderPodUID || st.LeaderPodName == b.LeaderPodName ||
+				st.GroupKey == b.GroupKey || st.GroupIndex == b.GroupIndex
+		})
+		if i >= 0 {
+			jobs[i].active = jobs[i].State.ReplicaBinding == b
 			continue
 		}
-		if err != nil {
-			return false, err
+		jobs = append(jobs, work{active: true, Replica: r.Replica{EngineGroup: group, State: api.ReplicaStatus{ReplicaBinding: b}}})
+	}
+	return jobs
+}
+
+func (rec *Reconciler) withdraw(ctx context.Context, job *work, cfg *r.Config) error {
+	// A prior offer authorizes only its exact compensating close, even after
+	// forward actions have been suspended. The observe Role cannot patch Pods.
+	done, err := rec.Ops.Withdraw(ctx, &job.Replica)
+	if errors.Is(err, r.ErrOfferChanged) {
+		job.hold("RoutingChanged")
+		return nil
+	}
+	if apierrors.IsForbidden(err) {
+		job.hold("WithdrawalRequired")
+		return nil
+	}
+	job.delay = time.Second
+	if err != nil || !done {
+		return err
+	}
+	if !job.active && job.State.RouteID == "" {
+		job.hold("WaitingForPodRemoval")
+		return nil
+	}
+	revoked := job.State.RouteID != ""
+	if !revoked && (cfg == nil || !rec.Enabled) {
+		job.hold("OfferWithdrawn")
+		return nil
+	}
+	if err := r.Finish(&job.State, nil, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+		return err
+	}
+	if revoked {
+		job.report(true, "RouteRevoked")
+		return nil
+	}
+	job.delay = cfg.ProgressInterval
+	job.report(false, "OfferWithdrawn")
+	return nil
+}
+
+// A leader can disappear before its workers. Close only its exact offer
+// and retain the checkpoint until the last recorded participant is gone.
+func (rec *Reconciler) retire(ctx context.Context, job *work, cfg *r.Config, inv *r.Inventory) error {
+	st := &job.State
+	if !r.Checkpointed(st) {
+		job.remove = true
+		return nil
+	}
+	leader := api.Ref{Name: st.LeaderPodName, UID: st.LeaderPodUID}
+	gone, err := rec.gone(ctx, leader)
+	if err != nil {
+		return err
+	}
+	if gone {
+		job.remove, err = rec.workersGone(ctx, st, leader)
+		if err != nil || job.remove {
+			return err
 		}
-		if pod.UID == ref.UID {
-			return false, nil
+		if inv != nil && inv.Mode == api.Recover && rec.Enabled && cfg != nil && r.CanWithdraw(st) {
+			if err := r.Stage(st, r.Observation{}, &r.Decision{Step: r.Withdraw}, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+				return err
+			}
+			clearObservation(&job.Replica, "LeaderReplaced")
+			job.report(false, r.Withdraw)
+			job.delay = cfg.ProgressInterval
+			return nil
+		}
+	}
+	if st.Pending != nil && st.Pending.Kind == r.Withdraw {
+		return rec.withdraw(ctx, job, cfg)
+	}
+	if inv == nil && job.DeletionTimestamp == nil {
+		job.hold("TopologyUnavailable")
+	} else {
+		job.hold("WaitingForPodRemoval")
+	}
+	return nil
+}
+
+func (rec *Reconciler) workersGone(ctx context.Context, st *api.ReplicaStatus, leader api.Ref) (bool, error) {
+	peers := slices.Clone(st.Admitted)
+	if st.Excluded != nil {
+		peers = append(peers, *st.Excluded)
+	}
+	if st.Pending != nil {
+		peers = append(peers, st.Pending.Joining...)
+	}
+	for _, member := range peers {
+		if member.Pod == leader {
+			continue
+		}
+		if gone, err := rec.gone(ctx, member.Pod); err != nil || !gone {
+			return false, err
 		}
 	}
 	return true, nil
 }
 
-func (rec *Reconciler) finalize(ctx context.Context, group *api.EngineGroup) (ctrl.Result, error) {
-	if controllerutil.RemoveFinalizer(group, api.Finalizer) {
-		return ctrl.Result{}, client.IgnoreNotFound(rec.Client.Update(ctx, group))
+func (rec *Reconciler) gone(ctx context.Context, ref api.Ref) (bool, error) {
+	if ref.Name == "" || ref.UID == "" {
+		return false, r.ErrCheckpoint
 	}
-	return ctrl.Result{}, nil
+	pod := &corev1.Pod{}
+	err := rec.Reader.Get(ctx, client.ObjectKey{Namespace: rec.Namespace, Name: ref.Name}, pod)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return err == nil && pod.UID != ref.UID, err
 }

@@ -3,4 +3,4 @@
 
 package enginegroup
 
-var CanGrow = (*Reconciler).canGrow
+var Claims = (*Reconciler).claims

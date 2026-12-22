@@ -23,8 +23,8 @@ func member(index int32) api.Member {
 	return api.Member{Slot: index, Pod: api.Ref{Name: name, UID: types.UID(name)}, ContainerID: "c-" + name, Instance: "start"}
 }
 
-func incident() (*api.GroupStatus, r.Observation) {
-	status := &api.GroupStatus{RouteID: "initial"}
+func incident() (*api.ReplicaStatus, r.Observation) {
+	status := &api.ReplicaStatus{RouteID: "initial"}
 	snap := &r.Snapshot{Expected: 4}
 	for i := range int32(4) {
 		current := member(i)
@@ -88,7 +88,7 @@ func TestNoDisruptionOnInsufficientProof(t *testing.T) {
 			case "duplicate":
 				samples[3].Member.Pod = samples[1].Member.Pod
 			case "no baseline":
-				status = &api.GroupStatus{}
+				status = &api.ReplicaStatus{}
 			}
 			if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Hold {
 				t.Fatalf("unsafe action %+v", got)
@@ -163,7 +163,7 @@ func TestInPlaceRecovery(t *testing.T) {
 				if bytes.Count(data, []byte(`"uid":"pod-0"`)) != 1 {
 					t.Fatalf("repeated the leader identity during %s", want)
 				}
-				status = &api.GroupStatus{}
+				status = &api.ReplicaStatus{}
 				if err := json.Unmarshal(data, status); err != nil {
 					t.Fatal(err)
 				}

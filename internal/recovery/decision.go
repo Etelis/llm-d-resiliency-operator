@@ -57,7 +57,7 @@ func slots(samples []Sample) []api.Member {
 	return result
 }
 
-func replacing(status *api.GroupStatus, sample *Sample) bool {
+func replacing(status *api.ReplicaStatus, sample *Sample) bool {
 	lost, member := status.Excluded, sample.Member
 	return lost != nil &&
 		member.Slot == lost.Slot && member.Pod.Name == lost.Pod.Name && member.Pod.UID != "" && member.Pod.UID != lost.Pod.UID &&
@@ -65,7 +65,7 @@ func replacing(status *api.GroupStatus, sample *Sample) bool {
 		sample.CommandID == "" && sample.CommandState == ""
 }
 
-func (snap *Snapshot) valid(status *api.GroupStatus) bool {
+func (snap *Snapshot) valid(status *api.ReplicaStatus) bool {
 	if snap == nil || len(snap.Samples) == 0 || len(snap.Samples) != snap.Expected {
 		return false
 	}
@@ -104,7 +104,7 @@ func (snap *Snapshot) matches(members []api.Member, states ...string) bool {
 	return true
 }
 
-func foreign(status *api.GroupStatus, snap *Snapshot) bool {
+func foreign(status *api.ReplicaStatus, snap *Snapshot) bool {
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		// The removed instance never received the shrink. Its final completed
@@ -127,7 +127,7 @@ func foreign(status *api.GroupStatus, snap *Snapshot) bool {
 
 // Decide uses only the checkpoint, a matched observation and an explicit time.
 // It never infers a successful resize from healthy peers alone.
-func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time) Decision {
+func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Time) Decision {
 	if cfg == nil || obs.Since.IsZero() || obs.Started.Before(obs.Since) || obs.Started.After(now) {
 		return hold("InvalidObservationTime")
 	}
@@ -137,7 +137,7 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 	confirmedLoss := reason != "" && confirmed(&obs, cfg)
 	// An unrelated peer may be unreachable. Repairs still need the full roster.
 	changed := departed(status, snap)
-	if (confirmedLoss || changed) && canWithdraw(status) {
+	if (confirmedLoss || changed) && CanWithdraw(status) {
 		return Decision{Step: Withdraw}
 	}
 	if status.Pending == nil && len(status.Admitted) > 0 && status.DrainID != "" && status.RouteID == "" {
@@ -204,7 +204,7 @@ func Decide(status *api.GroupStatus, obs Observation, cfg *Config, now time.Time
 
 // A late pause cannot reopen a closed route. An issued resize can still
 // change membership and retains its checkpoint until its outcome is known.
-func canStop(status *api.GroupStatus) bool {
+func canStop(status *api.ReplicaStatus) bool {
 	a := status.Pending
 	return status.RouteID == "" && status.DrainID != "" && a != nil && a.ID != "" &&
 		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp || a.Kind == Verify))
@@ -212,7 +212,7 @@ func canStop(status *api.GroupStatus) bool {
 
 // An issued drain can have a delayed gate patch even while every Pod
 // still advertises the old route. Finish that drain before releasing it.
-func unusedGrowth(status *api.GroupStatus, obs *Observation) bool {
+func unusedGrowth(status *api.ReplicaStatus, obs *Observation) bool {
 	a := status.Pending
 	snap := obs.Snapshot
 	return a != nil && a.Kind == Drain && !a.Issued && a.ID != "" && len(a.Joining) == 1 &&
@@ -221,7 +221,7 @@ func unusedGrowth(status *api.GroupStatus, obs *Observation) bool {
 		snap.matches(status.Admitted, Serving) && !snap.matches(a.Joining, Standby)
 }
 
-func canWithdraw(status *api.GroupStatus) bool {
+func CanWithdraw(status *api.ReplicaStatus) bool {
 	action := status.Pending
 	return status.RouteID != "" && status.DrainID == "" &&
 		(action == nil || action.ID != "" && (action.Kind == Drain || !action.Issued && action.Kind == Replace))
@@ -229,7 +229,7 @@ func canWithdraw(status *api.GroupStatus) bool {
 
 // The live Pod lookup can disprove an old route. It cannot authorize a
 // resize. A worker already selected for removal may leave during its drain.
-func departed(status *api.GroupStatus, snap *Snapshot) bool {
+func departed(status *api.ReplicaStatus, snap *Snapshot) bool {
 	if snap == nil || len(snap.Samples) != snap.Expected {
 		return false
 	}
@@ -253,7 +253,7 @@ func departed(status *api.GroupStatus, snap *Snapshot) bool {
 }
 
 // The current membership cannot shrink past a lost leader or a second loss.
-func terminalLoss(status *api.GroupStatus, snap *Snapshot) string {
+func terminalLoss(status *api.ReplicaStatus, snap *Snapshot) string {
 	if snap == nil || len(snap.Samples) != snap.Expected || len(status.Admitted) == 0 || status.Admitted[0].Slot != 0 {
 		return ""
 	}
@@ -306,7 +306,7 @@ func split(snap *Snapshot, admitted []api.Member) ([]api.Member, *api.Member, st
 	return survivors, fault, ""
 }
 
-func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
+func reduced(status *api.ReplicaStatus, snap *Snapshot) Decision {
 	lost := status.Excluded
 	if lost.Slot < 1 || int(lost.Slot) >= len(snap.Samples) || len(status.Admitted)+1 != len(snap.Samples) ||
 		!snap.matches(status.Admitted, Serving) ||
@@ -334,7 +334,7 @@ func reduced(status *api.GroupStatus, snap *Snapshot) Decision {
 	}
 }
 
-func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.Time) Decision {
+func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time.Time) Decision {
 	action := status.Pending
 	joining := 0
 	if action.Kind == ScaleUp || action.Kind == Drain && status.Excluded != nil {
@@ -420,7 +420,7 @@ func progress(status *api.GroupStatus, obs *Observation, cfg *Config, now time.T
 
 // Survivors derives the shrink recipients from the pinned membership and
 // the exact failed instance. The admitted roster changes only at commit.
-func Survivors(status *api.GroupStatus) []api.Member {
+func Survivors(status *api.ReplicaStatus) []api.Member {
 	lost := UnavailableMember(status)
 	if lost == nil || status.Excluded != nil {
 		return nil
@@ -430,7 +430,7 @@ func Survivors(status *api.GroupStatus) []api.Member {
 }
 
 // UnavailableMember identifies the only slot that may be proven absent.
-func UnavailableMember(status *api.GroupStatus) *api.Member {
+func UnavailableMember(status *api.ReplicaStatus) *api.Member {
 	if status.Excluded != nil {
 		return status.Excluded
 	}
@@ -444,7 +444,7 @@ func UnavailableMember(status *api.GroupStatus) *api.Member {
 
 // A persisted drain binds the original terminal member. A replacement held
 // in standby cannot participate in the shrink or inherit that identity.
-func effective(status *api.GroupStatus, snap *Snapshot) *Snapshot {
+func effective(status *api.ReplicaStatus, snap *Snapshot) *Snapshot {
 	member := UnavailableMember(status)
 	if snap == nil || member == nil || status.Excluded != nil {
 		return snap
@@ -469,7 +469,7 @@ func effective(status *api.GroupStatus, snap *Snapshot) *Snapshot {
 
 // After growth, keep the claim until the group can serve again. A provisional
 // route must first be withdrawn and all gates proved closed again.
-func verifyFault(status *api.GroupStatus, obs *Observation, cfg *Config) Decision {
+func verifyFault(status *api.ReplicaStatus, obs *Observation, cfg *Config) Decision {
 	if status.Pending.Kind != Verify || status.Excluded != nil || status.LastCommandID == "" ||
 		status.GrowthClaim != api.GrowthAdmitted || status.Pending.Issued {
 		return hold("VerificationBlocked")
