@@ -83,6 +83,9 @@ func (ops *Operations) Route(ctx context.Context, group *api.EngineGroup, topolo
 		action.Kind != r.Verify && action.Kind != r.Bootstrap {
 		return false, ErrUnsafe
 	}
+	if action.Kind == r.Drain && status.Excluded != nil && (!action.Issued || status.GrowthClaim != api.GrowthAdmitted) {
+		return false, ErrUnsafe
+	}
 	bootstrap := action.Kind == r.Verify || action.Kind == r.Bootstrap
 	if bootstrap && (action.ID != status.DrainID || status.RouteID != "" || status.GrowthClaim != "") {
 		return false, ErrUnsafe

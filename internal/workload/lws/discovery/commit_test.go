@@ -21,7 +21,7 @@ import (
 
 var errInterrupted = errors.New("status update interrupted")
 
-func (run *flow) interceptStatus(fault string) {
+func (run *flow) interceptStatus(fault string, compete func()) {
 	store, ok := run.rec.Client.(client.WithWatch)
 	if !ok {
 		run.t.Fatal("watch client required")
@@ -35,6 +35,9 @@ func (run *flow) interceptStatus(fault string) {
 			}
 			group, ok := obj.(*api.EngineGroup)
 			issued := ok && group.Status.Pending != nil && group.Status.Pending.Issued
+			if issued && fault == "release" {
+				compete()
+			}
 			if issued && fault == "before" {
 				return errInterrupted
 			}
@@ -71,7 +74,7 @@ func TestIssueStatusWriteBoundary(t *testing.T) {
 				run.fail()
 				pause := run.until(r.Pause)
 				original := run.rec.Client
-				run.interceptStatus(fault)
+				run.interceptStatus(fault, nil)
 				time.Sleep(time.Second)
 				_, err := run.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: run.key})
 				interrupted := fault == "before" || fault == "after"

@@ -143,8 +143,10 @@ from an old manager. A lower limit applies to new admissions. A manager Lease el
 | Serve on four | Direct and routed completions verify the restored group. `FullCapacity=True` |
 
 Each drain interrupts new admissions to that group. The group serves at reduced capacity while LWS replaces
-the worker. If the standby disappears before the first gate closes, the reduced route stays available.
-Growth closes the route again while the new process starts. Keep another independently routable
+the worker. Before the first planned gate write, IRO sets `pendingAction.issued`. Until that write
+is authorized, a changed standby releases the unused claim and the reduced route stays available.
+Once authorized, a delayed gate patch can still arrive. IRO completes the drain and verifies service
+again before releasing the claim. Keep another independently routable
 replica for continuity. In-flight requests can fail before the fault is detected. Check stream errors and the
 finish reason even when HTTP headers report success.
 

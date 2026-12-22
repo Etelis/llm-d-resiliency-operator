@@ -62,7 +62,7 @@ type attempt struct {
 	step  string
 }
 
-func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (r.Observation, error) {
+func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (*r.Snapshot, error) {
 	started := time.Now()
 	snapshot := rec.Engine.Observe(ctx, &run.view.Target)
 	obs := r.Observation{
@@ -70,9 +70,9 @@ func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (r.Observation
 		Published: run.group.Status.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target),
 	}
 	if !eligible(run.group, run.view, snapshot) || r.Decide(&run.group.Status, obs, run.cfg, time.Now()).Step != run.step {
-		return r.Observation{}, errStale
+		return nil, errStale
 	}
-	return obs, rec.fence(ctx, run.group, run.cfg, run.view)
+	return snapshot, rec.fence(ctx, run.group, run.cfg, run.view)
 }
 
 func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, before *api.GroupStatus,
@@ -92,20 +92,25 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		}
 		// Recheck before writing a route. Read-only drain checks can go
 		// straight to proof and use the fresh sample after it.
-		obs, err := rec.refresh(bounded, run)
+		snapshot, err := rec.refresh(bounded, run)
 		if err != nil {
 			return retry(cfg, err)
 		}
-		done, err := rec.Ops.Route(bounded, group, view, false)
-		if err == nil && !done && action.Kind == r.Drain && obs.Published {
-			obs.Published = false
-			summarize(group, obs, true)
-			return rec.save(ctx, group, before, false, r.Drain, cfg.ProgressInterval)
+		summarize(group, snapshot, true)
+		if action.Kind == r.Drain && group.Status.Excluded != nil && !action.Issued {
+			// A release racing the first close must lose the same status CAS.
+			action.Issued = true
+			if _, err := rec.save(ctx, group, before, false, r.Drain, cfg.ProgressInterval); err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := rec.fence(bounded, group, cfg, view); err != nil {
+				return retry(cfg, err)
+			}
 		}
+		done, err := rec.Ops.Route(bounded, group, view, false)
 		if err != nil || !done {
 			return retry(cfg, err)
 		}
-		summarize(group, obs, true)
 		if action.Kind == r.Resume {
 			if err := rec.Traffic.Opened(bounded, group, &view.Target, action.ID); err != nil {
 				return rec.save(ctx, group, before, false, "WaitingForGates", cfg.ProgressInterval)
@@ -126,7 +131,7 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 		return rec.save(ctx, group, before, false, reason, cfg.ProgressInterval)
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
-	obs, err := rec.refresh(bounded, run)
+	snapshot, err := rec.refresh(bounded, run)
 	if err != nil {
 		return retry(cfg, err)
 	}
@@ -138,11 +143,10 @@ func (rec *Reconciler) execute(ctx context.Context, group *api.EngineGroup, befo
 	case r.Pause, r.ScaleUp, r.ScaleDown:
 		return rec.command(ctx, bounded, run, before)
 	}
-	if err := r.Finish(&group.Status, obs.Snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+	if err := r.Finish(&group.Status, snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
 		return ctrl.Result{}, err
 	}
-	obs.Published = action.Kind == r.Resume
-	summarize(group, obs, true)
+	summarize(group, snapshot, true)
 	reason := "ServiceVerified"
 	if group.Status.Pending != nil {
 		reason = group.Status.Pending.Kind
