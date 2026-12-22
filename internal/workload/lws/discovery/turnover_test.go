@@ -375,3 +375,45 @@ func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
 		})
 	}
 }
+
+func TestUnstartedReplacementDuringShrink(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{r.Drain, r.Pause, r.ScaleDown} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newFlow(t)
+				run.until("AllMembersServing")
+				run.fail()
+				before := run.until(phase)
+				lost := before.State.Admitted[3]
+				must(t, run.rec.Client.Delete(t.Context(), run.pods[3]))
+				run.addStandby("unstarted")
+				run.starting = true
+				run.gateOpen = true
+				calls := len(run.calls)
+				waiting := run.until("AwaitingDrain")
+				if len(run.calls) != calls || meta.IsStatusConditionTrue(waiting.State.Conditions, "Available") {
+					t.Fatal("advanced past an open replacement gate")
+				}
+				run.gateOpen = false
+				small := run.until("ReplacingWorker")
+				if len(run.calls) != 6 || len(small.State.Admitted) != 3 || small.State.Excluded == nil || *small.State.Excluded != lost ||
+					!meta.IsStatusConditionTrue(small.State.Conditions, "Available") ||
+					small.State.RouteID == "" || small.State.GrowthClaim != "" {
+					t.Fatal("unstarted worker interrupted verified survivors or joined early")
+				}
+				worker := &corev1.Pod{}
+				must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(run.pods[3]), worker))
+				if worker.UID != "unstarted" || worker.Annotations[d.Ports] != "" || worker.Annotations[d.GateID] != "" {
+					t.Fatal("modified the unopened replacement")
+				}
+				run.starting = false
+				full := run.until("AllMembersServing")
+				if full.State.Admitted[3].Pod.UID != "unstarted" || len(run.calls) != 10 {
+					t.Fatal("failed to grow with the verified standby")
+				}
+			})
+		})
+	}
+}

@@ -463,3 +463,38 @@ func TestTerminalSlotDuringGrowthPreflight(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestShrinkRejectsAmbiguousReplacement(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"name", "uid", "container", "instance", "command", "outcome"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			status, obs := incident()
+			cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute}
+			decision := r.Decide(status, obs, cfg, obs.Started)
+			if err := r.Stage(status, obs, &decision, cfg, "drain", obs.Started); err != nil {
+				t.Fatal(err)
+			}
+			sample := &obs.Snapshot.Samples[3]
+			old := sample.Member
+			*sample = r.Sample{State: r.Unknown, Member: api.Member{Slot: 3, Pod: api.Ref{Name: old.Pod.Name, UID: "new"}}}
+			switch field {
+			case "name":
+				sample.Member.Pod.Name = "other"
+			case "uid":
+				sample.Member.Pod.UID = old.Pod.UID
+			case "container":
+				sample.Member.ContainerID = old.ContainerID
+			case "instance":
+				sample.Member.Instance = "unexpected"
+			case "command":
+				sample.CommandID = "unrelated"
+			case "outcome":
+				sample.CommandState = r.Running
+			}
+			if got := r.Decide(status, obs, cfg, obs.Started); got.Step != r.Hold && got.Step != r.Withdraw {
+				t.Fatal("advanced without a distinct unstarted replacement", got)
+			}
+		})
+	}
+}
