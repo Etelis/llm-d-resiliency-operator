@@ -75,6 +75,11 @@ leaders and LWS resources managed by a DisaggregatedSet wait for the full LWS re
 When a DisaggregatedSet creates a new LWS for a rollout, the old and new LWS each own an
 EngineGroup until the old LWS is removed.
 
+If `WaitingForWorkload` persists, compare the LWS replica counts and observed generation,
+then check the leader StatefulSet revision. An older replica can wait indefinitely if the new
+revision never becomes ready. Resolve the rollout or roll back the owner template before
+expecting repair to advance on that replica.
+
 IRO never changes the desired replicas or group size. A replacement leader gets a fresh entry.
 A replacement worker rejoins its existing entry. Retirement retains a disputed command until
 its original participants are gone. Deleting the LWS retires its EngineGroup.

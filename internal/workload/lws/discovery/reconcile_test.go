@@ -331,6 +331,13 @@ func TestStandaloneHashAndPrefill(t *testing.T) {
 			if (view.Mode == api.Recover) != (role == "decode") {
 				t.Fatal("wrong mode for role", role)
 			}
+			must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
+			must(t, store.Update(ctx, set))
+			partial, err := rec.Inspect(ctx, &groups[0])
+			must(t, err)
+			if partial.Stable {
+				t.Fatal("Deployment-backed leader advanced before the full revision")
+			}
 		})
 	}
 }
