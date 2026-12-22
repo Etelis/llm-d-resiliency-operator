@@ -182,8 +182,9 @@ If none can keep serving, the last candidate releases its unused claim and repor
 The authorizing pass sends the first close after the status write. After an interruption,
 IRO checks peers again before retrying a close on a fully published route. Only the exact closed
 stamp for the leader and drain permits IRO to continue a partial close. It retains the issued
-claim because the earlier patch can still land. A peer can fail after a check. A single-replica
-LWS pauses service during both drains.
+claim because the earlier patch can still land. An issued drain waiting for a peer reports
+`Blocked=True`. A malformed or foreign standby stamp reports `RoutingChanged` before the first
+close. A peer can fail after a check. A single-replica LWS pauses service during both drains.
 
 | Stage for a failed worker | Evidence required to advance |
 | --- | --- |

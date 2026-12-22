@@ -417,3 +417,32 @@ func TestUnstartedReplacementDuringShrink(t *testing.T) {
 		})
 	}
 }
+
+func TestForeignStandbyStampStopsBeforeFirstClose(t *testing.T) {
+	t.Parallel()
+	for _, stamp := range []string{"malformed", "closed/other/hold/new-pod", "closed/group/hold/other"} {
+		t.Run(stamp, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				run := newGrowth(t)
+				drain := run.until(r.Drain)
+				ctx := t.Context()
+				worker := run.pods[3]
+				worker.Annotations[d.GateID] = stamp
+				must(t, run.rec.Client.Update(ctx, worker))
+				held := run.tick()
+				if why(held, "Blocked") != "RoutingChanged" || held.State.Pending.Issued {
+					t.Fatal("foreign standby stamp authorized a planned close")
+				}
+				leader := &corev1.Pod{}
+				must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[0]), leader))
+				if leader.Annotations[d.Ports] != "8200" || held.State.RouteID != drain.State.RouteID {
+					t.Fatal("closed the leader before checking the standby")
+				}
+				delete(worker.Annotations, d.GateID)
+				must(t, run.rec.Client.Update(ctx, worker))
+				run.until("AllMembersServing")
+			})
+		})
+	}
+}

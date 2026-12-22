@@ -120,6 +120,6 @@ func keepServing(jobs []work, cfg *r.Config) {
 		}
 		job.dispatch = nil
 		job.delay = wait.Jitter(cfg.ObservationInterval, 0.5)
-		job.report(false, "WaitingForServingPeer")
+		job.report(job.State.Pending != nil, "WaitingForServingPeer")
 	}
 }
