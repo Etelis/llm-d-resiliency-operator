@@ -48,5 +48,6 @@ export default {
       ],
     },
     {type: 'category', label: 'Reference', items: ['reference/upstream-versions']},
+    {type: 'category', label: 'Proposals', items: ['proposals/enginegroup-per-lws']},
   ],
 };

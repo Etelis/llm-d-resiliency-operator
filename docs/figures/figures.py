@@ -271,6 +271,41 @@ def architecture():
     s.save("architecture.svg")
 
 
+def lws_enginegroups():
+    s = Svg(1000, 440, "Namespace serving", "One elected manager watches every enrolled workload in this namespace.")
+    s.box(32, 94, 224, 78, "ConfigMap iro-config", ["Confirmation and growth limits"], tone="grey")
+    s.box(368, 94, 234, 78, "IRO Deployment", ["Queue by LWS name", "Decide for each replica"], tone="blue")
+    s.box(
+        718,
+        94,
+        250,
+        78,
+        "Engine and routing gates",
+        ["Health and resize receipts", "Admission and traffic probes"],
+        tone="green",
+    )
+    s.arrow([(256, 133), (368, 133)], C["grey"], "settings", (312, 124))
+    s.arrow([(602, 133), (718, 133)], C["green"], "read and act", (660, 124))
+    s.arrow([(446, 222), (446, 172)], C["grey"], "watch", (432, 201), anchor="end")
+    s.arrow([(524, 172), (524, 198), (843, 198), (843, 222)], C["blue"], "write status", (678, 190))
+    s.box(32, 278, 224, 102, "DisaggregatedSet", ["deepseek", "Two roles"], tone="grey")
+    s.line(256, 329, 309, 329, C["grey"])
+    s.rect(368, 222, 234, 194, C["grey"], C["grey_bg"])
+    s.rect(718, 222, 250, 194, C["blue"], C["blue_bg"])
+    s.text(382, 248, "LeaderWorkerSets", 15, bold=True)
+    s.text(732, 248, "EngineGroups", 15, C["blue"], bold=True)
+    for y, role, mode, entries in (
+        (262, "prefill", "Observe", "P0"),
+        (338, "decode", "Recover", "D0 and D1"),
+    ):
+        mid = y + 29
+        s.arrow([(309, 329), (309, mid), (368, mid)], C["grey"], "owns", (338, mid - 9))
+        s.box(381, y, 208, 60, f"ds-{role}", [f"Runs {entries}"], tone="grey", fill="#ffffff")
+        s.arrow([(602, mid), (718, mid)], C["grey"], "owns", (660, mid - 9))
+        s.box(731, y, 224, 60, f"ds-{role}  ({mode})", [f"Tracks {entries} in status"], tone="blue", fill="#ffffff")
+    s.save("lws-enginegroups.svg")
+
+
 def step():
     sequence(
         "controller-step.svg",
@@ -635,6 +670,7 @@ def engine():
 if __name__ == "__main__":
     for draw in (
         architecture,
+        lws_enginegroups,
         step,
         recovery_sequence,
         recovery_timeline,
