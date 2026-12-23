@@ -1559,3 +1559,36 @@ func TestRollingUpdateStartsNewRevision(t *testing.T) {
 		}
 	})
 }
+
+func TestPollWithoutPodEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newFlow(t)
+		run.until("AllMembersServing")
+		poll := func(reason string, delay time.Duration) {
+			t.Helper()
+			result, err := run.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: run.key})
+			must(t, err)
+			if got := why(run.read(), "Blocked"); got != reason || result.RequeueAfter != delay {
+				t.Fatalf("got %s and %s, want %s and %s", got, result.RequeueAfter, reason, delay)
+			}
+			time.Sleep(result.RequeueAfter)
+		}
+		poll("AllMembersServing", 3*time.Second)
+		run.fail()
+		poll("ConfirmingTerminalMember", 500*time.Millisecond)
+		// Elapsed time across a handover cannot confirm a single sample.
+		time.Sleep(2 * time.Second)
+		old := run.rec
+		run.rec = &enginegroup.Reconciler{
+			Client: old.Client, Reader: old.Reader, Namespace: old.Namespace, Source: old.Source,
+			Engine: old.Engine, Traffic: old.Traffic, Ops: old.Ops, Enabled: old.Enabled, Timeout: old.Timeout,
+		}
+		for range 4 {
+			poll("ConfirmingTerminalMember", 500*time.Millisecond)
+		}
+		poll("Drain", 500*time.Millisecond)
+		if len(run.calls) != 0 || run.read().State.Pending.Kind != r.Drain {
+			t.Fatal("expected a durable drain intent before any command")
+		}
+	})
+}

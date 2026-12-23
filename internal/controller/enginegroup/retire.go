@@ -11,7 +11,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -45,6 +44,14 @@ func replicas(group *api.EngineGroup, inv *r.Inventory) []work {
 }
 
 func (rec *Reconciler) withdraw(ctx context.Context, job *work, cfg *r.Config) error {
+	plan, err := r.Plan(&job.State, r.Observation{}, cfg, time.Now(), job.id)
+	if err != nil {
+		return err
+	}
+	if plan.Action != r.Withdraw {
+		job.apply(&plan)
+		return nil
+	}
 	// A prior offer authorizes only its exact compensating close, even after
 	// forward actions have been suspended. The observe Role cannot patch Pods.
 	done, err := rec.Ops.Withdraw(ctx, &job.Replica)
@@ -56,7 +63,7 @@ func (rec *Reconciler) withdraw(ctx context.Context, job *work, cfg *r.Config) e
 		job.hold("WithdrawalRequired")
 		return nil
 	}
-	job.delay = time.Second
+	job.delay = plan.RequeueAfter
 	if err != nil || !done {
 		return err
 	}
@@ -69,9 +76,10 @@ func (rec *Reconciler) withdraw(ctx context.Context, job *work, cfg *r.Config) e
 		job.hold("OfferWithdrawn")
 		return nil
 	}
-	if err := r.Finish(&job.State, nil, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+	if err := r.Finish(plan.Next, nil, cfg, job.id, time.Now()); err != nil {
 		return err
 	}
+	job.State = *plan.Next
 	if revoked {
 		job.report(true, "RouteRevoked")
 		return nil
@@ -100,10 +108,10 @@ func (rec *Reconciler) retire(ctx context.Context, job *work, cfg *r.Config, inv
 			return err
 		}
 		if inv != nil && inv.Mode == api.Recover && rec.Enabled && cfg != nil && r.CanWithdraw(st) {
-			if err := r.Stage(st, r.Observation{}, &r.Decision{Step: r.Withdraw}, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+			if err := r.Stage(st, r.Observation{}, &r.Decision{Step: r.Withdraw}, cfg, job.id, time.Now()); err != nil {
 				return err
 			}
-			clearObservation(&job.Replica, "LeaderReplaced")
+			job.clearObservation("LeaderReplaced")
 			job.report(false, r.Withdraw)
 			job.delay = cfg.ProgressInterval
 			return nil

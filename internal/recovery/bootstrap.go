@@ -9,13 +9,8 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
 
-func emptyHistory(status *api.ReplicaStatus) bool {
-	return len(status.Admitted) == 0 && status.Excluded == nil &&
-		status.GrowthClaim == "" && status.RouteID == "" && status.LastCommandID == ""
-}
-
-func bootstrapAllowed(status *api.ReplicaStatus, snap *Snapshot) bool {
-	if !emptyHistory(status) || status.Pending != nil || status.DrainID != "" || len(snap.Samples) < 2 {
+func bootstrapAllowed(snap *Snapshot) bool {
+	if len(snap.Samples) < 2 {
 		return false
 	}
 	for i := range snap.Samples {
@@ -32,9 +27,7 @@ func bootstrapAllowed(status *api.ReplicaStatus, snap *Snapshot) bool {
 // must wait for growth even if its predecessor never acknowledged launch.
 func bootProgress(status *api.ReplicaStatus, obs *Observation, now time.Time) Decision {
 	action := status.Pending
-	if !emptyHistory(status) || status.DrainID != action.ID || action.ID == "" || action.Issued ||
-		!action.Deadline.After(action.StartedAt.Time) || action.StartedAt.IsZero() ||
-		len(action.Joining) != len(obs.Snapshot.Samples) {
+	if len(action.Joining) != len(obs.Snapshot.Samples) {
 		return hold("InvalidBootstrap")
 	}
 	if obs.Started.Before(action.StartedAt.Time) {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -83,29 +84,40 @@ func retryRead(err error) bool {
 type work struct {
 	r.Replica
 	active   bool
+	serving  bool
 	remove   bool
 	delay    time.Duration
 	sample   observation
-	request  *r.Decision
-	dispatch *r.Topology
+	id       string
+	request  *r.Transition
+	dispatch *attempt
 }
 
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace != rec.Namespace {
 		return ctrl.Result{}, nil
 	}
-	group, inv, err := rec.Source.Load(ctx, req.NamespacedName)
+	// A failed pass can hide a healthy sample. Only an uninterrupted series
+	// of successful reads and writes can confirm the same terminal instance.
+	key := req.NamespacedName
+	prior, _ := rec.recent.LoadAndDelete(key)
+	group, inv, err := rec.Source.Load(ctx, key)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if group == nil {
-		rec.recent.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
-	key := req.NamespacedName
-	prior, _ := rec.recent.Load(key)
 	cached, hasPrior := prior.(map[types.UID]observation)
 	jobs := replicas(group, inv)
+	// The API list-map has no ordering. Keep status and its first blocked reason stable.
+	sort.Slice(jobs, func(i, j int) bool {
+		left, right := &jobs[i].State, &jobs[j].State
+		if left.LeaderPodName != right.LeaderPodName {
+			return left.LeaderPodName < right.LeaderPodName
+		}
+		return left.LeaderPodUID < right.LeaderPodUID
+	})
 	cfg, err := rec.config(ctx)
 	if retryRead(err) && group.DeletionTimestamp == nil {
 		return ctrl.Result{}, err
@@ -116,6 +128,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	}
 	workqueue.ParallelizeUntil(ctx, 8, len(jobs), func(i int) {
 		job := &jobs[i]
+		job.id = string(uuid.NewUUID())
 		if hasPrior {
 			job.sample = cached[job.State.LeaderPodUID]
 		}
@@ -146,21 +159,13 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 			next[job.State.LeaderPodUID] = job.sample
 		}
 		if job.dispatch != nil {
-			if job.State.Pending.Kind == r.Drain {
-				job.State.Pending.Issued = true
-				summarize(&job.Replica, job.sample.Snapshot, true)
-			}
+			job.apply(job.dispatch.plan)
 			sends = append(sends, job)
 		}
 		delay = min(delay, job.delay)
 	}
 	if err := rec.commit(ctx, group, inv, jobs); err != nil {
 		return ctrl.Result{}, err
-	}
-	if len(next) > 0 {
-		rec.recent.Store(key, next)
-	} else {
-		rec.recent.Delete(key)
 	}
 	if inv != nil && inv.Desired == 0 && len(jobs) == 0 {
 		return ctrl.Result{}, nil
@@ -172,7 +177,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		// Authorize a first close and send it in the same pass. Later retries
 		// must still find a serving peer while all gates remain published.
 		workqueue.ParallelizeUntil(ctx, 8, len(sends), func(i int) {
-			rec.send(ctx, sends[i], settings)
+			rec.send(ctx, sends[i])
 		})
 		// Retry only the result write, under the same version. Never
 		// repeat a dispatch or detach commands from leader cancellation.
@@ -181,6 +186,9 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		}); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+	if len(next) > 0 {
+		rec.recent.Store(key, next)
 	}
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
@@ -222,14 +230,15 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 		return nil
 	}
 	enabled := rec.Enabled && view.Mode == api.Recover
+	obs.Unstable = !view.Stable
 	obs.Published = enabled && st.RouteID != "" && rec.Traffic.Published(&job.Replica, &view.Target)
 	job.sample.Observation = obs
-	summarize(&job.Replica, obs.Snapshot, enabled)
 	if !enabled {
 		if st.Pending != nil || st.GrowthClaim != "" {
 			job.hold("RecoveryPaused")
 			return nil
 		}
+		job.summarize(obs.Snapshot, false)
 		reason := "ObserveOnly"
 		if view.Mode == api.Recover {
 			reason = "RecoveryDisabled"
@@ -241,7 +250,21 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 		job.hold("RecoveryUnsupported")
 		return nil
 	}
-	return rec.decide(ctx, job, cfg, view, obs)
+	plan, err := r.Plan(st, obs, cfg, time.Now(), job.id)
+	if err != nil {
+		return err
+	}
+	if !plan.NeedsAdmission && plan.Action == "" {
+		job.apply(&plan)
+		return nil
+	}
+	job.delay = plan.RequeueAfter
+	job.summarize(obs.Snapshot, true)
+	if plan.NeedsAdmission {
+		job.request = &plan
+		return nil
+	}
+	return rec.execute(ctx, job, cfg, view, &plan)
 }
 
 func eligible(group *r.Replica, view *r.Topology, snap *r.Snapshot) bool {
@@ -251,61 +274,17 @@ func eligible(group *r.Replica, view *r.Topology, snap *r.Snapshot) bool {
 }
 
 func (job *work) hold(reason string) {
-	job.sample = observation{}
-	if job.State.Pending == nil {
-		r.CancelClaim(&job.State)
-	} else if job.State.Pending.Kind == r.Resume {
-		r.Retract(&job.State, string(uuid.NewUUID()), time.Now())
-	}
-	clearObservation(&job.Replica, reason)
-	job.delay = 5 * time.Second
-	job.report(true, reason)
+	plan := r.Suspend(&job.State, reason, job.id, time.Now())
+	job.apply(&plan)
 }
 
-func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, obs r.Observation) error {
-	status := &job.State
-	now := time.Now()
-	decision := r.Decide(status, obs, cfg, now)
-	if decision.Step != r.Withdraw && servingRoute(status) && !obs.Published {
-		job.hold("RoutingChanged")
-		return nil
+func (job *work) apply(plan *r.Transition) {
+	job.State, job.delay = *plan.Next, plan.RequeueAfter
+	if plan.ClearObservation {
+		job.sample = observation{}
+		job.clearObservation(plan.Reason)
+	} else {
+		job.summarize(job.sample.Snapshot, true)
 	}
-	// A scaling or rolling LWS can still have healthy, published replicas.
-	// Keep observing them and allow a compensating close, but do not
-	// advance recovery while the workload controllers are catching up.
-	if !view.Stable && decision.Step != r.Ready && decision.Step != r.Withdraw && decision.Step != r.Hold {
-		decision = r.Decision{Step: r.Wait, Reason: "WaitingForWorkload"}
-	}
-	job.delay = cfg.ProgressInterval
-	blocked, reason := false, decision.Step
-	switch decision.Step {
-	case r.Execute, r.Launch:
-		return rec.execute(ctx, job, cfg, view, decision.Step)
-	case r.Hold:
-		if status.Pending != nil && status.Pending.Kind == r.Resume {
-			job.hold(decision.Reason)
-			return nil
-		}
-		blocked, reason, job.delay = true, decision.Reason, cfg.ObservationInterval
-	case r.Ready:
-		reason, job.delay = decision.Reason, cfg.ObservationInterval
-	case r.Wait:
-		reason = decision.Reason
-	case r.StopRepair:
-		blocked, reason = true, decision.Reason
-	case r.Reserve, r.Drain:
-		if status.Excluded != nil {
-			job.request = &decision
-			return nil
-		}
-	}
-	if err := r.Stage(status, obs, &decision, cfg, string(uuid.NewUUID()), now); err != nil {
-		return err
-	}
-	if status.Pending != nil && decision.Step != r.Hold && decision.Step != r.Wait {
-		reason = status.Pending.Kind
-	}
-	summarize(&job.Replica, obs.Snapshot, true)
-	job.report(blocked, reason)
-	return nil
+	job.report(plan.Blocked, plan.Reason)
 }

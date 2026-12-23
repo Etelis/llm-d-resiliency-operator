@@ -101,6 +101,8 @@ type Snapshot struct {
 }
 
 type Observation struct {
+	// Unstable means the workload is still scaling or rolling out.
+	Unstable bool
 	// Published is checked from live route metadata before each decision.
 	Published bool
 	Snapshot  *Snapshot

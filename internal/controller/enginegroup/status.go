@@ -17,17 +17,11 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-// A planned drain preserves verified service until the first close is authorized.
-func servingRoute(status *api.ReplicaStatus) bool {
-	a := status.Pending
-	return status.RouteID != "" && (a == nil || a.Kind == r.Replace || a.Kind == r.Drain && status.Excluded != nil && !a.Issued)
-}
-
-func summarize(group *r.Replica, snap *r.Snapshot, managed bool) {
-	status := &group.State
+func (job *work) summarize(snap *r.Snapshot, managed bool) {
+	status := &job.State
 	status.Faulted, status.Unknown = nil, nil
-	full := len(snap.Samples) == int(group.State.Size)
-	verified := managed && len(status.Admitted) > 0 && servingRoute(status)
+	full := len(snap.Samples) == int(status.Size)
+	verified := managed && len(status.Admitted) > 0 && r.ServingRoute(status)
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		switch sample.State {
@@ -74,8 +68,9 @@ func summarize(group *r.Replica, snap *r.Snapshot, managed bool) {
 	if !managed {
 		available, capacity = metav1.ConditionUnknown, metav1.ConditionUnknown
 	}
-	condition(group, "Available", available, health)
-	condition(group, "FullCapacity", capacity, health)
+	job.serving = verified
+	condition(&job.Replica, "Available", available, health)
+	condition(&job.Replica, "FullCapacity", capacity, health)
 }
 
 func condition(group *r.Replica, kind string, state metav1.ConditionStatus, reason string) {
@@ -84,11 +79,12 @@ func condition(group *r.Replica, kind string, state metav1.ConditionStatus, reas
 	})
 }
 
-func clearObservation(group *r.Replica, reason string) {
-	group.State.Faulted = nil
-	group.State.Unknown = nil
-	condition(group, "Available", metav1.ConditionUnknown, reason)
-	condition(group, "FullCapacity", metav1.ConditionUnknown, reason)
+func (job *work) clearObservation(reason string) {
+	job.serving = false
+	job.State.Faulted = nil
+	job.State.Unknown = nil
+	condition(&job.Replica, "Available", metav1.ConditionUnknown, reason)
+	condition(&job.Replica, "FullCapacity", metav1.ConditionUnknown, reason)
 }
 
 func (job *work) report(blocked bool, reason string) {

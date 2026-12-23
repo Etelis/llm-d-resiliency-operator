@@ -6,11 +6,7 @@ package enginegroup
 import (
 	"context"
 	"slices"
-	"time"
 
-	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -18,19 +14,26 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
+type budget struct {
+	used  int
+	ahead int
+	busy  bool
+}
+
 // Reserve first, then recheck the live set before admitting a planned
 // drain. The last claimant to write must see all earlier claims, including
 // retiring replicas. A failed resourceVersion check invalidates the pass.
-func (rec *Reconciler) claims(ctx context.Context, group *api.EngineGroup) (int, error) {
+func (rec *Reconciler) claims(ctx context.Context, group *api.EngineGroup) (budget, error) {
 	if group.Spec.Set.UID == "" || group.UID == "" || group.ResourceVersion == "" || group.DeletionTimestamp != nil ||
 		!slices.Contains(group.Finalizers, api.Finalizer) {
-		return 0, r.ErrCheckpoint
+		return budget{}, r.ErrCheckpoint
 	}
 	var groups api.EngineGroupList
 	if err := rec.Reader.List(ctx, &groups, client.InNamespace(group.Namespace)); err != nil {
-		return 0, err
+		return budget{}, err
 	}
-	seen, count := false, 0
+	seen := false
+	var count budget
 	for i := range groups.Items {
 		g := &groups.Items[i]
 		if g.Spec.Set.UID != group.Spec.Set.UID {
@@ -40,59 +43,81 @@ func (rec *Reconciler) claims(ctx context.Context, group *api.EngineGroup) (int,
 			seen = g.ResourceVersion == group.ResourceVersion
 		}
 		for j := range g.Status.Replicas {
-			if g.Status.Replicas[j].GrowthClaim != "" {
-				count++
+			switch g.Status.Replicas[j].GrowthClaim {
+			case "":
+				continue
+			case api.GrowthPending:
+				if g.UID < group.UID {
+					count.ahead++
+				}
+			default:
+				count.ahead++
+				count.busy = count.busy || g.UID == group.UID
 			}
+			count.used++
 		}
 	}
 	if !seen {
-		return 0, errStale
+		return budget{}, errStale
 	}
 	return count, nil
 }
 
+// A persisted reservation precedes a new request. UIDs break ties in
+// the list-map independently of API order or observation completion.
+func candidate(jobs []work) *work {
+	var first *work
+	for i := range jobs {
+		job := &jobs[i]
+		if job.request == nil {
+			continue
+		}
+		if first == nil || job.State.GrowthClaim == api.GrowthPending && first.State.GrowthClaim == "" ||
+			job.State.GrowthClaim == first.State.GrowthClaim && job.State.LeaderPodUID < first.State.LeaderPodUID {
+			first = job
+		}
+	}
+	return first
+}
+
 func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs []work, cfg *r.Config) {
-	if !slices.ContainsFunc(jobs, func(job work) bool { return job.request != nil }) {
+	first := candidate(jobs)
+	if first == nil {
 		return
 	}
-	// One drain per LWS. Multiple unacknowledged closes could otherwise
-	// wait on each other after the last unclaimed replica scales away.
-	busy := slices.ContainsFunc(group.Status.Replicas, func(st api.ReplicaStatus) bool {
-		return st.GrowthClaim == api.GrowthAdmitted
-	})
-	used, listErr := rec.claims(ctx, group)
-	if listErr != nil {
-		ctrl.LoggerFrom(ctx).Error(listErr, "read growth claims")
+	count, err := rec.claims(ctx, group)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "read growth claims")
 	}
 	for i := range jobs {
 		job := &jobs[i]
 		if job.request == nil {
 			continue
 		}
-		if listErr != nil {
+		if err != nil {
 			job.report(true, "GrowthDeferred")
 			job.delay = cfg.ObservationInterval
 			continue
 		}
-		if job.State.GrowthClaim == api.GrowthPending {
-			used--
-		}
-		if busy || used >= cfg.MaxConcurrentGrowthPerSet {
-			r.CancelClaim(&job.State)
-			job.delay = wait.Jitter(cfg.ObservationInterval, 0.5)
-			job.report(false, "GrowthLimitReached")
-			continue
-		}
-		if err := r.Stage(&job.State, job.sample.Observation, job.request, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
-			job.fail(group, "InvalidGrowthClaim")
-			if job.State.GrowthClaim != "" {
-				used++
-			}
-			continue
-		}
-		busy = true
-		job.report(false, job.request.Step)
+		count.apply(job, first == job, cfg)
 	}
+}
+
+// A tie chooses who keeps a pending claim, never who may skip a claim.
+// Every contender still needs a fresh list within the limit before draining.
+func (count budget) apply(job *work, first bool, cfg *r.Config) {
+	pending := job.State.GrowthClaim == api.GrowthPending
+	canReserve := first && !count.busy
+	limit := cfg.MaxConcurrentGrowthPerSet
+	if canReserve && (count.used < limit || pending && count.used == limit) {
+		job.apply(job.request)
+		return
+	}
+	if !canReserve || count.ahead >= limit {
+		r.CancelClaim(&job.State)
+	}
+	job.delay = cfg.ObservationInterval
+	job.report(false, "GrowthLimitReached")
 }
 
 func (job *work) firstClose() bool {
@@ -104,8 +129,7 @@ func (job *work) firstClose() bool {
 func keepServing(jobs []work, cfg *r.Config) {
 	for i := range jobs {
 		job := &jobs[i]
-		st := &job.State
-		if job.active && st.GrowthClaim == "" && servingRoute(st) && meta.IsStatusConditionTrue(st.Conditions, "Available") {
+		if job.active && job.serving && job.State.GrowthClaim == "" {
 			return
 		}
 	}
@@ -119,7 +143,7 @@ func keepServing(jobs []work, cfg *r.Config) {
 			job.State.GrowthClaim = ""
 		}
 		job.dispatch = nil
-		job.delay = wait.Jitter(cfg.ObservationInterval, 0.5)
+		job.delay = cfg.ObservationInterval
 		job.report(job.State.Pending != nil, "WaitingForServingPeer")
 	}
 }

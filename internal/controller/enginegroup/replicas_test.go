@@ -204,7 +204,12 @@ func (test *pair) Dispatch(ctx context.Context, _ *r.Target, st *api.ReplicaStat
 	return nil
 }
 
-func (*pair) Idle(context.Context, *r.Target, []api.Member) error { return nil }
+func (test *pair) Idle(context.Context, *r.Target, []api.Member) error {
+	if test.fail == "busy" && test.writes.Load() != 0 {
+		return errRejected
+	}
+	return nil
+}
 
 func (*pair) Published(_ *r.Replica, target *r.Target) bool {
 	return target.Endpoints[0].Stamp == "" && target.Endpoints[1].Ports == ""
@@ -542,4 +547,144 @@ func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
 			t.Fatal("expected only the emergency drain to proceed")
 		}
 	})
+}
+
+func TestGrowthChoiceByIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		reverse bool
+		pending bool
+	}{
+		{name: "reordered", reverse: true},
+		{name: "prior claim", pending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			test := newPair(t, r.Reserve)
+			group, _, err := test.Load(t.Context(), test.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := group.Status.Replicas
+			winner, claim := types.UID("leader0"), api.GrowthPending
+			if tc.pending {
+				rows[1].GrowthClaim = api.GrowthPending
+				winner, claim = rows[1].LeaderPodUID, api.GrowthAdmitted
+				cm := &corev1.ConfigMap{}
+				if err := test.store.Get(t.Context(), client.ObjectKey{Namespace: test.key.Namespace, Name: r.ConfigName}, cm); err != nil {
+					t.Fatal(err)
+				}
+				cm.Data = map[string]string{"maxConcurrentGrowthPerSet": "2"}
+				if err := test.store.Update(t.Context(), cm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.reverse {
+				slices.Reverse(rows)
+			}
+			if err := test.store.Status().Update(t.Context(), group); err != nil {
+				t.Fatal(err)
+			}
+			status := test.tick(t)
+			for i := range status.Replicas {
+				st := &status.Replicas[i]
+				want := ""
+				if st.LeaderPodUID == winner {
+					want = claim
+				}
+				if st.GrowthClaim != want {
+					t.Fatalf("leader %s claim %q, want %q (winner %s)", st.LeaderPodUID, st.GrowthClaim, want, winner)
+				}
+			}
+		})
+	}
+}
+
+func TestContendingReservations(t *testing.T) {
+	t.Parallel()
+	for _, uid := range []types.UID{"earlier", "later"} {
+		t.Run(string(uid), func(t *testing.T) {
+			t.Parallel()
+			test := newReplicas(t, r.Reserve, 1)
+			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthPending {
+				t.Fatal("missing initial reservation")
+			}
+			other := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
+				Name: "other", Namespace: test.key.Namespace, UID: uid, Finalizers: []string{api.Finalizer},
+			}, Spec: api.GroupSpec{Set: api.Ref{UID: "set"}}}
+			if err := test.store.Create(t.Context(), other); err != nil {
+				t.Fatal(err)
+			}
+			other.Status.Replicas = []api.ReplicaStatus{{GrowthClaim: api.GrowthPending}}
+			if err := test.store.Status().Update(t.Context(), other); err != nil {
+				t.Fatal(err)
+			}
+			want := api.GrowthPending
+			if uid < "group" {
+				want = ""
+			}
+			for range 2 {
+				st := test.tick(t).Replicas[0]
+				if st.GrowthClaim != want || st.Pending != nil || st.RouteID == "" {
+					t.Fatalf("claim %q while contending with %s, want %q and continued service", st.GrowthClaim, uid, want)
+				}
+			}
+			other.Status.Replicas = nil
+			if err := test.store.Status().Update(t.Context(), other); err != nil {
+				t.Fatal(err)
+			}
+			if want == "" && test.tick(t).Replicas[0].GrowthClaim != api.GrowthPending {
+				t.Fatal("admitted without reserving again")
+			}
+			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthAdmitted {
+				t.Fatal("did not progress after the other reservation cleared")
+			}
+		})
+	}
+}
+
+func TestConflictDoesNotHideAnInterruptedLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newReplicas(t, r.Ready, 1)
+		test.tick(t)
+		time.Sleep(time.Second)
+		test.samples[0].Samples[1].State = r.Serving
+		test.fail = "conflict"
+		_, err := test.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: test.key})
+		if !errors.Is(err, errRejected) {
+			t.Fatal("expected a rejected status update", err)
+		}
+		test.fail = ""
+		test.samples[0].Samples[1].State = r.Terminal
+		time.Sleep(time.Second)
+		if test.tick(t).Replicas[0].Pending != nil {
+			t.Fatal("confirmed a discontinuous loss across a conflicting status write")
+		}
+		for range 3 {
+			time.Sleep(500 * time.Millisecond)
+			if test.tick(t).Replicas[0].Pending != nil {
+				t.Fatal("confirmed before the new window elapsed")
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Drain {
+			t.Fatal("did not confirm the new loss")
+		}
+	})
+}
+
+func TestDrainProofExpiresDuringStatusWrite(t *testing.T) {
+	t.Parallel()
+	test := newReplicas(t, r.Pause, 1)
+	test.fail = "busy"
+	before := test.tick(t).Replicas[0].Pending
+	if before == nil || before.Issued || test.calls[0].Load() != 0 {
+		t.Fatal("sent a command after drain proof was lost")
+	}
+	test.fail = ""
+	after := test.tick(t).Replicas[0].Pending
+	if after == nil || !after.Issued || after.ID != before.ID || test.calls[0].Load() != 1 {
+		t.Fatal("did not resume the unsent command after fresh proof")
+	}
 }

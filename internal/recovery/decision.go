@@ -39,6 +39,7 @@ const (
 )
 
 type Decision struct {
+	RecheckAt    time.Time
 	Step         string
 	Reason       string
 	Removing     int32
@@ -129,7 +130,17 @@ func foreign(status *api.ReplicaStatus, snap *Snapshot) bool {
 // Decide uses only the checkpoint, a matched observation and an explicit time.
 // It never infers a successful resize from healthy peers alone.
 func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Time) Decision {
-	if cfg == nil || obs.Since.IsZero() || obs.Started.Before(obs.Since) || obs.Started.After(now) {
+	phase := PhaseOf(status)
+	switch phase {
+	case Invalid:
+		return hold("InvalidCheckpoint")
+	case Withdraw:
+		return Decision{Step: Execute}
+	}
+	if cfg == nil {
+		return hold("InvalidConfiguration")
+	}
+	if obs.Since.IsZero() || obs.Started.Before(obs.Since) || obs.Started.After(now) {
 		return hold("InvalidObservationTime")
 	}
 	snap := effective(status, obs.Snapshot)
@@ -141,7 +152,7 @@ func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Ti
 	if (confirmedLoss || changed) && CanWithdraw(status) {
 		return Decision{Step: Withdraw}
 	}
-	if status.Pending == nil && len(status.Admitted) > 0 && status.DrainID != "" && status.RouteID == "" {
+	if phase == Revoked {
 		if changed && reason == "" {
 			reason = "MemberChanged"
 		}
@@ -156,36 +167,37 @@ func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Ti
 	if foreign(status, snap) {
 		return hold("ForeignCommand")
 	}
-	if len(status.Admitted) == 0 {
-		if status.Pending != nil && status.Pending.Kind == Bootstrap {
-			return bootProgress(status, &obs, now)
-		}
+	switch phase {
+	case Bootstrap:
+		return bootProgress(status, &obs, now)
+	case Unbound:
 		all := slots(snap.Samples)
-		if bootstrapAllowed(status, snap) {
+		if bootstrapAllowed(snap) {
 			return Decision{Step: Bootstrap, Target: all}
 		}
-		if status.GrowthClaim != "" || status.Pending != nil || status.Excluded != nil ||
-			status.RouteID != "" || status.DrainID != "" ||
-			status.LastCommandID != "" || !snap.matches(all, Serving) {
+		if !snap.matches(all, Serving) {
 			return hold("ReconstructionRequired")
 		}
 		return Decision{Step: Adopt, Target: all}
 	}
-	if !snap.matches(status.Admitted) || status.Admitted[0].Slot != 0 {
+	if !snap.matches(status.Admitted) {
 		return hold("MemberChanged")
 	}
 	if confirmedLoss && canStop(status) {
 		return Decision{Step: StopRepair, Reason: reason}
 	}
-	if status.Pending != nil {
+	switch phase {
+	case ServingReduced, Reserving:
+		return reduced(status, snap)
+	case ServingFull:
+		return full(status, &obs, cfg)
+	default:
 		return progress(status, &obs, cfg, now)
 	}
-	if status.DrainID != "" || status.RouteID == "" {
-		return hold("IncompleteCheckpoint")
-	}
-	if status.Excluded != nil {
-		return reduced(status, snap)
-	}
+}
+
+func full(status *api.ReplicaStatus, obs *Observation, cfg *Config) Decision {
+	snap := obs.Snapshot
 	_, fault, reason := split(snap, status.Admitted)
 	if reason != "" {
 		return hold(reason)
@@ -196,8 +208,8 @@ func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Ti
 		}
 		return Decision{Step: Ready, Reason: "AllMembersServing"}
 	}
-	if !confirmed(&obs, cfg) {
-		return Decision{Step: Wait, Reason: "ConfirmingTerminalMember"}
+	if !confirmed(obs, cfg) {
+		return awaitingConfirmation(obs, cfg)
 	}
 	// A failed group is already unavailable. Never delay shrink behind a planned growth.
 	return Decision{Step: Drain, Removing: fault.Slot}
@@ -206,9 +218,14 @@ func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Ti
 // A late pause cannot reopen a closed route. An issued resize can still
 // change membership and retains its checkpoint until its outcome is known.
 func canStop(status *api.ReplicaStatus) bool {
-	a := status.Pending
-	return status.RouteID == "" && status.DrainID != "" && a != nil && a.ID != "" &&
-		(a.Kind == Pause || !a.Issued && (a.Kind == ScaleDown || a.Kind == ScaleUp || a.Kind == Verify))
+	switch PhaseOf(status) {
+	case Pause:
+		return true
+	case ScaleDown, ScaleUp, Verify:
+		return !status.Pending.Issued
+	default:
+		return false
+	}
 }
 
 // An issued drain can have a delayed gate patch even while every Pod
@@ -216,16 +233,18 @@ func canStop(status *api.ReplicaStatus) bool {
 func unusedGrowth(status *api.ReplicaStatus, obs *Observation) bool {
 	a := status.Pending
 	snap := obs.Snapshot
-	return a != nil && a.Kind == Drain && !a.Issued && a.ID != "" && len(a.Joining) == 1 &&
-		status.GrowthClaim == api.GrowthAdmitted && status.Excluded != nil && status.RouteID != "" && status.DrainID == "" &&
+	return a != nil && a.Kind == Drain && !a.Issued && status.Excluded != nil && PhaseOf(status) == Drain &&
 		obs.Published && snap != nil && snap.Expected == len(snap.Samples) &&
 		snap.matches(status.Admitted, Serving) && !snap.matches(a.Joining, Standby)
 }
 
 func CanWithdraw(status *api.ReplicaStatus) bool {
-	action := status.Pending
-	return status.RouteID != "" && status.DrainID == "" &&
-		(action == nil || action.ID != "" && (action.Kind == Drain || !action.Issued && action.Kind == Replace))
+	switch PhaseOf(status) {
+	case ServingFull, ServingReduced, Reserving, Drain, Replace:
+		return true
+	default:
+		return false
+	}
 }
 
 // The live Pod lookup can disprove an old route. It cannot authorize a
@@ -277,6 +296,10 @@ func terminalLoss(status *api.ReplicaStatus, snap *Snapshot) string {
 		lost = true
 	}
 	return ""
+}
+
+func awaitingConfirmation(obs *Observation, cfg *Config) Decision {
+	return Decision{Step: Wait, Reason: "ConfirmingTerminalMember", RecheckAt: obs.Since.Add(cfg.ConfirmWindow)}
 }
 
 func confirmed(obs *Observation, cfg *Config) bool {
@@ -337,14 +360,6 @@ func reduced(status *api.ReplicaStatus, snap *Snapshot) Decision {
 
 func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time.Time) Decision {
 	action := status.Pending
-	joining := 0
-	if action.Kind == ScaleUp || action.Kind == Drain && status.Excluded != nil {
-		joining = 1
-	}
-	if action.ID == "" || action.ID == status.LastCommandID || action.StartedAt.IsZero() ||
-		!action.Deadline.After(action.StartedAt.Time) || len(action.Joining) != joining {
-		return hold("InvalidCheckpoint")
-	}
 	if obs.Started.Before(action.StartedAt.Time) {
 		return Decision{Step: Wait, Reason: "AwaitingFreshSample"}
 	}
@@ -353,16 +368,10 @@ func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time
 			return d
 		}
 	}
-	if joining == 1 && status.GrowthClaim != api.GrowthAdmitted {
-		return hold("MissingGrowthClaim")
-	}
 	if !now.Before(action.Deadline.Time) && renewable(action) {
 		return Decision{Step: Renew, Reason: "RecheckingProof"}
 	}
 	if action.Kind == Pause || action.Kind == ScaleDown || action.Kind == ScaleUp {
-		if status.DrainID == "" || status.RouteID != "" {
-			return hold("DrainUnproven")
-		}
 		return command(status, obs.Snapshot, now)
 	}
 	if !now.Before(action.Deadline.Time) && action.Kind != Replace {
@@ -380,9 +389,6 @@ func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time
 			return hold("FaultChanged")
 		}
 	case Verify, Resume:
-		if status.DrainID == "" || status.RouteID != "" {
-			return hold("InvalidVerification")
-		}
 		if !obs.Snapshot.matches(status.Admitted, Serving) {
 			return verifyFault(status, obs, cfg)
 		}
@@ -395,9 +401,6 @@ func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time
 			return hold("IncompleteRoster")
 		}
 	case Replace:
-		if status.RouteID == "" || status.Excluded == nil || status.GrowthClaim != "" {
-			return hold("ReplacementMismatch")
-		}
 		switch next := reduced(status, obs.Snapshot); next.Step {
 		case Reserve:
 			return Decision{Step: Commit}
@@ -481,7 +484,7 @@ func verifyFault(status *api.ReplicaStatus, obs *Observation, cfg *Config) Decis
 		return hold("VerificationBlocked")
 	}
 	if !confirmed(obs, cfg) {
-		return Decision{Step: Wait, Reason: "ConfirmingTerminalMember"}
+		return awaitingConfirmation(obs, cfg)
 	}
 	return Decision{Step: Pause, Target: peers, Removing: lost.Slot}
 }
