@@ -20,7 +20,8 @@ full capacity. It restarts the whole group only when nothing else can work.
 > [design doc (WIP)](https://docs.google.com/document/d/1q4V2CcWMSrufy5LJE_Fv49kwCoFoPSTrBrrayzNxRqY/edit?usp=sharing),
 > [llm-d](https://github.com/llm-d/llm-d).
 
-The [EngineGroup draft](deploy/enginegroups/README.md) runs one elected controller per namespace and maintains one EngineGroup per enrolled LeaderWorkerSet.
+The [EngineGroup draft](deploy/enginegroups/README.md) runs one elected controller per namespace.
+It maintains one EngineGroup per enrolled LeaderWorkerSet.
 
 ## How it works
 
