@@ -65,10 +65,8 @@ func (run *flow) interceptStatus(fault string, compete func()) {
 }
 
 func TestIssueStatusWriteBoundary(t *testing.T) {
-	t.Parallel()
 	for _, fault := range []string{"before", "after", "policy", "deadline"} {
 		t.Run(fault, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")

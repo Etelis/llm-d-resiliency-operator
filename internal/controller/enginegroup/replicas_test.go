@@ -271,7 +271,6 @@ func TestSiblingsShareGrowthLimit(t *testing.T) {
 }
 
 func TestIndependentObservations(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, "")
 		test.fail = "timeout"
@@ -337,7 +336,6 @@ func (test *pair) admitPeerWorker(t *testing.T, state string) {
 }
 
 func TestGrowthListFailureDoesNotBlockShrink(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
 		test.fail = "list"
@@ -424,7 +422,6 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 }
 
 func TestPlannedDrainRefreshesHealthyPeer(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
 		test.admitPeerWorker(t, r.Serving)
@@ -458,7 +455,6 @@ func TestPlannedDrainRequiresCurrentInventory(t *testing.T) {
 }
 
 func TestIssuedDrainNeedsPeerBeforeFirstPatch(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
 		test.tick(t)
@@ -528,7 +524,6 @@ func TestInterruptedDrainRequiresItsOwnGateStamp(t *testing.T) {
 }
 
 func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		test := newPair(t, r.Reserve)
 		test.admitPeerWorker(t, r.Terminal)

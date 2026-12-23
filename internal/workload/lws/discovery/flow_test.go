@@ -350,7 +350,6 @@ func (run *flow) fail() {
 }
 
 func TestRecoveryThroughController(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
@@ -392,7 +391,6 @@ func TestRecoveryThroughController(t *testing.T) {
 }
 
 func TestNoBlindReplayOrRetirement(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -422,7 +420,6 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 }
 
 func TestWithdrawFailedOffer(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.badRoute = true
@@ -445,7 +442,6 @@ func TestWithdrawFailedOffer(t *testing.T) {
 }
 
 func TestConfigurationChangeRevokesOffer(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until(r.Resume)
@@ -468,7 +464,6 @@ func TestConfigurationChangeRevokesOffer(t *testing.T) {
 }
 
 func TestDisabledAndUnknownAreReadOnly(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.rec.Enabled = false
@@ -494,7 +489,6 @@ func TestDisabledAndUnknownAreReadOnly(t *testing.T) {
 }
 
 func TestDrainResumesAfterLongRequest(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -513,7 +507,6 @@ func TestDrainResumesAfterLongRequest(t *testing.T) {
 }
 
 func TestReloadBeforeDrain(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		settled := run.until("AllMembersServing")
@@ -537,7 +530,6 @@ func TestReloadBeforeDrain(t *testing.T) {
 }
 
 func TestInitialLaunchRetainsIdentity(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.instance = [4]string{}
@@ -569,7 +561,6 @@ func TestInitialLaunchRetainsIdentity(t *testing.T) {
 }
 
 func TestInitialRosterChangeBlocksLaunch(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.instance = [4]string{}
@@ -587,7 +578,6 @@ func TestInitialRosterChangeBlocksLaunch(t *testing.T) {
 }
 
 func TestReenrollmentPreservesCheckpoint(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -618,7 +608,6 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 }
 
 func TestReopenAfterFailedReducedOffer(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -636,7 +625,6 @@ func TestReopenAfterFailedReducedOffer(t *testing.T) {
 }
 
 func TestRouteDriftCannotReportServing(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -652,7 +640,6 @@ func TestRouteDriftCannotReportServing(t *testing.T) {
 }
 
 func TestConsecutiveRepairsPreserveSlotIdentity(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		prior := run.until("AllMembersServing")
@@ -685,7 +672,6 @@ func TestConsecutiveRepairsPreserveSlotIdentity(t *testing.T) {
 }
 
 func TestRequireIsolatedRecoveryPolicy(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		set := d.Set()
@@ -708,10 +694,8 @@ func TestRequireIsolatedRecoveryPolicy(t *testing.T) {
 }
 
 func TestReplacementDuringDrain(t *testing.T) {
-	t.Parallel()
 	for _, timing := range []string{"before-close", "after-shrink", "unscheduled", "assigned", "terminating"} {
 		t.Run(timing, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
@@ -797,10 +781,8 @@ func TestReplacementDuringDrain(t *testing.T) {
 }
 
 func TestReducedServiceWhileWorkerIsReplaced(t *testing.T) {
-	t.Parallel()
 	for _, stage := range []string{"terminating", "pending", "starting", "advertised", "survivor"} {
 		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				ctx := t.Context()
@@ -865,10 +847,8 @@ func (run *flow) createReplacement(stage string) {
 }
 
 func TestWithdrawUnrecoverableGroup(t *testing.T) {
-	t.Parallel()
 	for _, reason := range []string{"LeaderLost", "MultipleFailures"} {
 		t.Run(reason, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				before := run.until("AllMembersServing")
@@ -903,10 +883,8 @@ func TestWithdrawUnrecoverableGroup(t *testing.T) {
 }
 
 func TestSecondLossDuringWithdrawal(t *testing.T) {
-	t.Parallel()
 	for _, stage := range []string{"draining", "replacing", "reserved", "admitted"} {
 		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
@@ -967,7 +945,6 @@ func TestSecondLossDuringWithdrawal(t *testing.T) {
 }
 
 func TestEmergencyShrinkWhileAnotherReplicaGrows(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
@@ -983,10 +960,8 @@ func TestEmergencyShrinkWhileAnotherReplicaGrows(t *testing.T) {
 }
 
 func TestSecondLossDuringPause(t *testing.T) {
-	t.Parallel()
 	for _, stage := range []string{r.Pause, "CommandIssued", r.ScaleDown} {
 		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
@@ -1013,7 +988,6 @@ func TestSecondLossDuringPause(t *testing.T) {
 }
 
 func TestAmbiguousShrinkKeepsItsCommand(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -1052,7 +1026,6 @@ func (run *flow) occupy(initial *r.Replica) func() {
 }
 
 func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -1071,10 +1044,8 @@ func TestGrowthWaitsWithoutInterruptingReducedService(t *testing.T) {
 }
 
 func TestSecondLossDuringServiceCheck(t *testing.T) {
-	t.Parallel()
 	for _, stage := range []string{r.Verify, r.Resume} {
 		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
@@ -1122,7 +1093,6 @@ func (u unavailablePolicy) Get(ctx context.Context, key client.ObjectKey, object
 }
 
 func TestOpeningSurvivesReadErrorsAndPolicyReload(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until(r.Resume)
@@ -1172,7 +1142,6 @@ func (run *flow) setMode(group *r.Replica, mode string) {
 }
 
 func TestSuspendAfterLaunch(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		start := run.until(r.ScaleUp)
@@ -1199,7 +1168,6 @@ func TestSuspendAfterLaunch(t *testing.T) {
 }
 
 func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
@@ -1241,7 +1209,6 @@ func TestLiveEnrollmentOverridesPriorObservation(t *testing.T) {
 }
 
 func TestConditionSummary(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		group := &api.EngineGroup{}
@@ -1275,12 +1242,10 @@ func TestConditionSummary(t *testing.T) {
 }
 
 func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
-	t.Parallel()
 	for _, stage := range []string{
 		"missing", "pending", "running", "reduced", "restarted", "terminating", "stopped", "leader-stopped", "pair", "partial-drain",
 	} {
 		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				run := newFlow(t)
@@ -1370,7 +1335,6 @@ func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
 }
 
 func TestLeaderLossWhileWaitingForStandby(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -1390,7 +1354,6 @@ func TestLeaderLossWhileWaitingForStandby(t *testing.T) {
 }
 
 func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		before := run.until("AllMembersServing")
@@ -1423,7 +1386,6 @@ func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
 }
 
 func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		initial := run.until("AllMembersServing")
@@ -1459,7 +1421,6 @@ func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
 }
 
 func TestScalingPreservesVerifiedService(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		first := run.until("AllMembersServing")
@@ -1534,7 +1495,6 @@ func (run *flow) targetRevision(generation int64, revision string, size int32, t
 }
 
 func TestManagedLWSWaitsForFullRevision(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newRollingFlow(t, false)
 		run.targetRevision(2, "leaders-new", 2, "v2")
@@ -1545,7 +1505,6 @@ func TestManagedLWSWaitsForFullRevision(t *testing.T) {
 }
 
 func TestRollingUpdateStartsNewRevision(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newRollingFlow(t, true)
 		ctx := t.Context()
