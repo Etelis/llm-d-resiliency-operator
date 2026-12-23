@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="440" viewBox="0 0 1000 440" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="100%" height="100%" rx="8" fill="#ffffff"/>
+<text x="32.0" y="42.0" font-size="20" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Namespace serving</text>
+<text x="32.0" y="66.0" font-size="13" fill="#5f6368" text-anchor="start" xml:space="preserve">One elected manager watches every enrolled workload in this namespace.</text>
+<rect x="32.0" y="94.0" width="224.0" height="78.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<text x="46.0" y="118.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">ConfigMap iro-config</text>
+<text x="46.0" y="138.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Confirmation and growth limits</text>
+<rect x="368.0" y="94.0" width="234.0" height="78.0" rx="6" fill="#e8f0fe" stroke="#1a73e8" stroke-width="2"/>
+<text x="382.0" y="118.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">IRO Deployment</text>
+<text x="382.0" y="138.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Queue by LWS name</text>
+<text x="382.0" y="156.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Decide for each replica</text>
+<rect x="718.0" y="94.0" width="250.0" height="78.0" rx="6" fill="#e6f4ea" stroke="#1e8e3e" stroke-width="2"/>
+<text x="732.0" y="118.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Engine and routing gates</text>
+<text x="732.0" y="138.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Health and resize receipts</text>
+<text x="732.0" y="156.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Admission and traffic probes</text>
+<path d="M 256.0 133.0 L 368.0 133.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="368.0,133.0 358.8,136.9 358.8,129.1" fill="#5f6368"/>
+<text x="312.0" y="124.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">settings</text>
+<path d="M 602.0 133.0 L 718.0 133.0" fill="none" stroke="#1e8e3e" stroke-width="1.8"/>
+<polygon points="718.0,133.0 708.8,136.9 708.8,129.1" fill="#1e8e3e"/>
+<text x="660.0" y="124.0" font-size="12" fill="#1e8e3e" text-anchor="middle" xml:space="preserve">read and act</text>
+<path d="M 446.0 222.0 L 446.0 172.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="446.0,172.0 449.9,181.2 442.1,181.2" fill="#5f6368"/>
+<text x="432.0" y="201.0" font-size="12" fill="#5f6368" text-anchor="end" xml:space="preserve">watch</text>
+<path d="M 524.0 172.0 L 524.0 198.0 L 843.0 198.0 L 843.0 222.0" fill="none" stroke="#1a73e8" stroke-width="1.8"/>
+<polygon points="843.0,222.0 839.1,212.8 846.9,212.8" fill="#1a73e8"/>
+<text x="678.0" y="190.0" font-size="12" fill="#1a73e8" text-anchor="middle" xml:space="preserve">write status</text>
+<rect x="32.0" y="278.0" width="224.0" height="102.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<text x="46.0" y="302.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">DisaggregatedSet</text>
+<text x="46.0" y="322.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">deepseek</text>
+<text x="46.0" y="340.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Two roles</text>
+<line x1="256.0" y1="329.0" x2="309.0" y2="329.0" stroke="#5f6368" stroke-width="1.5"/>
+<rect x="368.0" y="222.0" width="234.0" height="194.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<rect x="718.0" y="222.0" width="250.0" height="194.0" rx="6" fill="#e8f0fe" stroke="#1a73e8" stroke-width="2"/>
+<text x="382.0" y="248.0" font-size="15" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">LeaderWorkerSets</text>
+<text x="732.0" y="248.0" font-size="15" fill="#1a73e8" text-anchor="start" font-weight="700" xml:space="preserve">EngineGroups</text>
+<path d="M 309.0 329.0 L 309.0 291.0 L 368.0 291.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="368.0,291.0 358.8,294.9 358.8,287.1" fill="#5f6368"/>
+<text x="338.0" y="282.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">owns</text>
+<rect x="381.0" y="262.0" width="208.0" height="60.0" rx="6" fill="#ffffff" stroke="#5f6368" stroke-width="2"/>
+<text x="395.0" y="286.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">ds-prefill</text>
+<text x="395.0" y="306.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Runs P0</text>
+<path d="M 602.0 291.0 L 718.0 291.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="718.0,291.0 708.8,294.9 708.8,287.1" fill="#5f6368"/>
+<text x="660.0" y="282.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">owns</text>
+<rect x="731.0" y="262.0" width="224.0" height="60.0" rx="6" fill="#ffffff" stroke="#1a73e8" stroke-width="2"/>
+<text x="745.0" y="286.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">ds-prefill  (Observe)</text>
+<text x="745.0" y="306.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Tracks P0 in status</text>
+<path d="M 309.0 329.0 L 309.0 367.0 L 368.0 367.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="368.0,367.0 358.8,370.9 358.8,363.1" fill="#5f6368"/>
+<text x="338.0" y="358.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">owns</text>
+<rect x="381.0" y="338.0" width="208.0" height="60.0" rx="6" fill="#ffffff" stroke="#5f6368" stroke-width="2"/>
+<text x="395.0" y="362.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">ds-decode</text>
+<text x="395.0" y="382.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Runs D0 and D1</text>
+<path d="M 602.0 367.0 L 718.0 367.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="718.0,367.0 708.8,370.9 708.8,363.1" fill="#5f6368"/>
+<text x="660.0" y="358.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">owns</text>
+<rect x="731.0" y="338.0" width="224.0" height="60.0" rx="6" fill="#ffffff" stroke="#1a73e8" stroke-width="2"/>
+<text x="745.0" y="362.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">ds-decode  (Recover)</text>
+<text x="745.0" y="382.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Tracks D0 and D1 in status</text>
+</svg>
