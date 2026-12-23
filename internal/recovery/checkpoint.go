@@ -108,7 +108,7 @@ func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *
 
 // CancelClaim can only abandon a request that never authorized a drain.
 func CancelClaim(status *api.ReplicaStatus) {
-	if status.GrowthClaim == api.GrowthPending {
+	if status.GrowthClaim == api.GrowthPending && PhaseOf(status) == Reserving {
 		status.GrowthClaim = ""
 	}
 }

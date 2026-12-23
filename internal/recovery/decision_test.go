@@ -5,7 +5,6 @@ package recovery_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -155,37 +154,36 @@ func TestInPlaceRecovery(t *testing.T) {
 				t.Helper()
 				counter++
 				obs.Started = obs.Started.Add(2 * time.Second)
-				// Reconstruct from the actual wire status at every decision.
-				data, err := json.Marshal(status)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if bytes.Count(data, []byte(`"uid":"pod-0"`)) != 1 {
-					t.Fatalf("repeated the leader identity during %s", want)
-				}
-				status = &api.ReplicaStatus{}
-				if err := json.Unmarshal(data, status); err != nil {
-					t.Fatal(err)
-				}
+				obs.Published = status.RouteID != ""
 				got := r.Decide(status, obs, cfg, obs.Started)
 				if got.Step != want {
 					t.Fatalf("step %d want %s got %+v checkpoint %+v", counter, want, got, status)
 				}
 				nextID := fmt.Sprintf("op-%d", counter)
-				switch got.Step {
-				case r.Execute:
-					kind := status.Pending.Kind
-					if kind == r.Pause || kind == r.ScaleDown || kind == r.ScaleUp {
-						status.Pending.Issued = true
-						return
+				plan := replay(t, status, obs, cfg, nextID)
+				status = plan.Next
+				if want != r.Execute && want != r.Launch {
+					if plan.Action != "" {
+						t.Fatalf("sent %s while staging %s", plan.Action, want)
 					}
-					if err := r.Finish(status, obs.Snapshot, cfg, nextID, obs.Started); err != nil {
-						t.Fatal(err)
-					}
-				case r.Launch:
 					return
+				}
+				if want == r.Launch {
+					if plan.Action != r.Launch {
+						t.Fatal("standby launch missing")
+					}
+					return
+				}
+				if plan.Action != status.Pending.Kind {
+					t.Fatalf("action %q for checkpoint %s", plan.Action, status.Pending.Kind)
+				}
+				switch plan.Action {
+				case r.Pause, r.ScaleDown, r.ScaleUp:
+					if !status.Pending.Issued {
+						t.Fatal("command issued without a checkpoint")
+					}
 				default:
-					if err := r.Stage(status, obs, &got, cfg, nextID, obs.Started); err != nil {
+					if err := r.Finish(status, obs.Snapshot, cfg, nextID, obs.Started); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -286,6 +284,11 @@ func TestWithdrawRequiresFreshTerminalEvidence(t *testing.T) {
 	if a := status.Pending; a == nil || a.Kind != r.Withdraw || a.OfferID != "initial" ||
 		a.ID != "close" || status.RouteID != "initial" || len(a.Joining) != 0 {
 		t.Fatal("withdrawal lost its exact authority")
+	}
+	// Closing that exact offer remains safe if policy or engine reads disappear.
+	again := replay(t, status, r.Observation{Started: obs.Started.Add(time.Hour)}, nil, "later")
+	if again.Action != r.Withdraw || again.Next.Pending.OfferID != "initial" || again.Next.Pending.ID != "close" {
+		t.Fatal("lost authority to close the recorded offer", again)
 	}
 	if err := r.Finish(status, nil, &cfg, "later", obs.Started); err != nil {
 		t.Fatal(err)
@@ -494,6 +497,58 @@ func TestShrinkRejectsAmbiguousReplacement(t *testing.T) {
 			}
 			if got := r.Decide(status, obs, cfg, obs.Started); got.Step != r.Hold && got.Step != r.Withdraw {
 				t.Fatal("advanced without a distinct unstarted replacement", got)
+			}
+		})
+	}
+}
+
+func TestInvalidCheckpointCannotAdvance(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"claim without standby", "drain on closed route", "receipts before issue", "issued verification", "wrong admission",
+		"pending without exclusion", "invalid withdrawal", "missing member",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			st, obs := incident()
+			cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute}
+			st.RouteID, st.DrainID = "", "closed"
+			action := &api.Action{
+				Kind: r.ScaleDown, ID: "resize", Removing: 3, StartedAt: metav1.NewMicroTime(obs.Since),
+				Deadline: metav1.NewMicroTime(obs.Since.Add(time.Minute)),
+			}
+			st.Pending = action
+			switch name {
+			case "claim without standby":
+				st.RouteID, st.DrainID, st.GrowthClaim, st.Pending = "open", "", api.GrowthAdmitted, nil
+				obs.Snapshot.Samples[3].State = r.Serving
+			case "pending without exclusion":
+				st.RouteID, st.DrainID, st.GrowthClaim, st.Pending = "open", "", api.GrowthPending, nil
+			case "invalid withdrawal":
+				action.Kind, action.Removing, action.OfferID, action.Issued = r.Withdraw, 0, "offer", true
+			case "missing member":
+				st.Size = 5
+			case "drain on closed route":
+				action.Kind = r.Drain
+			case "receipts before issue":
+				action.Completed = []int32{0}
+				for i := range 3 {
+					obs.Snapshot.Samples[i].State = r.Paused
+				}
+			case "issued verification":
+				action.Kind, action.Removing, action.Issued = r.Verify, 0, true
+				obs.Snapshot.Samples[3].State = r.Serving
+			case "wrong admission":
+				st.LeaderPodUID = "other-leader"
+				for i := range 3 {
+					obs.Snapshot.Samples[i].State = r.Paused
+				}
+			}
+			obs.Published = true
+			plan, err := r.Plan(st, obs, cfg, obs.Started, "unused")
+			if err != nil || !plan.Blocked || plan.Reason != "InvalidCheckpoint" || plan.Action != "" ||
+				r.ServingRoute(st) || !bytes.Equal(wire(t, st), wire(t, plan.Next)) {
+				t.Fatalf("inconsistent checkpoint advanced: %+v, %v", plan, err)
 			}
 		})
 	}

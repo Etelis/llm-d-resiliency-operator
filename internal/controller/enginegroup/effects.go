@@ -9,8 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"k8s.io/apimachinery/pkg/util/uuid"
-
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -56,34 +54,43 @@ func (rec *Reconciler) fence(ctx context.Context, group *r.Replica, cfg *r.Confi
 }
 
 type attempt struct {
-	group *r.Replica
-	cfg   *r.Config
-	view  *r.Topology
-	step  string
+	group  *r.Replica
+	cfg    *r.Config
+	view   *r.Topology
+	plan   *r.Transition
+	sample *observation
+	id     string
 }
 
 func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (*r.Snapshot, error) {
 	started := time.Now()
 	snapshot := rec.Engine.Observe(ctx, &run.view.Target)
 	obs := r.Observation{
-		Snapshot: snapshot, Started: started, Since: started,
+		Snapshot: snapshot, Started: started, Since: run.sample.since(snapshot, started),
+		Unstable:  !run.view.Stable,
 		Published: run.group.State.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target),
 	}
-	if !eligible(run.group, run.view, snapshot) || r.Decide(&run.group.State, obs, run.cfg, time.Now()).Step != run.step {
+	if !eligible(run.group, run.view, snapshot) {
+		return nil, errStale
+	}
+	plan, err := r.Plan(&run.group.State, obs, run.cfg, time.Now(), run.id)
+	if err != nil || plan.Action != run.plan.Action {
 		return nil, errStale
 	}
 	return snapshot, rec.fence(ctx, run.group, run.cfg, run.view)
 }
 
-func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, step string) error {
-	group := &job.Replica
+func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, plan *r.Transition) error {
+	// Keep the pre-issue checkpoint for the last read after authorization.
+	before := job.Replica
+	group := &before
 	action := group.State.Pending
 	if action == nil || action.ID == "" {
 		return r.ErrCheckpoint
 	}
 	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
 	defer cancel()
-	run := &attempt{group: group, cfg: cfg, view: view, step: step}
+	run := &attempt{group: group, cfg: cfg, view: view, plan: plan, sample: &job.sample, id: job.id}
 	switch action.Kind {
 	case r.Drain, r.Resume, r.Verify, r.Bootstrap:
 		if action.Kind == r.Verify && group.State.DrainID != action.ID {
@@ -96,8 +103,7 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 				job.hold("RoutingChanged")
 				return nil
 			}
-			job.dispatch = view
-			job.report(false, r.Drain)
+			job.dispatch = run
 			return nil
 		}
 		if _, err := rec.refresh(bounded, run); err != nil {
@@ -130,13 +136,8 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 	}
 	// Command issue shares a status write with siblings. Delay its final
 	// read until after that write so a slow sibling cannot stale the proof.
-	if step == r.Execute && (action.Kind == r.Pause || action.Kind == r.ScaleUp || action.Kind == r.ScaleDown) {
-		if action.Issued {
-			return r.ErrCheckpoint
-		}
-		action.Issued = true
-		job.dispatch = view
-		job.report(false, "CommandIssued")
+	if plan.Action == r.Pause || plan.Action == r.ScaleUp || plan.Action == r.ScaleDown {
+		job.dispatch = run
 		return nil
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
@@ -150,7 +151,7 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 	case r.Replace:
 		return retry(client.IgnoreNotFound(rec.Ops.Replace(bounded, group, view)))
 	case r.ScaleUp:
-		if step != r.Launch {
+		if plan.Action != r.Launch {
 			return r.ErrCheckpoint
 		}
 		if err := rec.Engine.Launch(bounded, &view.Target, &job.State); err != nil {
@@ -158,13 +159,16 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 		}
 		return nil
 	}
-	if err := r.Finish(&group.State, snapshot, cfg, string(uuid.NewUUID()), time.Now()); err != nil {
+	// A successful proof supplies a new observation, including the actual
+	// survivors to pause or a standby that vanished during the drain.
+	if err := r.Finish(plan.Next, snapshot, cfg, job.id, time.Now()); err != nil {
 		return err
 	}
-	summarize(group, snapshot, true)
+	job.State = *plan.Next
+	job.summarize(snapshot, true)
 	reason := "ServiceVerified"
-	if group.State.Pending != nil {
-		reason = group.State.Pending.Kind
+	if job.State.Pending != nil {
+		reason = job.State.Pending.Kind
 	}
 	job.report(false, reason)
 	return nil
@@ -219,31 +223,37 @@ func (rec *Reconciler) prove(ctx context.Context, run *attempt) string {
 	return ""
 }
 
+// A slow sibling or status write can outlive the original idle check.
+func (rec *Reconciler) authorized(ctx context.Context, run *attempt) bool {
+	if run.plan.Action != r.Drain && rec.prove(ctx, run) != "" {
+		return false
+	}
+	_, err := rec.refresh(ctx, run)
+	return err == nil
+}
+
 // A gate patch is conditional and repeatable. A command may only be
 // dispatched by its original issuer, after confirming the status write.
-func (rec *Reconciler) send(ctx context.Context, job *work, cfg *r.Config) {
-	action := job.State.Pending
+func (rec *Reconciler) send(ctx context.Context, job *work) {
+	run, action := job.dispatch, job.State.Pending
 	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
 	defer cancel()
-	run := &attempt{group: &job.Replica, cfg: cfg, view: job.dispatch, step: r.Execute}
-	if action.Kind == r.Drain {
-		if _, err := rec.refresh(bounded, run); err != nil {
-			return
+	if !rec.authorized(bounded, run) {
+		// Only the issuer can retract a known-unsent command under
+		// this resource version. A gate write may already be in flight.
+		if action.Kind != r.Drain {
+			action.Issued = false
+			job.report(false, "DispatchDeferred")
 		}
-		if _, err := rec.Ops.Route(bounded, &job.Replica, job.dispatch, false); err != nil {
+		return
+	}
+	if action.Kind == r.Drain {
+		if _, err := rec.Ops.Route(bounded, &job.Replica, run.view, false); err != nil {
 			job.report(false, "DrainDeferred")
 		}
 		return
 	}
-	// Only the issuer can retract a known-unsent command under this
-	// resource version. A lost reply requires fresh engine evidence.
-	action.Issued = false
-	if _, err := rec.refresh(bounded, run); err != nil {
-		job.report(false, "DispatchDeferred")
-		return
-	}
-	action.Issued = true
-	if err := rec.Engine.Dispatch(bounded, &job.dispatch.Target, &job.State); err != nil {
+	if err := rec.Engine.Dispatch(bounded, &run.view.Target, &job.State); err != nil {
 		job.report(false, "CommandUnconfirmed")
 	}
 }

@@ -48,6 +48,8 @@ One controller reconciles the LWS namespace and name. It watches the LWS, its En
 member Pods, the optional parent and `iro-config`. Pod readiness changes come from the kubelet.
 The reconciler also reads `/v1/fault_tolerance/status` and `/health` because a running Pod can
 change engine state without a Kubernetes update. `RequeueAfter` schedules the next check.
+The defaults are 3 seconds during normal service and 500 milliseconds during recovery. Confirming
+a terminal worker requires fresh observations of the same instance at least 2 seconds apart.
 An unavailable endpoint leaves the engine state unknown. Events report transitions for operators.
 
 The base assumes unauthenticated observation. For keyed engines, mount a Secret and set `--vllm-api-key-file`.
@@ -159,6 +161,9 @@ The controller reads enrollment and the probe model name from the live owner bef
 The model annotation selects the inference probe target. Changing it does not reload model weights.
 An invalid mode suspends recovery and preserves the binding. Status reports the mode observed for each role.
 Each entry records its own admitted roster, any exclusion, and at most one pending action with an ID and deadline.
+The reconciler derives the phase from this checkpoint. It uses the current observation, policy and
+time to choose the next checkpoint and at most one action per replica. Conditions and Events report
+the result. An inconsistent checkpoint blocks recovery with `InvalidCheckpoint`.
 The elected reconciler inspects replicas with bounded concurrency and writes their changes together
 through the status subresource. A resource version conflict discards the planned dispatches.
 Only the writer that records an issued command may send it after a fresh engine and membership check.
@@ -169,8 +174,10 @@ commands or deleting a worker. Failed replicas can shrink immediately while anot
 IRO admits one planned drain at a time per LWS. The `maxConcurrentGrowthPerSet` setting
 also bounds drains across LWS resources with the same set UID. Each candidate keeps serving
 at reduced capacity and writes `growthClaim: Pending`. It then reads a consistent, uncached list of
-EngineGroups in the namespace. All claims count, including those on retiring replicas. If the limit
-is exceeded, the candidate clears only its own pending claim and retries. Otherwise it records
+EngineGroups in the namespace. All claims count, including those on retiring replicas. Within an
+LWS, an existing reservation takes priority, with leader Pod UID breaking ties. If reservations
+exceed the set limit, admitted claims keep their slots. Pending claims yield in descending EngineGroup
+UID order. A candidate waits for a new list within the limit before it records
 `growthClaim: Admitted` and the drain together, conditional on the resource version it read.
 The last candidate must see all earlier outstanding claims. This also protects against a late write
 from an old manager. A lower limit applies to new admissions. A manager Lease elects the active writer.

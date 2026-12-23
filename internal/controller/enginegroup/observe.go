@@ -32,14 +32,22 @@ func (obs *observation) terminal() bool {
 func (rec *Reconciler) observe(ctx context.Context, job *work, view *r.Topology) r.Observation {
 	start := time.Now()
 	prev := &job.sample
-	same := prev.Snapshot != nil && prev.uid == job.UID && start.Before(prev.expires) && view.Target.Same(prev.target)
+	same := prev.Snapshot != nil && prev.uid == job.UID && view.Target.Same(prev.target)
 	snapshot := rec.Engine.Observe(ctx, &view.Target)
 	obs := r.Observation{Snapshot: snapshot, Started: start, Since: start}
-	if same && snapshot != nil && sameLosses(prev.Snapshot.Samples, snapshot.Samples) {
-		obs.Since = prev.Since
+	if same {
+		obs.Since = prev.since(snapshot, start)
 	}
 	job.sample = observation{Observation: obs, uid: job.UID, target: &view.Target, expires: start.Add(rec.timeout() + 2*job.delay)}
 	return obs
+}
+
+func (obs *observation) since(snapshot *r.Snapshot, start time.Time) time.Time {
+	if obs.Snapshot != nil && snapshot != nil && start.Before(obs.expires) &&
+		sameLosses(obs.Snapshot.Samples, snapshot.Samples) {
+		return obs.Since
+	}
+	return start
 }
 
 func (job *work) fail(group *api.EngineGroup, reason string) {
@@ -53,7 +61,7 @@ func (job *work) fail(group *api.EngineGroup, reason string) {
 	job.State, job.request, job.dispatch = st, nil, nil
 	job.delay = time.Second
 	job.sample = observation{}
-	clearObservation(&job.Replica, reason)
+	job.clearObservation(reason)
 	job.report(true, reason)
 }
 
