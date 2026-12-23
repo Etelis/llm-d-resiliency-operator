@@ -72,7 +72,6 @@ func tryWrite(t *testing.T, rt http.RoundTripper, method string, allowed bool) {
 }
 
 func TestRecoveryLeaseSuspension(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		lock := &simulatedLease{}
@@ -120,10 +119,8 @@ func TestRecoveryLeaseSuspension(t *testing.T) {
 }
 
 func TestRecoveryLeaseRevocation(t *testing.T) {
-	t.Parallel()
 	for _, mode := range []string{"foreign", "deleted", "during-renew", "first-ack-too-late", "wrong-identity", "released"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				lock := &simulatedLease{holder: "peer"}
 				guard := &recoveryLease{Interface: lock, stop: make(chan struct{})}

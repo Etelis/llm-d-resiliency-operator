@@ -44,10 +44,8 @@ func (run *flow) addStandby(uid types.UID) {
 }
 
 func TestStandbyDisappearsBeforeGrowth(t *testing.T) {
-	t.Parallel()
 	for _, phase := range []string{r.Drain, r.ScaleUp} {
 		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newGrowth(t)
 				old := run.until(phase)
@@ -76,7 +74,6 @@ func TestStandbyDisappearsBeforeGrowth(t *testing.T) {
 }
 
 func TestStandbyDisappearsAfterIssue(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		run.until(r.ScaleUp)
@@ -93,10 +90,8 @@ func TestStandbyDisappearsAfterIssue(t *testing.T) {
 }
 
 func TestLossDuringRestoration(t *testing.T) {
-	t.Parallel()
 	for _, phase := range []string{r.Verify, r.Resume} {
 		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newGrowth(t)
 				checkpoint := run.until(phase)
@@ -133,7 +128,6 @@ func checkRenewal(t *testing.T, before, after *api.Action) {
 }
 
 func TestUnissuedCommandAfterManagerOutage(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
 		run.until("AllMembersServing")
@@ -151,7 +145,6 @@ func TestUnissuedCommandAfterManagerOutage(t *testing.T) {
 }
 
 func TestStandbyRestartsBeforeGrowth(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		run.until(r.ScaleUp)
@@ -173,7 +166,6 @@ func TestStandbyRestartsBeforeGrowth(t *testing.T) {
 }
 
 func TestCompetingClaimBeforeDrain(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		claim := run.until(r.Reserve)
@@ -198,7 +190,6 @@ func TestCompetingClaimBeforeDrain(t *testing.T) {
 }
 
 func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		run := newGrowth(t)
 		drain := run.until(r.Drain)
@@ -235,10 +226,8 @@ func TestStandbyUnavailableBeforeFirstGateCloses(t *testing.T) {
 }
 
 func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
-	t.Parallel()
 	for _, timing := range []string{"before", "release", "after", "partial"} {
 		t.Run(timing, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newGrowth(t)
 				drain := run.until(r.Drain)
@@ -317,10 +306,8 @@ func TestStandbyTurnoverDoesNotStrandGrowth(t *testing.T) {
 }
 
 func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
-	t.Parallel()
 	for _, phase := range []string{"planned", "closing", "recreated", "unscheduled", "unsent", "issued"} {
 		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newGrowth(t)
 				claim := run.until(r.Drain)
@@ -377,10 +364,8 @@ func TestUnresponsiveStandbyDuringGrowth(t *testing.T) {
 }
 
 func TestUnstartedReplacementDuringShrink(t *testing.T) {
-	t.Parallel()
 	for _, phase := range []string{r.Drain, r.Pause, r.ScaleDown} {
 		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newFlow(t)
 				run.until("AllMembersServing")
@@ -419,10 +404,8 @@ func TestUnstartedReplacementDuringShrink(t *testing.T) {
 }
 
 func TestForeignStandbyStampStopsBeforeFirstClose(t *testing.T) {
-	t.Parallel()
 	for _, stamp := range []string{"malformed", "closed/other/hold/new-pod", "closed/group/hold/other"} {
 		t.Run(stamp, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				run := newGrowth(t)
 				drain := run.until(r.Drain)
