@@ -41,22 +41,40 @@ func Plan(current *api.ReplicaStatus, obs Observation, cfg *Config, now time.Tim
 	if decision.Step != Withdraw && ServingRoute(current) && !obs.Published {
 		return Suspend(current, "RoutingChanged", id, now), nil
 	}
+	if current.Pending != nil && current.IncidentDeadline == nil && decision.Step != Withdraw && decision.Step != Hold {
+		return Suspend(current, "MissingIncidentBudget", id, now), nil
+	}
+	if exhausted(current, now) {
+		switch decision.Step {
+		case Execute, Launch, Replay, Renew, Reserve, Drain, Replace, Pause, Restore:
+			decision = hold("IncidentExhausted")
+		}
+	}
 	if obs.Unstable && decision.Step != Ready && decision.Step != Withdraw && decision.Step != Hold {
 		decision = Decision{Step: Wait, Reason: "WaitingForWorkload"}
 	}
-	if decision.Step == Hold && current.Pending != nil && current.Pending.Kind == Resume {
+	if current.Pending != nil && current.Pending.Kind == Resume &&
+		(decision.Step == Hold || current.Pending.Issued && decision.Step == Wait) {
 		return Suspend(current, decision.Reason, id, now), nil
 	}
 
 	next := current.DeepCopy()
 	plan := Transition{Next: next, Reason: decision.Reason, RequeueAfter: cfg.ProgressInterval}
 	switch decision.Step {
-	case Execute, Launch:
+	case Execute, Launch, Replay:
 		action := next.Pending
+		switch action.Kind {
+		case Pause, ScaleDown, ScaleUp, Bootstrap, Replace:
+			next.AttemptsRemaining--
+		}
 		plan.Action, plan.Reason = action.Kind, action.Kind
 		switch {
 		case decision.Step == Launch:
+			action.LaunchAuthorized = true
 			plan.Action = Launch
+		case decision.Step == Replay:
+			action.RetrySlots = decision.Participants
+			plan.Reason = "RetryingAbsentRecipients"
 		case action.Kind == Pause || action.Kind == ScaleDown || action.Kind == ScaleUp:
 			if action.Issued {
 				return Transition{}, ErrCheckpoint

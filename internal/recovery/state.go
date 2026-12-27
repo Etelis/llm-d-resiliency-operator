@@ -54,8 +54,10 @@ func validAction(action *api.Action, last string) bool {
 	resize := action.Kind == ScaleDown || action.Kind == ScaleUp
 	return action.ID != "" && action.ID != last && !action.StartedAt.IsZero() &&
 		(action.Kind == Withdraw || action.Deadline.After(action.StartedAt.Time)) &&
-		(!action.Issued || resize || action.Kind == Pause || action.Kind == Drain) &&
+		(!action.Issued || resize || action.Kind == Pause || action.Kind == Drain || action.Kind == Resume) &&
+		(!action.LaunchAuthorized || action.Kind == ScaleUp && action.Issued) &&
 		(len(action.Completed) == 0 || resize && action.Issued) &&
+		(len(action.RetrySlots) == 0 || action.Issued && (resize || action.Kind == Pause)) &&
 		(len(action.Participants) == 0 || action.Kind == Pause) &&
 		(action.Removing == 0 || action.Kind == Drain || action.Kind == Pause || action.Kind == ScaleDown) &&
 		(action.OfferID == "" || action.Kind == Withdraw)

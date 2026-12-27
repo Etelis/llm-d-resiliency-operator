@@ -70,7 +70,7 @@ func (opts *recoveryOptions) configure(options *ctrl.Options, legacy bool) error
 		return errors.New("recovery requires one namespace, --leader-elect and disabled --enable-engine-ft")
 	}
 	if len(validation.IsDNS1123Label(opts.container)) != 0 || opts.port < 1 || opts.port > 65535 ||
-		opts.port == opts.launcher || opts.resize && (opts.gateway == "" || opts.launcherKey == "") ||
+		opts.port == opts.launcher || opts.resize && (opts.gateway == "" || opts.gatewayKey == "" || opts.launcherKey == "") ||
 		!opts.resize && (opts.gateway != "" || opts.gatewayKey != "" || opts.launcherKey != "" || opts.bootstrap) {
 		return errors.New("invalid recovery container, gate port or router options")
 	}
@@ -82,19 +82,15 @@ func (opts *recoveryOptions) configure(options *ctrl.Options, legacy bool) error
 	return api.AddToScheme(options.Scheme)
 }
 
-func (opts *recoveryOptions) traffic(timeout time.Duration) (enginegroup.Traffic, error) {
-	token := ""
-	if opts.gatewayKey != "" {
-		data, err := os.ReadFile(opts.gatewayKey)
-		if err != nil {
-			return nil, err
-		}
-		token = strings.TrimSpace(string(data))
-		if token == "" {
-			return nil, errors.New("empty gateway token")
-		}
+func (opts *recoveryOptions) traffic(timeout time.Duration) (*routing.Verifier, error) {
+	if !opts.resize {
+		return routing.NewGateReader(opts.port, timeout, opts.lease.wrap)
 	}
-	return routing.New(opts.gateway, token, opts.port, timeout, opts.lease.wrap)
+	data, err := os.ReadFile(opts.gatewayKey)
+	if err != nil {
+		return nil, err
+	}
+	return routing.New(opts.gateway, strings.TrimSpace(string(data)), opts.port, timeout, opts.lease.wrap)
 }
 
 func parentsAvailable(mapper meta.RESTMapper) (bool, error) {
@@ -131,12 +127,9 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	if err != nil {
 		return err
 	}
-	var traffic enginegroup.Traffic
-	if opts.resize {
-		traffic, err = opts.traffic(engineOptions.Timeout)
-		if err != nil {
-			return err
-		}
+	traffic, err := opts.traffic(engineOptions.Timeout)
+	if err != nil {
+		return err
 	}
 	reader, writer := mgr.GetAPIReader(), mgr.GetClient()
 	src := discovery.Source{
@@ -146,7 +139,7 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	rec := &enginegroup.Reconciler{
 		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src, Engine: driver, Timeout: 2 * engineOptions.Timeout,
 		Traffic: traffic, Enabled: opts.resize,
-		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace, Port: opts.port},
+		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace, Port: opts.port, Gates: traffic},
 		Recorder: mgr.GetEventRecorder("iro-engine-group"),
 	}
 	affected := handler.EnqueueRequestsFromMapFunc(src.Affected)

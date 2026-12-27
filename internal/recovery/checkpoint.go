@@ -14,6 +14,7 @@ import (
 )
 
 var (
+	ErrGatePending  = errors.New("gate has not confirmed admission")
 	ErrCheckpoint   = errors.New("invalid recovery checkpoint")
 	ErrOfferChanged = errors.New("recorded route no longer matches Pod")
 )
@@ -29,8 +30,7 @@ func intent(kind, id string, cfg *Config, now time.Time, joining ...api.Member) 
 	}
 }
 
-// Stage records a decision. A command can only be sent by the reconcile
-// that successfully changes its intent from unissued to issued.
+// Stage records a decision before authorizing an effect.
 func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *Config, id string, now time.Time) error {
 	switch decision.Step {
 	case Reserve:
@@ -42,12 +42,20 @@ func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *
 		status.DrainID = id
 		status.Pending = intent(Bootstrap, id, cfg, now, decision.Target...)
 	case Adopt:
+		if len(decision.Target) == 0 {
+			return ErrCheckpoint
+		}
 		status.DrainID = id
 		status.Admitted = slices.Clone(decision.Target)
+		status.MembershipEpoch = status.Admitted[0].Instance
+		status.RosterDigest = RosterDigest(status.Admitted)
 		status.Pending = intent(Verify, id, cfg, now)
 	case StopRepair:
 		if !canStop(status) && !unusedGrowth(status, &obs) {
 			return ErrCheckpoint
+		}
+		if status.Pending.Kind == Drain && !status.Pending.Issued {
+			status.IncidentDeadline, status.AttemptsRemaining = nil, 0
 		}
 		status.Pending = nil
 		status.GrowthClaim = ""
@@ -87,7 +95,7 @@ func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *
 		status.Pending.Removing = decision.Removing
 	case Renew:
 		action := status.Pending
-		if action == nil || !renewable(action) {
+		if action == nil || !renewable(action) || status.IncidentDeadline == nil || exhausted(status, now) {
 			return ErrCheckpoint
 		}
 		action.StartedAt = metav1.NewMicroTime(now)
@@ -100,9 +108,15 @@ func Stage(status *api.ReplicaStatus, obs Observation, decision *Decision, cfg *
 		return Finish(status, obs.Snapshot, cfg, id, now)
 	case Ready, Hold, Wait:
 		CancelClaim(status)
+		return nil
 	default:
 		return ErrCheckpoint
 	}
+	switch decision.Step {
+	case Bootstrap, Adopt, Drain, Replace:
+		beginIncident(status, cfg, now)
+	}
+	bind(status)
 	return nil
 }
 
@@ -122,6 +136,7 @@ func Finish(status *api.ReplicaStatus, snap *Snapshot, cfg *Config, id string, n
 	}
 	switch action.Kind {
 	case Bootstrap:
+		status.MembershipEpoch, status.RosterDigest = action.ID, action.TargetDigest
 		status.Admitted = slots(snap.Samples)
 		status.Pending = intent(Verify, id, cfg, now)
 	case Drain:
@@ -133,7 +148,7 @@ func Finish(status *api.ReplicaStatus, snap *Snapshot, cfg *Config, id string, n
 			} else {
 				status.Pending = intent(Verify, id, cfg, now)
 			}
-			return nil
+			break
 		}
 		status.Pending = pauseIntent(Survivors(status), snap, cfg, id, now)
 		status.Pending.Removing = action.Removing
@@ -154,15 +169,21 @@ func Finish(status *api.ReplicaStatus, snap *Snapshot, cfg *Config, id string, n
 			status.Excluded = nil
 		}
 		status.LastCommandID = action.ID
+		status.MembershipEpoch, status.RosterDigest = action.ID, action.TargetDigest
 		status.Pending = intent(Verify, id, cfg, now)
 	case Verify:
 		status.Pending = intent(Resume, id, cfg, now)
 	case Resume:
+		if !action.Issued {
+			return ErrCheckpoint
+		}
+		status.IncidentDeadline, status.AttemptsRemaining = nil, 0
 		status.RouteID = action.ID
 		status.DrainID = ""
 		status.Pending = nil
 		status.GrowthClaim = ""
 	case Replace:
+		status.IncidentDeadline, status.AttemptsRemaining = nil, 0
 		status.Pending = nil
 	case Withdraw:
 		if action.OfferID == "" || len(status.Admitted) == 0 {
@@ -181,6 +202,7 @@ func Finish(status *api.ReplicaStatus, snap *Snapshot, cfg *Config, id string, n
 	default:
 		return ErrCheckpoint
 	}
+	bind(status)
 	return nil
 }
 

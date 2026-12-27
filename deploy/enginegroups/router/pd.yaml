@@ -4,6 +4,7 @@ plugins:
   - type: prefill-filter
   - type: decode-filter
   - type: endpoint-pin-filter
+  - type: prefill-revision-filter
   - type: max-score-picker
   - type: always-disagg-pd-decider
   - type: disagg-profile-handler
@@ -14,9 +15,10 @@ schedulingProfiles:
   - name: prefill
     plugins:
       - pluginRef: prefill-filter
+      - pluginRef: prefill-revision-filter
       - pluginRef: max-score-picker
   - name: decode
     plugins:
-      - pluginRef: decode-filter
       - pluginRef: endpoint-pin-filter
+      - pluginRef: decode-filter
       - pluginRef: max-score-picker

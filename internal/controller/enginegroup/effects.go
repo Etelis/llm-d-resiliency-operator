@@ -40,6 +40,10 @@ func (rec *Reconciler) fence(ctx context.Context, group *r.Replica, cfg *r.Confi
 		return errStale
 	}
 	kind := group.State.Pending.Kind
+	if kind == r.Drain && group.State.Excluded != nil && !rec.Traffic.DrainStarted(group, &expected.Target) &&
+		(live.Policy != expected.Policy || live.Policy.Unsettled || live.Policy.Invalid) {
+		return errStale
+	}
 	if (kind == r.ScaleUp || kind == r.Drain && group.State.Excluded != nil) && group.State.GrowthClaim != api.GrowthAdmitted {
 		return errStale
 	}
@@ -54,27 +58,29 @@ func (rec *Reconciler) fence(ctx context.Context, group *r.Replica, cfg *r.Confi
 }
 
 type attempt struct {
-	group  *r.Replica
-	cfg    *r.Config
-	view   *r.Topology
-	plan   *r.Transition
-	sample *observation
-	id     string
+	group    *r.Replica
+	cfg      *r.Config
+	view     *r.Topology
+	plan     *r.Transition
+	sample   *observation
+	peer     *work
+	peerLost bool
+	id       string
 }
 
 func (rec *Reconciler) refresh(ctx context.Context, run *attempt) (*r.Snapshot, error) {
-	started := time.Now()
-	snapshot := rec.Engine.Observe(ctx, &run.view.Target)
-	obs := r.Observation{
-		Snapshot: snapshot, Started: started, Since: run.sample.since(snapshot, started),
-		Unstable:  !run.view.Stable,
-		Published: run.group.State.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target),
-	}
-	if !eligible(run.group, run.view, snapshot) {
+	obs := rec.read(ctx, run.sample, run.group.UID, &run.view.Target, run.cfg.ProgressInterval)
+	snapshot := obs.Snapshot
+	if !eligible(run.group, run.view, snapshot) || !boundedSnapshot(snapshot, run.group.State.Size) {
+		*run.sample = observation{}
 		return nil, errStale
 	}
+	obs.Unstable = !run.view.Stable
+	obs.Published = run.group.State.RouteID != "" && rec.Traffic.Published(run.group, &run.view.Target)
+	run.sample.Observation = obs
 	plan, err := r.Plan(&run.group.State, obs, run.cfg, time.Now(), run.id)
-	if err != nil || plan.Action != run.plan.Action {
+	if err != nil || plan.Action != run.plan.Action ||
+		!slices.Equal(plan.Next.Pending.RetrySlots, run.plan.Next.Pending.RetrySlots) {
 		return nil, errStale
 	}
 	return snapshot, rec.fence(ctx, run.group, run.cfg, run.view)
@@ -107,57 +113,62 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 			return nil
 		}
 		if _, err := rec.refresh(bounded, run); err != nil {
+			if action.Kind == r.Resume && action.Issued {
+				job.retract(cfg, "PromotionChanged")
+				return nil
+			}
 			return retry(err)
 		}
 		done, err := rec.Ops.Route(bounded, group, view, false)
+		if err != nil && action.Kind == r.Resume {
+			job.retract(cfg, "PromotionChanged")
+			return nil
+		}
 		if err != nil || !done {
 			return retry(err)
 		}
-		if action.Kind == r.Resume {
-			if err := rec.Traffic.Opened(bounded, group, &view.Target, action.ID); err != nil {
-				job.report(false, "WaitingForGates")
-				return nil
-			}
-			if err := rec.fence(bounded, group, cfg, view); err != nil {
-				return retry(err)
-			}
-			done, err = rec.Ops.Route(bounded, group, view, true)
-			if err != nil || !done {
-				return retry(err)
-			}
+		if action.Kind == r.Resume && !rec.promote(bounded, job, run) {
+			return nil
 		}
 	case r.Replace, r.Pause, r.ScaleDown, r.ScaleUp:
 	default:
 		return r.ErrCheckpoint
 	}
+	if next := action.EvictionRetryAt; action.Kind == r.Replace && next != nil && time.Now().Before(next.Time) {
+		job.delay = min(cfg.ObservationInterval, time.Until(next.Time))
+		return nil
+	}
+	start := time.Now()
 	if reason := rec.prove(bounded, run); reason != "" {
+		job.pinFailed = reason == "AwaitingRoutedDecode"
+		if action.Kind == r.Resume {
+			job.retract(cfg, reason)
+			return nil
+		}
 		job.report(false, reason)
 		return nil
 	}
+	switch action.Kind {
+	case r.Resume:
+		job.proof = proofFor(group, view.Target.Model, action.ID, start, cfg)
+	case r.Replace:
+		job.proof = proofFor(group, view.Target.Model, group.State.RouteID, start, cfg)
+	}
 	// Command issue shares a status write with siblings. Delay its final
 	// read until after that write so a slow sibling cannot stale the proof.
-	if plan.Action == r.Pause || plan.Action == r.ScaleUp || plan.Action == r.ScaleDown {
+	if plan.Action == r.Pause || plan.Action == r.ScaleUp || plan.Action == r.ScaleDown ||
+		plan.Action == r.Launch || plan.Action == r.Bootstrap || plan.Action == r.Replace {
 		job.dispatch = run
 		return nil
 	}
 	// Probes may take seconds. Never use pre-probe engine state as authority.
 	snapshot, err := rec.refresh(bounded, run)
 	if err != nil {
+		if action.Kind == r.Resume {
+			job.retract(cfg, "PromotionChanged")
+			return nil
+		}
 		return retry(err)
-	}
-	switch action.Kind {
-	case r.Bootstrap:
-		return retry(rec.Engine.Launch(bounded, &view.Target, &group.State))
-	case r.Replace:
-		return retry(client.IgnoreNotFound(rec.Ops.Replace(bounded, group, view)))
-	case r.ScaleUp:
-		if plan.Action != r.Launch {
-			return r.ErrCheckpoint
-		}
-		if err := rec.Engine.Launch(bounded, &view.Target, &job.State); err != nil {
-			job.report(false, "LaunchUnconfirmed")
-		}
-		return nil
 	}
 	// A successful proof supplies a new observation, including the actual
 	// survivors to pause or a standby that vanished during the drain.
@@ -172,6 +183,56 @@ func (rec *Reconciler) execute(ctx context.Context, job *work, cfg *r.Config, vi
 	}
 	job.report(false, reason)
 	return nil
+}
+
+func (job *work) retract(cfg *r.Config, reason string) {
+	job.hold(reason)
+	job.delay = cfg.ProgressInterval
+}
+
+// Persist authorization after every private pin and before any gate opens.
+// Each later pass revalidates the roster and patches at most one Pod.
+func (rec *Reconciler) promote(ctx context.Context, job *work, run *attempt) bool {
+	group, view := run.group, run.view
+	action := group.State.Pending
+	if !action.Issued {
+		err := rec.Traffic.Candidate(ctx, group, &view.Target, action.ID)
+		switch {
+		case errors.Is(err, r.ErrGatePending):
+			job.report(false, "WaitingForGates")
+		case err != nil:
+			job.retract(run.cfg, "AwaitingRoutedDecode")
+		default:
+			if _, err := rec.refresh(ctx, run); err != nil {
+				job.retract(run.cfg, "PromotionChanged")
+				return false
+			}
+			job.State = *run.plan.Next
+			job.State.Pending.Issued = true
+			job.report(false, "PromotionAuthorized")
+		}
+		return false
+	}
+	if err := rec.Traffic.Opened(ctx, group, &view.Target, action.ID); err != nil {
+		if !errors.Is(err, r.ErrGatePending) || slices.ContainsFunc(view.Target.Endpoints, func(ep r.Endpoint) bool {
+			return ep.Ports != ""
+		}) {
+			job.retract(run.cfg, "PromotionChanged")
+			return false
+		}
+		job.report(false, "WaitingForGates")
+		return false
+	}
+	if err := rec.fence(ctx, group, run.cfg, view); err != nil {
+		job.retract(run.cfg, "PromotionChanged")
+		return false
+	}
+	done, err := rec.Ops.Route(ctx, group, view, true)
+	if err != nil {
+		job.retract(run.cfg, "PromotionChanged")
+		return false
+	}
+	return done
 }
 
 func retry(err error) error {
@@ -228,28 +289,70 @@ func (rec *Reconciler) authorized(ctx context.Context, run *attempt) bool {
 	if run.plan.Action != r.Drain && rec.prove(ctx, run) != "" {
 		return false
 	}
-	_, err := rec.refresh(ctx, run)
-	return err == nil
+	snapshot, err := rec.refresh(ctx, run)
+	if err != nil {
+		return false
+	}
+	// A prior writer may have authorized a first close without reaching the gate.
+	if run.plan.Action == r.Drain && run.group.State.Excluded != nil {
+		joining := run.group.State.Pending.Joining[0]
+		sample := &snapshot.Samples[joining.Slot]
+		// A qualified successor permits settlement of an already authorized
+		// drain. Finish will verify the reduced route without starting it.
+		return sample.State == r.Standby && (sample.Member == joining || run.group.State.Pending.Issued)
+	}
+	return true
 }
 
-// A gate patch is conditional and repeatable. A command may only be
-// dispatched by its original issuer, after confirming the status write.
+func minDeadline(action time.Time, timeout time.Duration) time.Time {
+	if limit := time.Now().Add(timeout); limit.Before(action) {
+		return limit
+	}
+	return action
+}
+
+// Refresh after persisting authorization and charging the attempt.
 func (rec *Reconciler) send(ctx context.Context, job *work) {
 	run, action := job.dispatch, job.State.Pending
-	bounded, cancel := context.WithDeadline(ctx, action.Deadline.Time)
+	bounded, cancel := context.WithDeadline(ctx, minDeadline(action.Deadline.Time, rec.timeout()))
 	defer cancel()
 	if !rec.authorized(bounded, run) {
 		// Only the issuer can retract a known-unsent command under
 		// this resource version. A gate write may already be in flight.
+		if action.Kind == r.Replace {
+			job.unverified()
+		}
 		if action.Kind != r.Drain {
-			action.Issued = false
+			action.Issued = run.group.State.Pending.Issued
 			job.report(false, "DispatchDeferred")
 		}
 		return
 	}
 	if action.Kind == r.Drain {
+		if !rec.permitClose(bounded, run) {
+			if !run.group.State.Pending.Issued {
+				job.State = run.group.State
+				job.State.Pending, job.State.GrowthClaim = nil, ""
+				job.State.IncidentDeadline, job.State.AttemptsRemaining = nil, 0
+				job.summarize(job.sample.Snapshot, true)
+			}
+			job.report(true, "WaitingForServingPeer")
+			return
+		}
 		if _, err := rec.Ops.Route(bounded, &job.Replica, run.view, false); err != nil {
 			job.report(false, "DrainDeferred")
+		}
+		return
+	}
+	switch run.plan.Action {
+	case r.Launch, r.Bootstrap:
+		if err := rec.Engine.Launch(bounded, &run.view.Target, &job.State); err != nil {
+			job.report(false, "LaunchUnconfirmed")
+		}
+		return
+	case r.Replace:
+		if err := rec.evict(bounded, job, run.view, run.cfg); err != nil {
+			job.report(false, "ReplacementDeferred")
 		}
 		return
 	}

@@ -114,7 +114,7 @@ func TestLossDuringRestoration(t *testing.T) {
 func (run *flow) expireUnsent(phase string) {
 	run.t.Helper()
 	before := run.until(phase)
-	time.Sleep(10 * time.Minute)
+	time.Sleep(time.Until(before.State.Pending.Deadline.Time) + time.Second)
 	renewed := run.tick()
 	checkRenewal(run.t, before.State.Pending, renewed.State.Pending)
 }

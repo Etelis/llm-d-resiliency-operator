@@ -198,6 +198,8 @@ spec:
                               type: string
                             instance:
                               type: string
+                            launcherID:
+                              type: string
                             pod:
                               properties:
                                 name:
@@ -226,6 +228,10 @@ spec:
                             - slot
                           type: object
                         type: array
+                      attemptsRemaining:
+                        format: int32
+                        minimum: 0
+                        type: integer
                       conditions:
                         items:
                           description: Condition contains details for one aspect of the current state of this API Resource.
@@ -294,6 +300,8 @@ spec:
                             type: string
                           instance:
                             type: string
+                          launcherID:
+                            type: string
                           pod:
                             properties:
                               name:
@@ -341,6 +349,9 @@ spec:
                           - Pending
                           - Admitted
                         type: string
+                      incidentDeadline:
+                        format: date-time
+                        type: string
                       lastCommandID:
                         type: string
                       leaderPodName:
@@ -353,6 +364,8 @@ spec:
                           intent and helps make sure that UIDs and names do not get conflated.
                         minLength: 1
                         type: string
+                      membershipEpoch:
+                        type: string
                       pendingAction:
                         properties:
                           completed:
@@ -362,6 +375,11 @@ spec:
                             type: array
                           deadline:
                             format: date-time
+                            type: string
+                          evictionRetryAt:
+                            format: date-time
+                            type: string
+                          expectedEpoch:
                             type: string
                           id:
                             type: string
@@ -379,6 +397,8 @@ spec:
                                 containerID:
                                   type: string
                                 instance:
+                                  type: string
+                                launcherID:
                                   type: string
                                 pod:
                                   properties:
@@ -420,6 +440,8 @@ spec:
                               - ScaleUp
                               - Withdraw
                             type: string
+                          launchAuthorized:
+                            type: boolean
                           offerID:
                             type: string
                           participants:
@@ -432,8 +454,15 @@ spec:
                             format: int32
                             minimum: 1
                             type: integer
+                          retrySlots:
+                            items:
+                              format: int32
+                              type: integer
+                            type: array
                           startedAt:
                             format: date-time
+                            type: string
+                          targetDigest:
                             type: string
                         required:
                           - deadline
@@ -441,12 +470,46 @@ spec:
                           - kind
                           - startedAt
                         type: object
+                      retirement:
+                        properties:
+                          id:
+                            description: ID authorizes only the compensating close of this replica's recorded offer.
+                            type: string
+                          isolatedPodUIDs:
+                            description: IsolatedPodUIDs records independently verified exits or isolation of original participants.
+                            items:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              type: string
+                            maxItems: 257
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                          - id
+                        type: object
                       revision:
                         minLength: 1
+                        type: string
+                      rosterDigest:
                         type: string
                       routeID:
                         description: RouteID identifies the last verified admission of the current members.
                         type: string
+                      routeProof:
+                        description: RouteProof is the last successful public probe of this route and roster.
+                        properties:
+                          expiresAt:
+                            format: date-time
+                            type: string
+                          startedAt:
+                            format: date-time
+                            type: string
+                        required:
+                          - expiresAt
+                          - startedAt
+                        type: object
                       size:
                         format: int32
                         maximum: 256

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscaling "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -63,7 +64,7 @@ func setup(t *testing.T) (*d.Source, *unstructured.Unstructured, *unstructured.U
 	}}
 	scheme := runtime.NewScheme()
 	for _, fn := range []func(*runtime.Scheme) error{
-		api.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme,
+		api.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, autoscaling.AddToScheme,
 	} {
 		if err := fn(scheme); err != nil {
 			t.Fatal(err)

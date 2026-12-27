@@ -11,8 +11,13 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import transport
 
 LISTEN = "0.0.0.0"  # noqa: S104  # The controller reaches the launcher on the Pod network.
 
@@ -27,6 +32,12 @@ def key(path):
 class Launcher:
     def __init__(self, env, args):
         self.uid = env["POD_UID"]
+        self.boot = uuid.uuid4().hex
+        self.group = env.get("LWS_GROUP_KEY", "")
+        self.checker = env.get("IRO_TRANSPORT_CHECK", "")
+        self.cache = Path(
+            env.get("HF_HUB_CACHE", Path(env.get("HF_HOME", "~/.cache/huggingface")) / "hub")
+        ).expanduser()
         self.ip = str(ipaddress.ip_address(env["POD_IP"]))
         self.rank = int(env["LWS_WORKER_INDEX"])
         self.size = int(env["LWS_GROUP_SIZE"])
@@ -47,7 +58,7 @@ class Launcher:
         if self.stamp.exists():
             try:
                 prior = json.loads(self.stamp.read_text())
-                self.validate(prior)
+                self.validate(prior, prior=True)
                 self.prior_id = prior["request_id"]
             except (OSError, ValueError, TypeError):
                 # A torn stamp still fences this Pod.
@@ -69,16 +80,83 @@ class Launcher:
             if pid == 0:
                 return False
 
-    def status(self):
+    def weights(self, model):
+        name = self.args[0]
+        if "--served-model-name" in self.args:
+            name = self.args[self.args.index("--served-model-name") + 1]
+        if not model or model != name:
+            raise ValueError("wrong served model")
+        root = Path(self.args[0])
+        if not root.is_absolute():
+            revision = self.args[self.args.index("--revision") + 1]
+            if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+                raise ValueError("model revision must be pinned")
+            root = self.cache / ("models--" + self.args[0].replace("/", "--")) / "snapshots" / revision
+        if not json.loads((root / "config.json").read_text()):
+            raise ValueError("missing model configuration")
+        index = root / "model.safetensors.index.json"
+        files = set(json.loads(index.read_text())["weight_map"].values()) if index.is_file() else {"model.safetensors"}
+        if not files:
+            raise ValueError("empty checkpoint")
+        for filename in files:
+            if Path(filename).name != filename:
+                raise ValueError("invalid weight shard")
+            with (root / filename).open("rb") as stream:
+                if not stream.read(1):
+                    raise ValueError("empty weight shard")
+
+    def preflight(self, model, peers):
+        try:
+            if (
+                (self.checker != "builtin" and not self.checker.startswith("/"))
+                or len(peers) != self.size - 1
+                or self.ip in peers
+            ):
+                return False
+            if len(set(peers)) != len(peers) or any(
+                ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local
+                for ip in map(ipaddress.ip_address, peers)
+            ):
+                return False
+            self.weights(model)
+            devices = sorted(str(p) for p in Path("/dev/infiniband").glob("uverbs*") if p.is_char_device())
+            gpus = sorted(str(p) for p in Path("/dev").glob("nvidia[0-9]*") if p.is_char_device())
+            if not devices or len(gpus) != 1:
+                return False
+            # The deployment tests its fabric and peer layout with the devices assigned to this Pod.
+            probe = {
+                "pod_uid": self.uid,
+                "rank": self.rank,
+                "ip": self.ip,
+                "peers": peers,
+                "model": model,
+                "args": self.args,
+                "devices": devices,
+                "gpus": gpus,
+            }
+            if self.checker == "builtin":
+                return transport.qualified(self.group, probe)
+            result = subprocess.run(
+                [self.checker], input=json.dumps(probe), text=True, capture_output=True, timeout=2, check=True
+            )
+            return json.loads(result.stdout) == {"compatible": True, "reachable": peers}
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            return False
+
+    def status(self, model="", peers=()):
         with self.lock:
             if self.process is None:
-                state = "unknown" if self.stamp.exists() else "standby"
+                state = "unknown"
+                if not self.stopping and not self.stamp.exists() and self.preflight(model, peers):
+                    state = "standby"
             elif self.process.poll() is None:
                 state = "started"
             else:
                 state = "dead" if self.descendants_gone() else "unknown"
             return {
-                "protocol": 1,
+                "protocol": 2,
+                "launcher_id": self.boot,
+                "qualified": state == "standby",
                 "pod_uid": self.uid,
                 "rank": self.rank,
                 "size": self.size,
@@ -87,15 +165,27 @@ class Launcher:
                 "request_id": self.request["request_id"] if self.request else self.prior_id,
             }
 
-    def validate(self, request):
+    def validate(self, request, prior=False):
         if not isinstance(request, dict) or set(request) != {
             "request_id",
+            "launcher_id",
+            "roster_digest",
+            "deadline_us",
+            "model",
+            "peers",
             "initial",
             "pod_uid",
             "master_ip",
             "rpc_port",
         }:
             raise ValueError("unexpected launch fields")
+        if not prior and request["launcher_id"] != self.boot:
+            raise ValueError("launcher replaced")
+        digest = request["roster_digest"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("invalid roster")
+        if type(request["deadline_us"]) is not int or not isinstance(request["peers"], list):
+            raise ValueError("invalid deadline or peer list")
         if request["pod_uid"] != self.uid or type(request["initial"]) is not bool:
             raise ValueError("wrong identity or launch type")
         if not isinstance(request["request_id"], str) or not 1 <= len(request["request_id"]) <= 128:
@@ -120,10 +210,21 @@ class Launcher:
                 if self.request != request:
                     raise ValueError("another round owns this Pod")
                 return
+            if not self.preflight(request["model"], request["peers"]):
+                raise ValueError("standby failed preflight")
             with socket.socket() as check:
                 check.bind((LISTEN, self.port))
             env = {**os.environ, "VLLM_API_KEY": self.engine_key}
             env.pop("IRO_LAUNCHER_KEY_FILE", None)
+            env["IRO_STATE_DIR"] = str(self.stamp.parent)
+            env["IRO_MEMBERSHIP"] = json.dumps(
+                {
+                    "pod_uid": self.uid,
+                    "launcher_id": self.boot,
+                    "epoch": request["request_id"],
+                    "roster_digest": request["roster_digest"],
+                }
+            )
             env.pop("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", None)
             if not request["initial"]:
                 env["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
@@ -155,10 +256,14 @@ class Launcher:
                 "--enable-fault-tolerance",
             ]
             # An ambiguous fork must never make this UID look like a fresh standby.
+            if request["deadline_us"] <= time.time_ns() // 1000:
+                raise ValueError("launch expired")
             with self.stamp.open("x") as stream:
                 json.dump(request, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if request["deadline_us"] <= time.time_ns() // 1000:
+                raise ValueError("launch expired")
             self.process = subprocess.Popen(command, env=env, start_new_session=True)
             self.request = dict(request)
 
@@ -184,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorized(self):
         launcher = self.server.launcher
-        if self.path != f"/ranks/{launcher.rank}":
+        if urlsplit(self.path).path != f"/ranks/{launcher.rank}":
             self.send_error(404)
             return False
         header = self.headers.get("Authorization", "")
@@ -196,7 +301,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized():
             return
-        data = json.dumps(self.server.launcher.status()).encode()
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        data = json.dumps(self.server.launcher.status(query.get("model", [""])[0], query.get("peer", []))).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
@@ -209,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 2048:
+            if not 0 < size <= 16384:
                 raise ValueError("invalid request size")
             self.server.launcher.launch(json.loads(self.rfile.read(size)))
         except (ValueError, TypeError, OSError, RecursionError):
@@ -224,7 +330,10 @@ def main():
     stopped = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stopped.set())
-    with ThreadingHTTPServer((LISTEN, int(os.environ.get("IRO_LAUNCHER_PORT", "9256"))), Handler) as server:
+    with (
+        transport.responder(launcher),
+        ThreadingHTTPServer((LISTEN, int(os.environ.get("IRO_LAUNCHER_PORT", "9256"))), Handler) as server,
+    ):
         server.launcher = launcher
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

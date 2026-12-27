@@ -43,23 +43,28 @@ func command(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision 
 		if !action.Issued && !snap.matches(peers, Waiting, Paused) {
 			return hold("PauseUnproven")
 		}
-		return resize(action, snap, peers, true, now)
+		return resize(status, snap, peers, true, now)
 	}
-	var toPause []int32
+	var toPause, missing []int32
+	unsettled := false
 	for _, member := range peers {
 		sample := &snap.Samples[member.Slot]
 		if sample.State == Serving {
 			toPause = append(toPause, member.Slot)
 		}
-		// A concurrent fault can park the same participant before it handles
-		// the pause. The resize requires the same idle proof for either state.
-		if action.Issued && slices.Contains(action.Participants, member.Slot) && sample.State != Paused && sample.State != Waiting {
-			return waiting(action, now)
+		if action.Issued && slices.Contains(action.Participants, member.Slot) {
+			if sample.AbsentID == action.ID && sample.PauseID == "" {
+				missing = append(missing, member.Slot)
+			} else if sample.PauseID != action.ID || sample.State != Paused && sample.State != Waiting {
+				unsettled = true
+			}
+		} else if action.Issued && sample.State == Serving {
+			return hold("UnexpectedServingMember")
 		}
 	}
 	if action.Issued {
-		if len(toPause) > 0 {
-			return hold("UnexpectedServingMember")
+		if len(missing) > 0 || unsettled {
+			return retryAbsent(action, now, missing)
 		}
 		return Decision{Step: Commit}
 	}
@@ -100,7 +105,7 @@ func grow(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision {
 	if candidate.Pod.UID == lost.Pod.UID || candidate.ContainerID == lost.ContainerID || candidate.Instance != "" {
 		return hold("InvalidStandby")
 	}
-	if action.Issued && current.Member.Instance == action.ID {
+	if action.LaunchAuthorized && current.Member.Instance == action.ID {
 		candidate.Instance = action.ID
 	}
 	if candidate != current.Member {
@@ -113,7 +118,10 @@ func grow(status *api.ReplicaStatus, snap *Snapshot, now time.Time) Decision {
 	if !standby && (current.Member.Instance != action.ID || current.State != Starting && current.State != Serving) {
 		return hold("LaunchUnproven")
 	}
-	return resize(action, snap, status.Admitted, current.State == Serving, now)
+	if current.State == Serving && (current.MembershipEpoch != action.ID || current.RosterDigest != action.TargetDigest) {
+		return hold("JoinUnproven")
+	}
+	return resize(status, snap, status.Admitted, current.State == Serving, now)
 }
 
 func waiting(action *api.Action, now time.Time) Decision {
@@ -123,7 +131,8 @@ func waiting(action *api.Action, now time.Time) Decision {
 	return Decision{Step: Wait, Reason: "AwaitingCommand"}
 }
 
-func resize(action *api.Action, snap *Snapshot, peers []api.Member, joined bool, now time.Time) Decision {
+func resize(status *api.ReplicaStatus, snap *Snapshot, peers []api.Member, joined bool, now time.Time) Decision {
+	action := status.Pending
 	if !action.Issued {
 		if !now.Before(action.Deadline.Time) {
 			return hold("ActionTimedOut")
@@ -131,25 +140,44 @@ func resize(action *api.Action, snap *Snapshot, peers []api.Member, joined bool,
 		return Decision{Step: Execute}
 	}
 	done := make([]int32, 0, len(peers))
-	allAccepted := true
+	var missing []int32
+	allPrepared, canReplay := true, !action.LaunchAuthorized
 	for _, member := range peers {
 		sample := &snap.Samples[member.Slot]
 		if sample.State == Terminal || sample.CommandState == Failed {
 			return hold("CommandFailed")
 		}
-		completed := slices.Contains(action.Completed, member.Slot)
-		if completed && (sample.CommandState == Running || sample.CommandID != "" && sample.CommandID != action.ID) {
+		completed := sample.CommandID == action.ID && sample.CommandState == Succeeded
+		if slices.Contains(action.Completed, member.Slot) && !completed {
 			return hold("CommandRegressed")
 		}
-		if sample.CommandID == action.ID && sample.CommandState == Succeeded {
-			completed = true
-		}
-		if completed && sample.CommandState != Running &&
-			(sample.CommandID == "" || sample.CommandID == action.ID && sample.CommandState == Succeeded) {
+		if completed {
+			if sample.MembershipEpoch != action.ID || sample.RosterDigest != action.TargetDigest {
+				return hold("RosterMismatch")
+			}
 			done = append(done, member.Slot)
-		} else if sample.CommandID != action.ID || sample.CommandState != Running {
-			allAccepted = false
+			allPrepared = false
+			canReplay = false
+			continue
 		}
+		if sample.MembershipEpoch != action.ExpectedEpoch || sample.RosterDigest != status.RosterDigest {
+			return hold("RosterMismatch")
+		}
+		if sample.CommandID != action.ID || sample.CommandState != Running || !sample.Prepared ||
+			sample.TargetDigest != action.TargetDigest || sample.State != Serving {
+			allPrepared = false
+		}
+		if sample.AbsentID == action.ID && sample.CommandID != action.ID &&
+			(action.Kind == ScaleUp && sample.State == Serving ||
+				action.Kind == ScaleDown && (sample.State == Paused || sample.State == Waiting)) {
+			missing = append(missing, member.Slot)
+		} else if sample.CommandID != action.ID || sample.CommandState != Running || sample.Prepared ||
+			sample.TargetDigest != action.TargetDigest {
+			canReplay = false
+		}
+	}
+	if len(missing) > 0 && !canReplay {
+		return hold("InconsistentReceipts")
 	}
 	if len(done) == len(peers) && joined && snap.matches(peers, Serving) {
 		return Decision{Step: Commit}
@@ -163,9 +191,9 @@ func resize(action *api.Action, snap *Snapshot, peers []api.Member, joined bool,
 		}
 		return Decision{Step: Wait, Reason: "AwaitingHealthyMembers"}
 	}
-	if allAccepted && action.Kind == ScaleUp && now.Before(action.Deadline.Time) &&
+	if allPrepared && action.Kind == ScaleUp && now.Before(action.Deadline.Time) &&
 		snap.Samples[action.Joining[0].Slot].State == Standby {
 		return Decision{Step: Launch}
 	}
-	return waiting(action, now)
+	return retryAbsent(action, now, missing)
 }

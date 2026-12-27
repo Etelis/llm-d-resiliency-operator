@@ -18,6 +18,7 @@ spec:
         labels:
           app.kubernetes.io/name: deepseek-decode
           iro.llm-d.ai/runtime: gated
+          llm-d.ai/role: decode
         annotations:
           llm-d.ai/active-ports: ""
       spec:
@@ -69,6 +70,12 @@ spec:
                     fieldPath: status.podIP
               - name: IRO_NIXL_REBUILD_ON_REJOIN
                 value: "1"
+              - name: IRO_TRANSPORT_CHECK
+                value: builtin
+              - name: LWS_GROUP_KEY
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/group-key']
               - name: IRO_STATE_DIR
                 value: /work
               - name: IRO_ENGINE_KEY_FILE
@@ -96,7 +103,7 @@ spec:
             image: iro:local
             imagePullPolicy: IfNotPresent
             command: ["/iro-gate"]
-            args: ["--engine-key-file=/auth/engine/token"]
+            args: ["--engine-key-file=/auth/engine/token", "--probe-key-file=/auth/router/token"]
             ports:
               - name: inference
                 containerPort: 8200
@@ -105,6 +112,22 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: LWS_TEMPLATE_REVISION
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/template-revision-hash']
+              - name: ROUTING_REVISION
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['disaggregatedset.x-k8s.io/revision']
+              - name: DISAGGREGATED_SET
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['disaggregatedset.x-k8s.io/name']
               - name: NVIDIA_VISIBLE_DEVICES
                 value: void
             securityContext:
@@ -127,7 +150,13 @@ spec:
               - name: engine-key
                 mountPath: /auth/engine
                 readOnly: true
+              - name: router-key
+                mountPath: /auth/router
+                readOnly: true
         volumes:
+          - name: router-key
+            secret:
+              secretName: iro-router-key
           - name: shm
             emptyDir:
               medium: Memory

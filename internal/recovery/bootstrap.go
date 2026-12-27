@@ -50,6 +50,10 @@ func bootProgress(status *api.ReplicaStatus, obs *Observation, now time.Time) De
 		}
 		switch sample.State {
 		case Serving:
+			if sample.MembershipEpoch != action.ID || !sample.Pristine ||
+				sample.RosterDigest != action.TargetDigest || action.TargetDigest == "" {
+				return hold("BootstrapMemberChanged")
+			}
 		case Standby, Starting:
 			ready = false
 		default:

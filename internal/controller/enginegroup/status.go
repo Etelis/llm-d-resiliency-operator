@@ -5,8 +5,10 @@ package enginegroup
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -51,7 +53,7 @@ func (job *work) summarize(snap *r.Snapshot, managed bool) {
 	switch {
 	case full && (!managed || verified) && status.Excluded == nil:
 		health = "Healthy"
-		if managed {
+		if managed && !job.sample.Unstable {
 			capacity = metav1.ConditionTrue
 		}
 	case verified && status.Excluded != nil:
@@ -81,6 +83,7 @@ func condition(group *r.Replica, kind string, state metav1.ConditionStatus, reas
 
 func (job *work) clearObservation(reason string) {
 	job.serving = false
+	job.State.RouteProof = nil
 	job.State.Faulted = nil
 	job.State.Unknown = nil
 	condition(&job.Replica, "Available", metav1.ConditionUnknown, reason)
@@ -137,7 +140,7 @@ func aggregate(group *api.EngineGroup, inv *r.Inventory, jobs []work) api.GroupS
 		available, capacity, reason = metav1.ConditionUnknown, metav1.ConditionUnknown, "ServiceUnverified"
 	case result.AvailableReplicas > 0:
 		available, reason = metav1.ConditionTrue, "ReducedCapacity"
-		if full == inv.Desired && int64(result.ObservedReplicas) == inv.Desired {
+		if inv.Unmanaged == 0 && !inv.Policy.Unsettled && full == inv.Desired && int64(result.ObservedReplicas) == inv.Desired {
 			capacity, reason = metav1.ConditionTrue, "AllMembersServing"
 		}
 	}
@@ -148,6 +151,15 @@ func aggregate(group *api.EngineGroup, inv *r.Inventory, jobs []work) api.GroupS
 	}
 	set("Available", available, reason)
 	set("FullCapacity", capacity, reason)
+	if inv != nil && inv.Unmanaged > 0 {
+		issue = "CheckpointCapacityExceeded"
+		meta.SetStatusCondition(&result.Conditions, metav1.Condition{
+			Type: "EnrollmentLimited", Status: metav1.ConditionTrue, Reason: issue, ObservedGeneration: group.Generation,
+			Message: fmt.Sprintf("%d replicas unmanaged due to checkpoint size or identity limits", inv.Unmanaged),
+		})
+	} else if meta.FindStatusCondition(result.Conditions, "EnrollmentLimited") != nil {
+		set("EnrollmentLimited", metav1.ConditionFalse, "WithinCheckpointLimits")
+	}
 	if issue != "" {
 		blocked, reason = metav1.ConditionTrue, issue
 	}
@@ -165,6 +177,7 @@ func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *
 	}
 	for i := range jobs {
 		st := &jobs[i].State
+		jobs[i].publishProof(time.Now())
 		if old := previous[st.LeaderPodUID]; old != nil {
 			for j := range st.Conditions {
 				c := &st.Conditions[j]
@@ -198,6 +211,14 @@ func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *
 }
 
 func (rec *Reconciler) record(group *api.EngineGroup, before, status *api.ReplicaStatus) {
+	if owner := metav1.GetControllerOf(group); before.Retirement == nil && status.Retirement != nil &&
+		owner != nil && owner.UID == group.Spec.LWS.UID {
+		ref := &corev1.ObjectReference{
+			APIVersion: owner.APIVersion, Kind: owner.Kind, Namespace: group.Namespace, Name: owner.Name, UID: owner.UID,
+		}
+		rec.Recorder.Eventf(ref, group, corev1.EventTypeWarning, "ReplicaRetiring", "Retire",
+			"Retiring %s (UID %s) pending isolation of the original participants", status.LeaderPodName, status.LeaderPodUID)
+	}
 	prior := meta.FindStatusCondition(before.Conditions, "Blocked")
 	if c := meta.FindStatusCondition(status.Conditions, "Blocked"); c != nil && c.Status == metav1.ConditionTrue &&
 		(prior == nil || prior.Status != c.Status || prior.Reason != c.Reason) {

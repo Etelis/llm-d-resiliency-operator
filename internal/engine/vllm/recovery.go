@@ -8,13 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -88,13 +91,26 @@ func NewRuntime(opts *Options, live LiveOptions,
 }
 
 type launcherStatus struct {
-	Protocol int       `json:"protocol"`
-	UID      types.UID `json:"pod_uid"`
-	Rank     *int32    `json:"rank"`
-	Size     int       `json:"size"`
-	Local    int       `json:"local_dp_size"`
-	State    string    `json:"state"`
-	ID       string    `json:"request_id"`
+	Protocol  int       `json:"protocol"`
+	Boot      string    `json:"launcher_id"`
+	Qualified bool      `json:"qualified"`
+	UID       types.UID `json:"pod_uid"`
+	Rank      *int32    `json:"rank"`
+	Size      int       `json:"size"`
+	Local     int       `json:"local_dp_size"`
+	State     string    `json:"state"`
+	ID        string    `json:"request_id"`
+}
+
+func peers(target *r.Target, slot int32) []string {
+	result := make([]string, 0, len(target.Endpoints)-1)
+	for i := range target.Endpoints {
+		ep := &target.Endpoints[i]
+		if ep.Member.Slot != slot {
+			result = append(result, ep.IP)
+		}
+	}
+	return result
 }
 
 func (driver *Runtime) Observe(ctx context.Context, target *r.Target) *r.Snapshot {
@@ -127,15 +143,21 @@ func (driver *Runtime) observe(ctx context.Context, target *r.Target, index int)
 	if driver.enabled && authenticated {
 		var launcher launcherStatus
 		addr := net.JoinHostPort(ep.IP, strconv.Itoa(driver.launcherPort))
-		data, code, err := driver.launcher.call(ctx, http.MethodGet, addr, "/ranks/"+strconv.Itoa(index), nil)
-		if err != nil || code != http.StatusOK || json.Unmarshal(data, &launcher) != nil || launcher.Protocol != 1 ||
+		path := "/ranks/" + strconv.Itoa(index)
+		if ep.Member.Instance == "" && ep.ReadInstance == "" {
+			path += "?" + url.Values{"model": {target.Model}, "peer": peers(target, ep.Member.Slot)}.Encode()
+		}
+		data, code, err := driver.launcher.call(ctx, http.MethodGet, addr, path, nil)
+		if err != nil || code != http.StatusOK || json.Unmarshal(data, &launcher) != nil || launcher.Protocol != 2 ||
+			launcher.Boot == "" || len(launcher.Boot) > 64 ||
 			launcher.UID != ep.Member.Pod.UID || launcher.Rank == nil || *launcher.Rank != ep.Member.Slot ||
 			launcher.Size != len(target.Endpoints) || launcher.Local != 1 ||
 			ep.ReadInstance != "" && ep.ReadInstance != launcher.ID {
 			return sample
 		}
+		sample.Member.LauncherID = launcher.Boot
 		switch {
-		case launcher.State == "standby" && launcher.ID == "":
+		case launcher.State == "standby" && launcher.ID == "" && launcher.Qualified:
 			sample.State = r.Standby
 		case (launcher.State == "dead" || launcher.State == "started") && launcher.ID != "" && len(launcher.ID) <= 128:
 			sample.Member.Instance = launcher.ID
@@ -151,7 +173,7 @@ func (driver *Runtime) observe(ctx context.Context, target *r.Target, index int)
 			return sample
 		}
 	}
-	current := &rank{Rank: index, Address: driver.address(ep)}
+	current := &rank{Rank: index, Address: driver.address(ep), LookupID: target.LookupID}
 	probe := *driver.engine
 	if driver.enabled && !authenticated {
 		probe.apiKey = ""
@@ -166,12 +188,25 @@ func (driver *Runtime) observe(ctx context.Context, target *r.Target, index int)
 	if len(current.RequestID) > 128 {
 		return sample
 	}
+	if driver.enabled && target.Recover {
+		proof := current.Proof
+		if proof.PodUID != string(sample.Member.Pod.UID) || proof.LauncherID != sample.Member.LauncherID ||
+			proof.Instance != sample.Member.Instance || proof.Epoch == "" || len(proof.Epoch) > 128 || len(proof.Digest) != 64 {
+			return sample
+		}
+		sample.MembershipEpoch, sample.RosterDigest, sample.Pristine = proof.Epoch, proof.Digest, proof.Pristine
+		sample.TargetDigest, sample.PauseID, sample.ActiveID = proof.Target, proof.Pause, proof.Active
+		if proof.Absent == target.LookupID {
+			sample.AbsentID = proof.Absent
+		}
+	}
 	sample.CommandID = current.RequestID
 	switch current.FTState {
 	case "completed":
 		sample.CommandState = r.Succeeded
-	case "recovering":
+	case "recovering", "prepared":
 		sample.CommandState = r.Running
+		sample.Prepared = current.FTState == "prepared"
 	case "failed":
 		sample.CommandState = r.Failed
 	case "":
@@ -225,7 +260,7 @@ func bound(target *r.Target, m *api.Member) bool {
 	}
 	ep := &target.Endpoints[m.Slot]
 	expected := *m
-	expected.Instance = ""
+	expected.Instance, expected.LauncherID = "", ""
 	return ep.IP != "" && ep.Member == expected && expected.Pod.UID != ""
 }
 
@@ -265,20 +300,53 @@ func (driver *Runtime) Dispatch(ctx context.Context, target *r.Target, status *a
 		return errUnsupported
 	}
 	kind, params, peers, err := instruction(status)
-	if err != nil || len(peers) == 0 {
+	if err != nil || len(peers) == 0 || action.LaunchAuthorized || !r.DispatchBound(status, time.Now()) {
+		return errUnsupported
+	}
+	if len(action.RetrySlots) > 0 {
+		if target.LookupID != action.ID {
+			return errUnsupported
+		}
+		filtered := make([]api.Member, 0, len(action.RetrySlots))
+		for _, peer := range peers {
+			if slices.Contains(action.RetrySlots, peer.Slot) {
+				filtered = append(filtered, peer)
+			}
+		}
+		if len(filtered) != len(action.RetrySlots) {
+			return errUnsupported
+		}
+		peers = filtered
+	}
+	if action.Kind == r.ScaleUp && (!bound(target, &action.Joining[0]) || action.Joining[0].LauncherID == "") {
 		return errUnsupported
 	}
 	for index := range peers {
-		if !bound(target, &peers[index]) || peers[index].Instance == "" || index > 0 && peers[index-1].Slot >= peers[index].Slot {
+		if !bound(target, &peers[index]) || peers[index].Instance == "" || peers[index].LauncherID == "" ||
+			index > 0 && peers[index-1].Slot >= peers[index].Slot {
 			return errUnsupported
 		}
 	}
-	body := map[string]any{"instruction": kind, "params": params, "request_id": action.ID}
+	if action.Kind == r.ScaleUp {
+		joining := action.Joining[0]
+		params["join"] = map[string]string{
+			"pod_uid": string(joining.Pod.UID), "launcher_id": joining.LauncherID,
+			"epoch": action.ID, "roster_digest": action.TargetDigest,
+		}
+	}
 	errs := make([]error, len(peers))
 	var wg sync.WaitGroup
 	for index := range peers {
 		wg.Go(func() {
-			endpoint := &target.Endpoints[peers[index].Slot]
+			peer := peers[index]
+			endpoint := &target.Endpoints[peer.Slot]
+			request := maps.Clone(params)
+			request["iro"] = map[string]any{
+				"pod_uid": peer.Pod.UID, "launcher_id": peer.LauncherID, "instance": peer.Instance,
+				"epoch": action.ExpectedEpoch, "roster_digest": status.RosterDigest,
+				"target_digest": action.TargetDigest, "deadline_us": action.Deadline.UnixMicro(),
+			}
+			body := map[string]any{"instruction": kind, "params": request, "request_id": action.ID}
 			data, code, err := driver.engine.call(ctx, http.MethodPost, driver.address(endpoint), "/v1/fault_tolerance/apply", body)
 			var receipt struct {
 				ID string `json:"request_id"`
@@ -295,10 +363,13 @@ func (driver *Runtime) Dispatch(ctx context.Context, target *r.Target, status *a
 // The launcher accepts only an identical request for the same Pod and launch ID.
 func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api.ReplicaStatus) error {
 	action, lost := status.Pending, status.Excluded
-	if action != nil && action.Kind == r.Bootstrap {
+	if !r.DispatchBound(status, time.Now()) {
+		return errUnsupported
+	}
+	if action.Kind == r.Bootstrap {
 		return driver.start(ctx, target, status)
 	}
-	if !driver.enabled || !target.Recover || action == nil || !action.Issued || action.Kind != r.ScaleUp ||
+	if !driver.enabled || !target.Recover || !action.LaunchAuthorized || action.Kind != r.ScaleUp ||
 		action.ID == "" || lost == nil || lost.Slot < 1 || len(action.Joining) != 1 || len(status.Admitted) == 0 {
 		return errUnsupported
 	}
@@ -307,7 +378,7 @@ func (driver *Runtime) Launch(ctx context.Context, target *r.Target, status *api
 		!bound(target, first) || first.Slot != 0 {
 		return errUnsupported
 	}
-	return driver.launch(ctx, target, joining, action.ID, false)
+	return driver.launch(ctx, target, joining, action, false)
 }
 
 func (driver *Runtime) start(ctx context.Context, target *r.Target, status *api.ReplicaStatus) error {
@@ -318,24 +389,31 @@ func (driver *Runtime) start(ctx context.Context, target *r.Target, status *api.
 	}
 	for index := range action.Joining {
 		member := &action.Joining[index]
-		if int(member.Slot) != index || member.Instance != "" || member.RestartCount != 0 || !bound(target, member) ||
+		if int(member.Slot) != index || member.Instance != "" || member.LauncherID == "" ||
+			member.RestartCount != 0 || !bound(target, member) ||
 			target.Endpoints[index].IP != member.Address {
 			return errUnsupported
 		}
 	}
 	for index := range action.Joining {
-		if err := driver.launch(ctx, target, &action.Joining[index], action.ID, true); err != nil {
+		if err := driver.launch(ctx, target, &action.Joining[index], action, true); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (driver *Runtime) launch(ctx context.Context, target *r.Target, member *api.Member, id string, initial bool) error {
+func (driver *Runtime) launch(ctx context.Context, target *r.Target, member *api.Member, action *api.Action, initial bool) error {
+	if member.LauncherID == "" || len(action.TargetDigest) != 64 || action.Deadline.IsZero() {
+		return errUnsupported
+	}
 	addr := net.JoinHostPort(target.Endpoints[member.Slot].IP, strconv.Itoa(driver.launcherPort))
 	body := map[string]any{
-		"request_id": id, "pod_uid": member.Pod.UID, "master_ip": target.Endpoints[0].IP,
-		"rpc_port": driver.rpcPort, "initial": initial,
+		"request_id": action.ID, "pod_uid": member.Pod.UID,
+		"launcher_id": member.LauncherID, "roster_digest": action.TargetDigest,
+		"deadline_us": action.Deadline.UnixMicro(), "model": target.Model, "peers": peers(target, member.Slot),
+		"master_ip": target.Endpoints[0].IP,
+		"rpc_port":  driver.rpcPort, "initial": initial,
 	}
 	_, code, err := driver.launcher.call(ctx, http.MethodPost, addr, fmt.Sprintf("/ranks/%d", member.Slot), body)
 	if err != nil || code != http.StatusAccepted {

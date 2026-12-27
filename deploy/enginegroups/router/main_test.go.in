@@ -5,45 +5,83 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/iro/pin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
+	profiles "github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
 func TestDecodePin(t *testing.T) {
-	p, err := newFilter("verify", nil, nil)
-	require.NoError(t, err)
-	_, global := p.(requesthandling.Screener)
-	require.False(t, global)
-	f := p.(scheduling.Filter)
-	ep := func(ip, port, role string) scheduling.Endpoint {
-		return scheduling.NewEndpoint(&datalayer.EndpointMetadata{Address: ip, Port: port, Labels: map[string]string{bylabel.RoleLabel: role}}, nil, nil)
+	f := &pinFilter{name: plugin.TypedName{Type: pinType, Name: "pin"}, key: "test-key"}
+	decode := profiles.NewSchedulerProfile().WithFilters(f, bylabel.NewDecodeRole()).WithPicker(maxscore.NewMaxScorePicker(1))
+	prefill := profiles.NewSchedulerProfile().WithFilters(bylabel.NewPrefillRole(), &prefillFilter{}).WithPicker(maxscore.NewMaxScorePicker(1))
+	ep := func(ip, port, role, revision string) scheduling.Endpoint {
+		return scheduling.NewEndpoint(&datalayer.EndpointMetadata{Address: ip, Port: port, Labels: map[string]string{
+			bylabel.RoleLabel: role, revisionLabel: revision, templateLabel: "template",
+		}}, &datalayer.Metrics{}, nil)
 	}
-	pre := ep("192.0.2.1", "8000", bylabel.RolePrefill)
-	first := ep("192.0.2.2", "8200", bylabel.RoleDecode)
-	second := ep("192.0.2.3", "8200", bylabel.RoleDecode)
-	all := []scheduling.Endpoint{pre, first, second}
+	first := ep("192.0.2.1", "8000", bylabel.RolePrefill, "blue")
+	other := ep("192.0.2.2", "8000", bylabel.RolePrefill, "green")
+	public := ep("192.0.2.3", "8200", bylabel.RoleDecode, "blue")
+	all := []scheduling.Endpoint{other, first, public}
 	for _, tc := range []struct {
-		name, pin string
-		want      []scheduling.Endpoint
+		name, route, address, revision, want string
+		pool                                 []scheduling.Endpoint
 	}{
-		{"no_pin", "", []scheduling.Endpoint{first, second}},
-		{"chosen_decode", "192.0.2.3:8200", []scheduling.Endpoint{second}},
-		{"absent", "192.0.2.100:8200", nil},
-		{"wrong_port", "192.0.2.2:8000", nil},
-		{"prefill", "192.0.2.1:8000", nil},
-		{"malformed", "192.0.2.2", nil},
+		{"ordinary", "", "", "", "192.0.2.3", all},
+		{"ordinary mismatch", "", "", "green", "", all},
+		{"private", "probe/g/id/u", "192.0.2.4:8200", "blue", "192.0.2.4", all[:2]},
+		{"public", "open/g/id/u", "192.0.2.3:8200", "blue", "192.0.2.3", all},
+		{"missing public", "open/g/id/u", "192.0.2.4:8200", "blue", "", all},
+		{"missing prefill", "probe/g/id/u", "192.0.2.4:8200", "blue", "", all[:1]},
+		{"mismatched roles", "open/g/id/u", "192.0.2.3:8200", "green", "", all},
+		{"wrong requested revision", "probe/g/id/u", "192.0.2.4:8200", "blue", "", all},
+		{"wrong template", "open/g/id/u", "192.0.2.3:8200", "blue", "", all},
+		{"prefill port", "probe/g/id/u", "192.0.2.1:8000", "blue", "", all},
+		{"bad address", "probe/g/id/u", "192.0.2.4", "blue", "", all},
+		{"unsigned", "", "192.0.2.4:8200", "blue", "", all},
+		{"forged", "probe/g/id/u", "192.0.2.4:8200", "blue", "", all},
+		{"no public decode", "", "", "", "", all[:2]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := &scheduling.InferenceRequest{Headers: map[string]string{routing.EndpointPinHeader: tc.pin}}
-			decodes := bylabel.NewDecodeRole().Filter(t.Context(), req, all)
-			require.Equal(t, tc.want, f.Filter(t.Context(), req, decodes))
-			require.Equal(t, []scheduling.Endpoint{pre}, bylabel.NewPrefillRole().Filter(t.Context(), req, all))
+			req := &scheduling.InferenceRequest{TargetModel: "m", Headers: map[string]string{
+				pin.AddressHeader: tc.address, pin.RevisionHeader: tc.revision, ":path": "/v1/completions",
+			}}
+			if tc.route != "" {
+				proof := &pin.Proof{Boot: "boot", Model: "m", UID: "u", Route: tc.route, Revision: tc.revision, Address: tc.address,
+					Template: "template", Nonce: "nonce", Issued: time.Now().Unix()}
+				if tc.name == "wrong template" {
+					proof.Template = "stale"
+				}
+				req.Headers[pin.Header] = proof.Sign(f.key)
+				if tc.name == "wrong requested revision" {
+					req.Headers[pin.RevisionHeader] = "green"
+				}
+				if tc.name == "forged" {
+					req.Headers[pin.Header] = proof.Sign("wrong")
+				}
+			}
+			result, err := decode.Run(t.Context(), req, tc.pool)
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, result.TargetEndpoints, 1)
+			pick := result.TargetEndpoints[0]
+			require.Equal(t, tc.want, pick.GetMetadata().Address)
+			req.PutAttribute(disagg.PeerEndpointAttributeKey, pick)
+			pre, err := prefill.Run(t.Context(), req, tc.pool)
+			require.NoError(t, err)
+			require.Equal(t, first.GetMetadata(), pre.TargetEndpoints[0].GetMetadata())
 		})
 	}
 }

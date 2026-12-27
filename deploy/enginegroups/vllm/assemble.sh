@@ -11,6 +11,8 @@ esac
 mkdir "$dest"
 tar -xzf vllm-src.tgz --strip-components=1
 patch --batch --forward --fuzz=0 -p1 < fault-tolerance.patch
+patch --batch --forward --fuzz=0 -p1 < protocol.patch
+cp iro_protocol.py vllm/v1/fault_tolerance/
 mv vllm "$dest/"
 cp tests/v1/fault_tolerance/test_engine_core_sentinel.py "$dest/"
 cp tests/distributed/test_elastic_ep_executor.py "$dest/"

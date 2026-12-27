@@ -57,9 +57,12 @@ func TestIssuedResizeAfterRestart(t *testing.T) {
 	cfg := &r.Config{ActionTimeout: time.Minute, ProgressInterval: time.Second, ObservationInterval: 3 * time.Second}
 	st.RouteID, st.DrainID = "", "closed"
 	st.Pending = &api.Action{
+		ExpectedEpoch: "start", TargetDigest: r.RosterDigest(st.Admitted[:3]),
 		Kind: r.ScaleDown, ID: "shrink", Removing: 3, StartedAt: metav1.NewMicroTime(obs.Since),
 		Deadline: metav1.NewMicroTime(obs.Started.Add(120 * time.Millisecond)),
 	}
+	st.IncidentDeadline = st.Pending.Deadline.DeepCopy()
+	st.AttemptsRemaining = 2
 	for i := range 3 {
 		obs.Snapshot.Samples[i].State = r.Paused
 	}
@@ -80,7 +83,7 @@ func TestIssuedResizeAfterRestart(t *testing.T) {
 		t.Fatal("inferred success or replayed on timeout", hold)
 	}
 	for i := range 3 {
-		obs.Snapshot.Samples[i].CommandID, obs.Snapshot.Samples[i].CommandState = "shrink", r.Succeeded
+		shrunk(st, &obs.Snapshot.Samples[i])
 	}
 	commit := replay(t, hold.Next, obs, cfg, "other")
 	if commit.Action != "" || r.PhaseOf(commit.Next) != r.Verify || commit.Next.LastCommandID != "shrink" ||
@@ -108,5 +111,32 @@ func TestConfirmationRequiresANewSample(t *testing.T) {
 	confirmed := replay(t, st, obs, cfg, "intent")
 	if confirmed.Action != "" || r.PhaseOf(confirmed.Next) != r.Drain || confirmed.Next.Pending.ID != "intent" {
 		t.Fatal("fresh confirmation must only record intent", confirmed)
+	}
+}
+
+func TestAbsentRecipientExhaustsBudget(t *testing.T) {
+	t.Parallel()
+	st, obs := incident()
+	deadline := metav1.NewMicroTime(obs.Started.Add(time.Minute))
+	st.RouteID, st.DrainID = "", "closed"
+	st.AttemptsRemaining, st.IncidentDeadline = 2, deadline.DeepCopy()
+	st.Pending = &api.Action{
+		Kind: r.Pause, ID: "P", Removing: 3, Issued: true, StartedAt: metav1.NewMicroTime(obs.Since), Deadline: deadline,
+		ExpectedEpoch: st.MembershipEpoch, TargetDigest: st.RosterDigest, Participants: []int32{0, 1, 2},
+	}
+	for i := range 3 {
+		obs.Snapshot.Samples[i].AbsentID = "P"
+	}
+	for want := int32(1); want >= 0; want-- {
+		plan := replay(t, st, obs, &r.Config{}, "next")
+		if plan.Action != r.Pause || plan.Next.AttemptsRemaining != want || len(plan.Next.Pending.RetrySlots) != 3 {
+			t.Fatal("retry not charged", plan)
+		}
+		st = plan.Next
+	}
+	plan := replay(t, st, obs, &r.Config{}, "next")
+	if !plan.Blocked || plan.Action != "" || plan.Next.Pending.ID != "P" || !plan.Next.Pending.Issued ||
+		!plan.Next.IncidentDeadline.Equal(&deadline) {
+		t.Fatal("exhausted incident was retried", plan)
 	}
 }

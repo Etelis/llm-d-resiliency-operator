@@ -7,9 +7,10 @@ WORKDIR /src
 ADD --checksum=sha256:5de25689be738fcecb720cadaabc1658c26744b3c065173cca42efce67cb5667 \
     https://codeload.github.com/llm-d/llm-d-router/tar.gz/8a9f1668f8fd4f23968b185c9e89ce81c2e9dba9 router.tar.gz
 RUN tar -xzf router.tar.gz --strip-components=1
-COPY main.go.in /iro/main.go
-COPY main_test.go.in /iro/main_test.go
-COPY pd.yaml /iro/pd.yaml
+COPY internal/routing/pin/pin.go ./iro/pin/pin.go
+COPY deploy/enginegroups/router/main.go.in /iro/main.go
+COPY deploy/enginegroups/router/main_test.go.in /iro/main_test.go
+COPY deploy/enginegroups/router/pd.yaml /iro/pd.yaml
 RUN go test -mod=readonly /iro/main.go /iro/main_test.go && \
     go run -mod=readonly /iro/main.go --validate-config --allow-experimental-plugins=true \
       --pool-name=iro-pd --pool-namespace=default --config-file=/iro/pd.yaml

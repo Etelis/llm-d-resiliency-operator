@@ -17,6 +17,7 @@ const ConfigName = "iro-config"
 
 type Config struct {
 	ConfirmWindow             time.Duration
+	RouteProofTTL             time.Duration
 	ObservationInterval       time.Duration
 	ProgressInterval          time.Duration
 	ActionTimeout             time.Duration
@@ -30,11 +31,12 @@ func Parse(cm *corev1.ConfigMap) (Config, error) {
 		return Config{}, errors.New("missing or invalid iro-config")
 	}
 	cfg := Config{
+		RouteProofTTL: time.Minute,
 		ConfirmWindow: 2 * time.Second, ObservationInterval: 3 * time.Second, ProgressInterval: 500 * time.Millisecond,
 		ActionTimeout: 3 * time.Minute, GrowthTimeout: 6 * time.Minute, MaxConcurrentGrowthPerSet: 1,
 	}
 	values := map[string]*time.Duration{
-		"confirmWindow": &cfg.ConfirmWindow, "observationInterval": &cfg.ObservationInterval,
+		"routeProofTTL": &cfg.RouteProofTTL, "confirmWindow": &cfg.ConfirmWindow, "observationInterval": &cfg.ObservationInterval,
 		"progressInterval": &cfg.ProgressInterval, "actionTimeout": &cfg.ActionTimeout, "growthTimeout": &cfg.GrowthTimeout,
 	}
 	for name, raw := range cm.Data {

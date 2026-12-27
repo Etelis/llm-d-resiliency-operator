@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +27,9 @@ type Operations struct {
 	Reader    client.Reader
 	Namespace string
 	Port      int
+	Gates     interface {
+		Withdrawn(context.Context, *r.Replica) error
+	}
 }
 
 var ErrUnsafe = errors.New("unverified Pod operation")
@@ -68,7 +72,7 @@ func (ops *Operations) patch(ctx context.Context, group *r.Replica, ep *r.Endpoi
 
 func matches(member *api.Member, ep *r.Endpoint) bool {
 	expected := *member
-	expected.Instance = ""
+	expected.Instance, expected.LauncherID = "", ""
 	return expected == ep.Member && ep.IP != ""
 }
 
@@ -77,7 +81,7 @@ func matches(member *api.Member, ep *r.Endpoint) bool {
 func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.Topology, advertise bool) (bool, error) {
 	status := &group.State
 	action := status.Pending
-	if advertise && (action == nil || action.Kind != r.Resume) ||
+	if advertise && (action == nil || action.Kind != r.Resume || !action.Issued) ||
 		!topology.Isolated || !topology.Stable || !topology.Gated || !topology.Target.Recover || group.DeletionTimestamp != nil ||
 		action == nil || action.ID == "" || action.Kind != r.Resume && action.Kind != r.Drain &&
 		action.Kind != r.Verify && action.Kind != r.Bootstrap {
@@ -96,7 +100,7 @@ func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.
 	if action.Kind == r.Bootstrap {
 		members = action.Joining
 	}
-	if open && len(status.Admitted) == 0 {
+	if open && (len(status.Admitted) == 0 || status.DrainID == "" || status.RouteID != "") {
 		return false, ErrUnsafe
 	}
 	for i := range target.Endpoints {
@@ -126,10 +130,13 @@ func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.
 			continue
 		}
 		desired := gate.Stamp(group.UID, action.ID, ep.Member.Pod.UID, open)
+		if open && !action.Issued {
+			desired = gate.ProbeStamp(group.UID, action.ID, ep.Member.Pod.UID)
+		}
 		port := strconv.Itoa(ops.Port)
 		if ep.Stamp == desired {
 			switch {
-			case open && ep.Ports == port, ep.Ports == "" && !advertise:
+			case open && action.Issued && ep.Ports == port, ep.Ports == "" && !advertise:
 				continue
 			case advertise && ep.Ports == "":
 				return false, ops.patch(ctx, group, ep, desired, port)
@@ -147,8 +154,11 @@ func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.
 			return false, ops.patch(ctx, group, ep, desired, "")
 		}
 		expected := ""
-		if open && status.DrainID != "" {
+		if open {
 			expected = gate.Stamp(group.UID, status.DrainID, ep.Member.Pod.UID, false)
+			if action.Issued {
+				expected = gate.ProbeStamp(group.UID, action.ID, ep.Member.Pod.UID)
+			}
 		}
 		if !open && admitted {
 			expected = gate.Stamp(group.UID, status.RouteID, ep.Member.Pod.UID, true)
@@ -188,7 +198,12 @@ func (ops *Operations) Replace(ctx context.Context, group *r.Replica, view *r.To
 		return err
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: lost.Pod.Name, Namespace: ops.Namespace}}
-	return ops.Delete(ctx, pod, client.Preconditions{UID: &lost.Pod.UID, ResourceVersion: &ep.ResourceVersion})
+	return ops.SubResource("eviction").Create(ctx, pod, &policyv1.Eviction{
+		ObjectMeta: pod.ObjectMeta,
+		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+			UID: &lost.Pod.UID, ResourceVersion: &ep.ResourceVersion,
+		}},
+	})
 }
 
 // Withdraw closes only the recorded offer, including after a partial drain.
@@ -222,10 +237,11 @@ func (ops *Operations) Withdraw(ctx context.Context, group *r.Replica) (bool, er
 			continue
 		}
 		offered := gate.Stamp(group.UID, action.OfferID, pod.UID, true)
+		candidate := group.State.RouteID == "" && stamp == gate.ProbeStamp(group.UID, action.OfferID, pod.UID) && ports == ""
 		previous := group.State.DrainID
 		closed := previous != "" && stamp == gate.Stamp(group.UID, previous, pod.UID, false) && ports == ""
 		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.State.GroupKey ||
-			stamp != offered && !closed && (group.State.RouteID != "" || ports != "" || stamp != "") {
+			stamp != offered && !closed && !candidate {
 			blocked = r.ErrOfferChanged
 			continue
 		}
@@ -236,5 +252,9 @@ func (ops *Operations) Withdraw(ctx context.Context, group *r.Replica) (bool, er
 		}
 		changed = true
 	}
-	return !changed && blocked == nil, blocked
+	if changed || blocked != nil || ops.Gates == nil {
+		return false, blocked
+	}
+	// A missing Pod or successor UID cannot acknowledge the original gate.
+	return ops.Gates.Withdrawn(ctx, group) == nil, nil
 }

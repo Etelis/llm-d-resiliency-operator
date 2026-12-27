@@ -111,12 +111,17 @@ type Member struct {
 	Address      string `json:"address,omitempty"`
 	ContainerID  string `json:"containerID"`
 	RestartCount int32  `json:"restartCount,omitempty"`
+	LauncherID   string `json:"launcherID,omitempty"`
 	Instance     string `json:"instance,omitempty"`
 }
 
 type Action struct {
-	OfferID string `json:"offerID,omitempty"`
-	ID      string `json:"id"`
+	LaunchAuthorized bool    `json:"launchAuthorized,omitempty"`
+	ExpectedEpoch    string  `json:"expectedEpoch,omitempty"`
+	TargetDigest     string  `json:"targetDigest,omitempty"`
+	RetrySlots       []int32 `json:"retrySlots,omitempty"`
+	OfferID          string  `json:"offerID,omitempty"`
+	ID               string  `json:"id"`
 	// +kubebuilder:validation:Enum=Bootstrap;Drain;Pause;ScaleDown;Verify;Resume;Replace;ScaleUp;Withdraw
 	Kind      string           `json:"kind"`
 	StartedAt metav1.MicroTime `json:"startedAt"`
@@ -129,8 +134,24 @@ type Action struct {
 	Participants []int32  `json:"participants,omitempty"`
 	// Issued precedes command dispatch or the first gate write for planned growth.
 	// Gate patches can be retried. An ambiguous command requires evidence.
-	Issued    bool    `json:"issued,omitempty"`
-	Completed []int32 `json:"completed,omitempty"`
+	Issued          bool         `json:"issued,omitempty"`
+	Completed       []int32      `json:"completed,omitempty"`
+	EvictionRetryAt *metav1.Time `json:"evictionRetryAt,omitempty"`
+}
+
+type Retirement struct {
+	// ID authorizes only the compensating close of this replica's recorded offer.
+	ID string `json:"id"`
+	// IsolatedPodUIDs records independently verified exits or isolation of original participants.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=257
+	IsolatedPodUIDs []types.UID `json:"isolatedPodUIDs,omitempty"`
+}
+
+// RouteProof is the last successful public probe of this route and roster.
+type RouteProof struct {
+	StartedAt metav1.MicroTime `json:"startedAt"`
+	ExpiresAt metav1.MicroTime `json:"expiresAt"`
 }
 
 // ReplicaStatus is the independent recovery checkpoint for one LWS leader and its workers.
@@ -142,12 +163,19 @@ type ReplicaStatus struct {
 	Excluded       *Member  `json:"excluded,omitempty"`
 	// GrowthClaim counts planned disruptions only. A pending claim never closes gates.
 	// +kubebuilder:validation:Enum=Pending;Admitted
-	GrowthClaim   string  `json:"growthClaim,omitempty"`
-	Pending       *Action `json:"pendingAction,omitempty"`
-	LastCommandID string  `json:"lastCommandID,omitempty"`
-	DrainID       string  `json:"drainID,omitempty"`
+	GrowthClaim      string            `json:"growthClaim,omitempty"`
+	Pending          *Action           `json:"pendingAction,omitempty"`
+	MembershipEpoch  string            `json:"membershipEpoch,omitempty"`
+	RosterDigest     string            `json:"rosterDigest,omitempty"`
+	IncidentDeadline *metav1.MicroTime `json:"incidentDeadline,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	AttemptsRemaining int32  `json:"attemptsRemaining,omitempty"`
+	LastCommandID     string `json:"lastCommandID,omitempty"`
+	DrainID           string `json:"drainID,omitempty"`
 	// RouteID identifies the last verified admission of the current members.
-	RouteID string `json:"routeID,omitempty"`
+	RouteID    string      `json:"routeID,omitempty"`
+	RouteProof *RouteProof `json:"routeProof,omitempty"`
+	Retirement *Retirement `json:"retirement,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

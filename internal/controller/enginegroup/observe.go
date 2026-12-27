@@ -20,6 +20,7 @@ type observation struct {
 	r.Observation
 	uid     types.UID
 	target  *r.Target
+	first   time.Time
 	expires time.Time
 }
 
@@ -30,24 +31,29 @@ func (obs *observation) terminal() bool {
 }
 
 func (rec *Reconciler) observe(ctx context.Context, job *work, view *r.Topology) r.Observation {
-	start := time.Now()
-	prev := &job.sample
-	same := prev.Snapshot != nil && prev.uid == job.UID && view.Target.Same(prev.target)
-	snapshot := rec.Engine.Observe(ctx, &view.Target)
-	obs := r.Observation{Snapshot: snapshot, Started: start, Since: start}
-	if same {
-		obs.Since = prev.since(snapshot, start)
-	}
-	job.sample = observation{Observation: obs, uid: job.UID, target: &view.Target, expires: start.Add(rec.timeout() + 2*job.delay)}
-	return obs
+	return rec.read(ctx, &job.sample, job.UID, &view.Target, job.delay)
 }
 
-func (obs *observation) since(snapshot *r.Snapshot, start time.Time) time.Time {
-	if obs.Snapshot != nil && snapshot != nil && start.Before(obs.expires) &&
-		sameLosses(obs.Snapshot.Samples, snapshot.Samples) {
-		return obs.Since
+func (rec *Reconciler) read(ctx context.Context, prior *observation, uid types.UID,
+	target *r.Target, delay time.Duration,
+) r.Observation {
+	start := time.Now()
+	snapshot := rec.Engine.Observe(ctx, target)
+	reply := time.Now()
+	if snapshot == nil || ctx.Err() != nil {
+		*prior = observation{}
+		return r.Observation{}
 	}
-	return start
+	// A first sample has zero elapsed proof. Only a later read can use
+	// the time of this reply as the start of its confirmation window.
+	obs := r.Observation{Snapshot: snapshot, Started: start, Since: start}
+	first := reply
+	if prior.uid == uid && prior.Snapshot != nil && start.Before(prior.expires) && target.Same(prior.target) &&
+		prior.Snapshot.Expected == snapshot.Expected && sameLosses(prior.Snapshot.Samples, snapshot.Samples) {
+		first, obs.Since = prior.first, prior.first
+	}
+	*prior = observation{Observation: obs, uid: uid, target: target, first: first, expires: reply.Add(rec.timeout() + 2*delay)}
+	return obs
 }
 
 func (job *work) fail(group *api.EngineGroup, reason string) {
@@ -73,10 +79,13 @@ func sameLosses(before, after []r.Sample) bool {
 	}
 	for i := range before {
 		a, b := &before[i], &after[i]
+		if a.Member != b.Member || a.LayoutVerified != b.LayoutVerified || (a.State == r.Unknown) != (b.State == r.Unknown) {
+			return false
+		}
 		if a.State != r.Terminal && b.State != r.Terminal {
 			continue
 		}
-		if a.State != b.State || a.Member != b.Member || a.LayoutVerified != b.LayoutVerified {
+		if a.State != b.State {
 			return false
 		}
 	}

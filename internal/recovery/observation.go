@@ -28,10 +28,21 @@ const (
 	Starting   = "Starting"
 )
 
+// DrainPolicy describes a settled workload's allowance for planned interruptions.
+type DrainPolicy struct {
+	Desired     int64
+	Unsettled   bool
+	Invalid     bool
+	AllowSingle bool
+	External    bool
+}
+
 type Inventory struct {
-	Mode    string
-	Desired int64
-	Leaders []api.ReplicaBinding
+	Policy    DrainPolicy
+	Mode      string
+	Desired   int64
+	Leaders   []api.ReplicaBinding
+	Unmanaged int
 }
 
 // Replica carries one independent working copy. EngineGroup supplies the shared owner and version.
@@ -59,6 +70,7 @@ type Endpoint struct {
 }
 
 type Topology struct {
+	Policy   DrainPolicy
 	Mode     string
 	Target   Target
 	Owner    metav1.OwnerReference
@@ -68,6 +80,7 @@ type Topology struct {
 }
 
 type Target struct {
+	LookupID  string
 	Endpoints []Endpoint
 	Model     string
 	// Reject unsupported layouts for recovery while retaining status observation.
@@ -84,12 +97,20 @@ func (target *Target) Same(other *Target) bool {
 }
 
 type Sample struct {
-	Member         api.Member
-	State          string
-	CommandID      string
-	CommandState   string
-	LayoutVerified bool
-	CanBootstrap   bool
+	ActiveID        string
+	MembershipEpoch string
+	RosterDigest    string
+	TargetDigest    string
+	PauseID         string
+	AbsentID        string
+	Prepared        bool
+	Pristine        bool
+	Member          api.Member
+	State           string
+	CommandID       string
+	CommandState    string
+	LayoutVerified  bool
+	CanBootstrap    bool
 	// SuspectWorker is a reported worker slot, zero for no report and
 	// negative for an inconsistent report. Only Terminal proves a loss.
 	SuspectWorker int

@@ -36,39 +36,64 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/pin"
 	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
 // Use the real discovery, controller, Kubernetes writes, engine client,
 // budget and routing verifier. Only the API server and the wire peers are fake.
 type flow struct {
-	t           *testing.T
-	rec         *enginegroup.Reconciler
-	key         client.ObjectKey
-	pods        [4]*corev1.Pod
-	mu          sync.Mutex
-	state       [4]string
-	request     [4]string
-	outcome     [4]string
-	instance    [4]string
-	calls       []string
-	started     time.Time
-	busy        bool
-	badRoute    bool
-	inhibit     bool
-	standby     bool
-	starting    bool
-	gateOpen    bool
-	loseInitial bool
-	victim      int
+	t            *testing.T
+	rec          *enginegroup.Reconciler
+	key          client.ObjectKey
+	pods         [4]*corev1.Pod
+	mu           sync.Mutex
+	state        [4]string
+	request      [4]string
+	outcome      [4]string
+	instance     [4]string
+	epoch        [4]string
+	digest       [4]string
+	target       [4]string
+	pause        [4]string
+	unqualified  bool
+	preparing    bool
+	absent       [4]bool
+	delayedPause bool
+	calls        []string
+	started      time.Time
+	busy         bool
+	badRoute     bool
+	inhibit      bool
+	standby      bool
+	starting     bool
+	gateOpen     bool
+	loseInitial  bool
+	victim       int
+	failLastPin  bool
+	privatePins  int
+	publicPins   int
 }
 
 func newFlow(t *testing.T, configure ...func(*unstructured.Unstructured)) *flow {
 	t.Helper()
-	binder, _, set := setup(t)
+	binder, parent, set := setup(t)
 	store := binder.Client
 	ctx := t.Context()
+	must(t, store.Get(ctx, client.ObjectKeyFromObject(parent), parent))
+	annotations := parent.GetAnnotations()
+	annotations[d.SingleDrainKey] = "true"
+	parent.SetAnnotations(annotations)
+	must(t, unstructured.SetNestedField(parent.Object, "target", "status", "targetRevision"))
+	must(t, unstructured.SetNestedField(parent.Object, int64(0), "status", "updatingSlices"))
+	must(t, unstructured.SetNestedSlice(parent.Object, []any{map[string]any{
+		"name": "decode", "desiredReplicas": int64(1), "replicas": int64(1), "updatedReplicas": int64(1),
+	}}, "status", "roleStatuses"))
+	must(t, store.Update(ctx, parent))
 	must(t, store.Get(ctx, client.ObjectKeyFromObject(set), set))
+	labels := set.GetLabels()
+	labels["disaggregatedset.x-k8s.io/revision"] = "target"
+	set.SetLabels(labels)
 	must(t, unstructured.SetNestedField(set.Object, int64(4), "spec", "leaderWorkerTemplate", "size"))
 	must(t, unstructured.SetNestedField(set.Object, int64(1), "spec", "replicas"))
 	must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "replicas"))
@@ -104,6 +129,17 @@ func newFlow(t *testing.T, configure ...func(*unstructured.Unstructured)) *flow 
 		run.state[index] = "healthy"
 		run.instance[index] = "initial"
 	}
+	initial := make([]api.Member, 0, len(run.pods))
+	for i := range int32(len(run.pods)) {
+		pod := run.pods[i]
+		initial = append(initial, api.Member{
+			Slot: i, Pod: d.Ref(pod), ContainerID: pod.Status.ContainerStatuses[0].ContainerID,
+			Address: pod.Status.PodIP, Instance: "initial", LauncherID: "boot-" + string(pod.UID),
+		})
+	}
+	for i := range run.pods {
+		run.epoch[i], run.digest[i] = "initial", r.RosterDigest(initial)
+	}
 	groups := discover(t, binder, set)
 	if len(groups) != 1 {
 		t.Fatal("expected one observed LWS replica")
@@ -111,19 +147,19 @@ func newFlow(t *testing.T, configure ...func(*unstructured.Unstructured)) *flow 
 	run.key = client.ObjectKeyFromObject(groups[0].EngineGroup)
 	token := filepath.Join(t.TempDir(), "token")
 	must(t, os.WriteFile(token, []byte("test-only"), 0o600))
-	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, RanksPerPod: 1, APIKeyFile: token}
+	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, PauseTimeout: time.Second, RanksPerPod: 1, APIKeyFile: token}
 	wire := func(http.RoundTripper) http.RoundTripper { return run }
 	key := filepath.Join(t.TempDir(), "launcher")
 	must(t, os.WriteFile(key, []byte("launcher-only"), 0o600))
 	live := vllm.LiveOptions{Enabled: true, Bootstrap: true, LauncherPort: 9256, RPCPort: 13345, LauncherKeyFile: key}
 	driver, err := vllm.NewRuntime(opts, live, wire)
 	must(t, err)
-	verifier, err := routing.New("http://router", "", 8200, time.Second, wire)
+	verifier, err := routing.New("http://router", "probe-only", 8200, time.Second, wire)
 	must(t, err)
 	run.rec = &enginegroup.Reconciler{
 		Namespace: "serving", Reader: store, Client: store, Source: binder, Engine: driver,
 		Timeout: 2 * time.Second, Traffic: verifier, Enabled: true,
-		Ops: &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200},
+		Ops: &d.Operations{Reader: store, Client: store, Namespace: "serving", Port: 8200, Gates: verifier},
 	}
 	return run
 }
@@ -173,17 +209,37 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 		if run.gateOpen && index == run.victim {
 			stamp = "open/unexpected"
 		}
-		return 200, fmt.Sprintf(`{"bootID":"boot","podUID":%q,"route":%q,"inFlight":0}`, pod.UID, stamp)
+		return 200, fmt.Sprintf(`{"bootID":"boot","podUID":%q,"route":%q,"inFlight":0,"admissions":0,`+
+			`"template":%q,"revision":"shared"}`,
+			pod.UID, stamp, pod.Labels[d.RevisionLabel])
 	case "/v1/completions":
-		if req.URL.Host == "router" {
-			if pod.Annotations[d.Ports] != "8200" || run.badRoute {
+		if req.URL.Host != "router" && req.Header.Get(pin.Header) == "" {
+			if pod.Annotations[d.Ports] != "" {
+				run.t.Error("unfenced direct decode")
+			}
+			return 200, completion
+		}
+		proof, valid := pin.Verify("probe-only", req.Header.Get(pin.Header), time.Now())
+		if req.URL.Host != "router" && (!proof.Candidate() || req.Header.Get("Authorization") != "" || req.URL.Host != proof.Address) {
+			run.t.Error("standalone probe must target its private gate without gateway credentials")
+			return 503, ""
+		}
+		if !valid || proof.UID != string(pod.UID) || proof.Route != stamp || proof.Template != pod.Labels[d.RevisionLabel] ||
+			proof.Revision != "shared" || proof.Address != req.Header.Get(pin.AddressHeader) ||
+			proof.Candidate() != (pod.Annotations[d.Ports] == "") || run.badRoute {
+			return 503, ""
+		}
+		if proof.Candidate() {
+			run.privatePins++
+			if run.failLastPin && run.privatePins == len(run.pods) {
 				return 503, ""
 			}
-			header.Set(gate.UIDHeader, string(pod.UID))
-			header.Set(gate.RouteHeader, stamp)
-		} else if pod.Annotations[d.Ports] != "" {
-			run.t.Error("unfenced direct decode")
+		} else {
+			run.publicPins++
 		}
+		header.Set(pin.NonceHeader, proof.Nonce)
+		header.Set(gate.UIDHeader, string(pod.UID))
+		header.Set(gate.RouteHeader, stamp)
 		return 200, completion
 	case "/metrics":
 		waiting := 0
@@ -202,8 +258,15 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 		if run.state[index] == "unhealthy" {
 			fault = "FaultTolerancePause"
 		}
+		absent := ""
+		if run.absent[index] {
+			absent = req.URL.Query().Get("request_id")
+		}
 		return 200, fmt.Sprintf(`{"schema_version":1,"total_engines":1,"engines":[{"id":%d,"status":%q,"fault_info":%q,`+
-			`"last_ft_request_id":%q,"ft_state":%q}]}`, index, run.state[index], fault, run.request[index], run.outcome[index])
+			`"last_ft_request_id":%q,"ft_state":%q,"iro":{"pod_uid":%q,"launcher_id":%q,"instance":%q,"pristine":%t,`+
+			`"epoch":%q,"roster_digest":%q,"target_digest":%q,"pause_id":%q,"absent_id":%q}}]}`,
+			index, run.state[index], fault, run.request[index], run.outcome[index], pod.UID, "boot-"+string(pod.UID), run.instance[index],
+			run.request[index] == "", run.epoch[index], run.digest[index], run.target[index], run.pause[index], absent)
 	case "/v1/fault_tolerance/apply":
 		return run.instruct(req, pod, index)
 	case "/ranks/" + strconv.Itoa(index):
@@ -217,9 +280,9 @@ func (run *flow) reply(req *http.Request, header http.Header, pod *corev1.Pod, i
 		if run.instance[index] == "" {
 			state = "standby"
 		}
-		return 200, fmt.Sprintf(`{"protocol":1,"pod_uid":%q,"rank":%d,"size":4,"local_dp_size":1,`+
+		return 200, fmt.Sprintf(`{"protocol":2,"launcher_id":%q,"qualified":%t,"pod_uid":%q,"rank":%d,"size":4,"local_dp_size":1,`+
 			`"state":%q,"request_id":%q}`,
-			pod.UID, index, state, run.instance[index])
+			"boot-"+string(pod.UID), !run.unqualified, pod.UID, index, state, run.instance[index])
 	}
 	run.t.Errorf("unexpected request %s", req.URL)
 	return 404, ""
@@ -232,7 +295,17 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 		Initial     bool   `json:"initial"`
 		Params      struct {
 			Removed []int `json:"removed_dp_ranks"`
+			Proof   struct {
+				Epoch    string    `json:"epoch"`
+				Target   string    `json:"target_digest"`
+				UID      types.UID `json:"pod_uid"`
+				Instance string    `json:"instance"`
+				Launcher string    `json:"launcher_id"`
+				Deadline int64     `json:"deadline_us"`
+			} `json:"iro"`
 		} `json:"params"`
+		Digest string    `json:"roster_digest"`
+		Boot   string    `json:"launcher_id"`
 		Master string    `json:"master_ip"`
 		ID     string    `json:"request_id"`
 		UID    types.UID `json:"pod_uid"`
@@ -248,6 +321,17 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 		run.t.Error("uncheckpointed launch")
 		return 409, ""
 	}
+	proof := request.Params.Proof
+	if request.Instruction == "" {
+		if request.Digest != st.Pending.TargetDigest || request.Boot != "boot-"+string(pod.UID) {
+			run.t.Error("unbound launcher")
+		}
+	} else if proof.Epoch != run.epoch[index] || proof.Target != st.Pending.TargetDigest || proof.UID != pod.UID ||
+		proof.Instance != run.instance[index] || proof.Launcher != "boot-"+string(pod.UID) ||
+		proof.Deadline != st.Pending.Deadline.UnixMicro() {
+		run.t.Error("unbound command")
+		return 409, ""
+	}
 	if request.Initial {
 		if st.Pending.Kind != r.Bootstrap || request.UID != pod.UID || request.Master != "10.1.1.1" ||
 			run.instance[index] != "" && run.instance[index] != request.ID || req.Header.Get("Authorization") != "Bearer launcher-only" {
@@ -258,6 +342,7 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 			run.calls = append(run.calls, "start:"+strconv.Itoa(index))
 		}
 		run.instance[index] = request.ID
+		run.epoch[index], run.digest[index] = request.ID, request.Digest
 		if index == 1 && run.loseInitial {
 			run.loseInitial = false
 			return 503, ""
@@ -268,6 +353,10 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 		run.t.Error("instruction issued without a persisted intent or growth admission")
 		return 409, ""
 	}
+	if run.absent[index] && !slices.Contains(st.Pending.RetrySlots, int32(index)) {
+		return 503, ""
+	}
+	run.absent[index] = false
 	call := request.ID + ":" + request.Instruction + ":" + strconv.Itoa(index)
 	if slices.Contains(run.calls, call) {
 		run.t.Errorf("replayed %s", call)
@@ -279,13 +368,20 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 	switch request.Instruction {
 	case "pause":
 		run.state[index] = "unhealthy"
+		if !run.delayedPause || index != 0 {
+			run.pause[index] = request.ID
+		}
 	case "scale_down":
 		if !slices.Equal(request.Params.Removed, []int{run.victim}) || index == run.victim {
 			run.t.Error("incorrect shrink participants")
 		}
 		run.request[index], run.outcome[index], run.state[index] = request.ID, "completed", "healthy"
+		run.epoch[index], run.digest[index], run.pause[index] = request.ID, proof.Target, ""
 	case "scale_up":
-		run.request[index], run.outcome[index] = request.ID, "recovering"
+		run.request[index], run.outcome[index], run.target[index] = request.ID, "prepared", proof.Target
+		if run.preparing {
+			run.outcome[index] = "recovering"
+		}
 	case "":
 		if request.UID != pod.UID || !run.standby || index != run.victim {
 			run.t.Error("wrong standby")
@@ -294,12 +390,15 @@ func (run *flow) instruct(req *http.Request, pod *corev1.Pod, index int) (int, s
 			if j == index {
 				continue
 			}
-			if run.outcome[j] != "recovering" || run.request[j] != request.ID {
+			if run.outcome[j] != "prepared" || run.request[j] != request.ID {
 				run.t.Error("premature launch")
 			}
 			run.outcome[j] = "completed"
+			run.epoch[j], run.digest[j] = request.ID, run.target[j]
 		}
 		run.instance[index], run.state[index], run.standby = request.ID, "healthy", false
+		run.epoch[index], run.digest[index] = request.ID, request.Digest
+		run.request[index], run.outcome[index], run.pause[index] = "", "", ""
 	default:
 		run.t.Errorf("unknown command %q", request.Instruction)
 	}
@@ -403,7 +502,7 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 		}
 		ctx := t.Context()
 		must(t, run.rec.Client.Delete(ctx, blocked.EngineGroup))
-		retiring := run.until("WaitingForPodRemoval")
+		retiring := run.until("WaitingForIsolation")
 		if retiring.State.Pending == nil || retiring.State.Pending.ID != blocked.State.Pending.ID ||
 			!retiring.State.Pending.Issued {
 			t.Fatal("forgot disputed command")
@@ -411,6 +510,11 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 		for _, pod := range run.pods {
 			must(t, run.rec.Client.Delete(ctx, pod))
 		}
+		held := run.tick()
+		if held.State.Pending == nil || held.State.Pending.ID != blocked.State.Pending.ID || !held.State.Pending.Issued {
+			t.Fatal("Pod disappearance erased a disputed command")
+		}
+		run.attestIsolation(held)
 		_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
 		must(t, err)
 		if err := run.rec.Reader.Get(ctx, run.key, &api.EngineGroup{}); !apierrors.IsNotFound(err) {
@@ -422,10 +526,17 @@ func TestNoBlindReplayOrRetirement(t *testing.T) {
 func TestWithdrawFailedOffer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newFlow(t)
-		run.badRoute = true
-		run.until("AwaitingRoutedDecode")
-		retracted := run.until("ActionTimedOut")
-		if retracted.State.Pending.Kind != r.Withdraw || retracted.State.RouteID != "" {
+		run.failLastPin = true
+		retracted := run.until("AwaitingRoutedDecode")
+		for _, original := range run.pods {
+			pod := &corev1.Pod{}
+			must(t, run.rec.Reader.Get(t.Context(), client.ObjectKeyFromObject(original), pod))
+			if pod.Annotations[d.Ports] != "" || strings.HasPrefix(pod.Annotations[d.GateID], "open/") {
+				t.Fatal("offered a client route before every pin succeeded", pod.Name)
+			}
+		}
+		if retracted.State.Pending.Kind != r.Withdraw || retracted.State.RouteID != "" ||
+			run.privatePins != 4 || run.publicPins != 0 || retracted.Status.AvailableReplicas != 0 {
 			t.Fatalf("unverified offer accepted: %+v", retracted.State)
 		}
 		run.until("OfferWithdrawn")
@@ -436,7 +547,7 @@ func TestWithdrawFailedOffer(t *testing.T) {
 				t.Fatal("offer left open", pod.Name)
 			}
 		}
-		run.badRoute = false
+		run.failLastPin = false
 		run.until("AllMembersServing")
 	})
 }
@@ -593,17 +704,18 @@ func TestReenrollmentPreservesCheckpoint(t *testing.T) {
 		must(t, store.Update(ctx, parent))
 		discover(t, binder, set)
 		held := run.tick()
-		if held.DeletionTimestamp != nil || why(held, "Blocked") != "TopologyUnavailable" || held.State.Pending == nil ||
+		if held.DeletionTimestamp == nil || held.State.Retirement == nil || held.State.Pending == nil ||
 			held.State.Pending.ID != original.State.Pending.ID || held.State.Pending.Removing != 3 {
 			t.Fatal("checkpoint lost on opt-out")
 		}
 		parent.SetAnnotations(map[string]string{d.ModeKey: api.Recover, d.ModelKey: "model"})
 		must(t, store.Update(ctx, parent))
 		groups := discover(t, binder, set)
-		if len(groups) != 1 || groups[0].UID != original.UID {
-			t.Fatal("group identity changed")
+		if len(groups) != 0 {
+			t.Fatal("re-enrolled before the old checkpoint retired")
 		}
-		run.until("ServiceVerified")
+		run.until("WaitingForIsolation")
+		run.checkWithdrawn()
 	})
 }
 
@@ -971,6 +1083,13 @@ func TestSecondLossDuringPause(t *testing.T) {
 				run.state[1] = "dead"
 				run.until("MultipleFailures")
 				after := run.tick()
+				if stage == "CommandIssued" {
+					if after.State.Pending == nil || !after.State.Pending.Issued || after.State.Pending.ID != before.State.Pending.ID ||
+						after.State.RouteID != "" || len(run.calls) != n {
+						t.Fatal("lost an outstanding pause")
+					}
+					return
+				}
 				if after.State.GrowthClaim != "" || after.State.Pending != nil || after.State.RouteID != "" ||
 					after.State.DrainID == "" || after.State.DrainID != before.State.DrainID || len(run.calls) != n {
 					t.Fatal("failed to release a drained group before resize", after.State)
@@ -1306,11 +1425,20 @@ func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
 				if stage == "partial-drain" && closing.State.DrainID != before.State.Pending.ID {
 					t.Fatal("lost the previous drain identity")
 				}
-				closed := run.until("RouteRevoked")
-				if why(run.tick(), "Blocked") != "MemberChanged" {
-					t.Fatal("lost the cause of the withdrawn route")
+				run.tick()
+				closed := run.tick()
+				switch stage {
+				case "restarted", "terminating", "stopped", "leader-stopped":
+					if closed.State.RouteID != "" || closed.State.GrowthClaim != "" || why(run.tick(), "Blocked") != "MemberChanged" {
+						t.Fatal("lost the cause of the withdrawn route")
+					}
+				default:
+					if a := closed.State.Pending; a == nil || a.Kind != r.Withdraw || a.ID != closing.State.Pending.ID ||
+						closed.State.RouteID != before.State.RouteID || closed.Status.AvailableReplicas != 0 {
+						t.Fatal("missing or replaced Pod acknowledged the original gate")
+					}
 				}
-				if closed.State.RouteID != "" || closed.State.GrowthClaim != "" || len(run.calls) != calls ||
+				if len(run.calls) != calls ||
 					closed.State.LastCommandID != before.State.LastCommandID || !slices.Equal(closed.State.Admitted, before.State.Admitted) {
 					t.Fatal("unproven loss authorized a resize")
 				}
@@ -1321,7 +1449,7 @@ func TestDepartedWorkerRevokesOnlyTheRecordedOffer(t *testing.T) {
 					}
 					current := &corev1.Pod{}
 					must(t, run.rec.Reader.Get(ctx, client.ObjectKeyFromObject(run.pods[member.Slot]), current))
-					want := gate.Stamp(closed.UID, closed.State.DrainID, member.Pod.UID, false)
+					want := gate.Stamp(closed.UID, closing.State.Pending.ID, member.Pod.UID, false)
 					if current.UID != member.Pod.UID {
 						want = ""
 					}
@@ -1358,7 +1486,7 @@ func TestWithdrawalCannotOverwriteAnotherOffer(t *testing.T) {
 		run := newFlow(t)
 		before := run.until("AllMembersServing")
 		ctx := t.Context()
-		must(t, run.rec.Client.Delete(ctx, run.pods[3]))
+		run.state[0] = "dead"
 		run.until(r.Withdraw)
 		pod := &corev1.Pod{}
 		key := client.ObjectKeyFromObject(run.pods[2])
@@ -1395,11 +1523,11 @@ func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
 		next.UID = "replacement-leader"
 		must(t, store.Delete(ctx, run.pods[0]))
 		must(t, store.Create(ctx, next))
-		pending := run.until(r.Withdraw)
-		if pending.State.LeaderPodUID != initial.State.LeaderPodUID || pending.State.Pending.OfferID != initial.State.RouteID {
+		pending := run.until("Retiring")
+		if pending.State.LeaderPodUID != initial.State.LeaderPodUID || pending.State.RouteID != initial.State.RouteID {
 			t.Fatal("reused an old checkpoint")
 		}
-		run.until("RouteRevoked")
+		run.tick()
 		must(t, store.Get(ctx, client.ObjectKeyFromObject(next), next))
 		if next.Annotations[d.GateID] != "" {
 			t.Fatal("old withdrawal touched the replacement leader")
@@ -1411,6 +1539,11 @@ func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
 			}
 			must(t, store.Delete(ctx, pod))
 		}
+		held := run.tick()
+		if held.State.LeaderPodUID != initial.State.LeaderPodUID || held.State.Retirement == nil {
+			t.Fatal("a replacement UID was treated as process exit")
+		}
+		run.attestIsolation(held)
 		_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
 		must(t, err)
 		successor := run.tick()
@@ -1548,7 +1681,7 @@ func TestRollingUpdateStartsNewRevision(t *testing.T) {
 		}
 		run.targetRevision(2, "leaders-new", 2, "v2")
 		full := run.until("AllMembersServing")
-		if full.Status.AvailableReplicas != 1 || len(run.calls) != 4 ||
+		if full.Status.AvailableReplicas != 1 || len(run.calls) != 4 || run.privatePins != 4 || run.publicPins != 4 ||
 			!meta.IsStatusConditionFalse(full.Status.Conditions, "FullCapacity") {
 			t.Fatal("the current revision should serve while the rest of the rollout waits")
 		}

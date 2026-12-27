@@ -4,5 +4,6 @@ configMapGenerator:
   - name: iro-launcher
     files:
       - launcher.py
+      - transport.py
 generatorOptions:
   disableNameSuffixHash: true

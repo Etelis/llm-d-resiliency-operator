@@ -141,7 +141,22 @@ func (eng *Engine) recordInstruction(id, instruction string) {
 	eng.stage[id] = stage
 }
 
+type recoveryProof struct {
+	Active     string `json:"active_id"`
+	PodUID     string `json:"pod_uid"`
+	LauncherID string `json:"launcher_id"`
+	Instance   string `json:"instance"`
+	Epoch      string `json:"epoch"`
+	Digest     string `json:"roster_digest"`
+	Target     string `json:"target_digest"`
+	Pause      string `json:"pause_id"`
+	Absent     string `json:"absent_id"`
+	Pristine   bool   `json:"pristine"`
+}
+
 type rank struct {
+	Proof     recoveryProof
+	LookupID  string
 	Rank      int
 	Address   string
 	PodIP     string

@@ -21,6 +21,19 @@ preserves control messages and publishes scheduler gauges before the engine park
 stale running or waiting counts can keep the group in `AwaitingDrain`. A peer can return HTTP
 success headers before a stream fails. Consume terminal errors and avoid replaying partial text.
 
+The [recovery overlay](protocol.patch) and [receiver](iro_protocol.py) require a single frontend
+and one local rank per Pod. A request identifies the launch, current epoch, ordered roster digest,
+target and deadline. The receiver persists a receipt before accepting work and checks the epoch
+again at execution. Keep the launch state directory for the life of the Pod. Losing the frontend
+with an unresolved operation requires isolation. Every survivor must reach local preparation
+before the joining process can start. The new roster must agree across the group before verification.
+
+Run the CPU check with Python 3.14 and the pinned source archive from the Dockerfile.
+
+```sh
+python3 -B deploy/enginegroups/vllm/check_protocol.py /path/to/vllm-src.tgz
+```
+
 Use the [launcher and gate](../examples/decode.yaml) with one external-LB rank per Pod.
 IRO sends the FT `pause` instruction to healthy survivors through `/v1/fault_tolerance/apply`.
 It waits for a pause acknowledgment or evidence that a peer has already faulted. Reconfiguration

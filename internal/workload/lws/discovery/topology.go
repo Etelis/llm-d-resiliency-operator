@@ -259,6 +259,7 @@ type Source struct {
 }
 
 type binding struct {
+	policy         r.DrainPolicy
 	owner          metav1.OwnerReference
 	model          string
 	role           string
@@ -330,7 +331,10 @@ func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) 
 	if len(model) > 256 {
 		return binding{}, ErrChanging
 	}
-	return binding{owner: owner(obj), role: role, mode: mode, model: model, parentObserved: parentObserved}, nil
+	return binding{
+		policy: drainPolicy(set, obj, role), owner: owner(obj),
+		role: role, mode: mode, model: model, parentObserved: parentObserved,
+	}, nil
 }
 
 func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrString, error) {
@@ -416,8 +420,11 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 		return nil, ErrChanging
 	}
 	topology := &r.Topology{
-		Owner: scope.owner, Mode: scope.mode, Isolated: restart == "None", Gated: closedTemplate(set),
+		Policy: scope.policy, Owner: scope.owner, Mode: scope.mode, Isolated: restart == "None", Gated: closedTemplate(set),
 		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: scope.model, Recover: scope.mode == api.Recover},
+	}
+	if a := group.State.Pending; a != nil && a.Issued {
+		topology.Target.LookupID = a.ID
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]

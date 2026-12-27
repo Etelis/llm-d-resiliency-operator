@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -39,7 +41,7 @@ func runtimeFor(t *testing.T, server roundTrip) (*vllm.Runtime, *r.Target) {
 	if err := os.WriteFile(secret, []byte("test-only"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, RanksPerPod: 1, APIKeyFile: secret}
+	opts := &vllm.Options{APIPort: 8000, StorePort: 29600, Timeout: time.Second, PauseTimeout: time.Second, RanksPerPod: 1, APIKeyFile: secret}
 	key := filepath.Join(t.TempDir(), "launcher")
 	if err := os.WriteFile(key, []byte("launcher-only"), 0o600); err != nil {
 		t.Fatal(err)
@@ -94,7 +96,9 @@ func TestRuntimeIdentities(t *testing.T) {
 					if tc == "valid" && index == 3 {
 						state = "dead"
 					}
-					return 200, fmt.Sprintf(`{"schema_version":1,"total_engines":1,"engines":[{"id":%d,"status":%q}]}`, index, state)
+					return 200, fmt.Sprintf(`{"schema_version":1,"total_engines":1,"engines":[{"id":%d,"status":%q,`+
+						`"iro":{"pod_uid":"pod-%d","launcher_id":"boot","instance":"first","epoch":"first","roster_digest":%q}}]}`,
+						index, state, index, strings.Repeat("a", 64))
 				case "/health":
 					if tc == "stale-health" {
 						return 503, ""
@@ -114,7 +118,8 @@ func TestRuntimeIdentities(t *testing.T) {
 					if tc == "standby" {
 						state, id = "standby", ""
 					}
-					return 200, fmt.Sprintf(`{"protocol":1,"rank":%d,"pod_uid":"pod-%d","local_dp_size":%d,`+
+					return 200, fmt.Sprintf(`{"protocol":2,"launcher_id":"boot","qualified":true,"rank":%d,`+
+						`"pod_uid":"pod-%d","local_dp_size":%d,`+
 						`"size":4,"state":%q,"request_id":%q}`,
 						index, uid, local, state, id)
 				}
@@ -194,7 +199,7 @@ func TestRuntimeCommand(t *testing.T) {
 			status := &api.ReplicaStatus{DrainID: "closed"}
 			for _, ep := range target.Endpoints {
 				m := ep.Member
-				m.Instance = "first"
+				m.Instance, m.LauncherID = "first", "boot"
 				status.Admitted = append(status.Admitted, m)
 			}
 			status.Pending = &api.Action{Kind: r.ScaleDown, Removing: 3, ID: "operation", Issued: true}
@@ -204,7 +209,14 @@ func TestRuntimeCommand(t *testing.T) {
 				status.Pending.Kind = r.ScaleUp
 				status.Pending.Removing = 0
 				status.Excluded = &status.Admitted[3]
-				status.Pending.Joining = status.Admitted[3:]
+				status.GrowthClaim = api.GrowthAdmitted
+				replacement := status.Admitted[3]
+				replacement.Instance = ""
+				replacement.Pod.UID = "replacement"
+				replacement.ContainerID = "replacement"
+				target.Endpoints[3].Member.Pod.UID = "replacement"
+				target.Endpoints[3].Member.ContainerID = "replacement"
+				status.Pending.Joining = []api.Member{replacement}
 				status.Admitted = status.Admitted[:3]
 			case r.Pause:
 				status.Pending.Kind = r.Pause
@@ -217,6 +229,20 @@ func TestRuntimeCommand(t *testing.T) {
 				status.Pending.Issued = false
 				want = 0
 			}
+			status.MembershipEpoch, status.RosterDigest = "first", r.RosterDigest(status.Admitted)
+			status.Pending.ExpectedEpoch, status.Pending.TargetDigest = "first", r.RosterDigest(status.Admitted[:3])
+			switch kind {
+			case r.ScaleUp:
+				joined := status.Pending.Joining[0]
+				joined.Instance = status.Pending.ID
+				status.Pending.TargetDigest = r.RosterDigest(append(slices.Clone(status.Admitted), joined))
+			case r.Pause:
+				status.Pending.TargetDigest = status.RosterDigest
+			}
+			status.Pending.StartedAt = metav1.NewMicroTime(time.Now())
+			status.AttemptsRemaining = 7
+			status.Pending.Deadline = metav1.NewMicroTime(time.Now().Add(time.Minute))
+			status.IncidentDeadline = status.Pending.Deadline.DeepCopy()
 			err := driver.Dispatch(t.Context(), target, status)
 			if (err != nil) != (kind == "partial" || want == 0) || calls.Load() != want {
 				t.Fatalf("%v calls=%d", err, calls.Load())
@@ -272,11 +298,14 @@ func TestObservationReportsConflictingFailures(t *testing.T) {
 				}
 				switch req.URL.Path {
 				case "/ranks/0":
-					return 200, `{"protocol":1,"rank":0,"pod_uid":"pod-0","local_dp_size":1,"size":4,"state":"started","request_id":"initial"}`
+					return 200, `{"protocol":2,"launcher_id":"boot","qualified":true,"rank":0,` +
+						`"pod_uid":"pod-0","local_dp_size":1,"size":4,"state":"started","request_id":"initial"}`
 				case "/health":
 					return 200, ""
 				case "/v1/fault_tolerance/status":
-					return 200, fmt.Sprintf(`{"schema_version":1,"engines":[{"id":0,"status":"unhealthy","mask":%s}]}`, tc.mask)
+					return 200, fmt.Sprintf(`{"schema_version":1,"engines":[{"id":0,"status":"unhealthy","mask":%s,`+
+						`"iro":{"pod_uid":"pod-0","launcher_id":"boot","instance":"initial","epoch":"initial","roster_digest":%q}}]}`,
+						tc.mask, strings.Repeat("a", 64))
 				}
 				return 404, ""
 			})
@@ -310,7 +339,7 @@ func TestObserveAdmittedRanks(t *testing.T) {
 			if key != "Bearer launcher-only" {
 				t.Error("wrong launcher key")
 			}
-			return 200, fmt.Sprintf(`{"protocol":1,"rank":%d,"pod_uid":"pod-%d","local_dp_size":1,`+
+			return 200, fmt.Sprintf(`{"protocol":2,"launcher_id":"boot","qualified":true,"rank":%d,"pod_uid":"pod-%d","local_dp_size":1,`+
 				`"size":4,"state":"started","request_id":"first"}`, index, index)
 		}
 		if index != 0 || key != "Bearer test-only" {

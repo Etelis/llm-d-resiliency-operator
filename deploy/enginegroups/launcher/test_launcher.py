@@ -7,6 +7,7 @@ import json
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
@@ -36,14 +37,21 @@ class TestLauncher(unittest.TestCase):
             "IRO_ENGINE_KEY_FILE": str(root / "engine"),
             "IRO_LAUNCHER_KEY_FILE": str(root / "launcher"),
         }
+        self.launcher = Launcher(self.env, ["local-model"])
+        self.ready = patch.object(self.launcher, "preflight", return_value=True).start()
+        self.addCleanup(patch.stopall)
         self.request = {
+            "launcher_id": self.launcher.boot,
+            "roster_digest": "a" * 64,
+            "deadline_us": time.time_ns() // 1000 + 60_000_000,
+            "model": "local-model",
+            "peers": ["192.0.2.1", "192.0.2.2", "192.0.2.3"],
             "pod_uid": "worker",
             "request_id": "repair",
             "master_ip": "192.0.2.1",
             "rpc_port": 13345,
             "initial": False,
         }
-        self.launcher = Launcher(self.env, ["local-model"])
         child = patch("launcher.subprocess.Popen")
         self.spawn = child.start()
         self.addCleanup(child.stop)
@@ -89,13 +97,47 @@ class TestLauncher(unittest.TestCase):
         restarted = Launcher(self.env, ["local-model"])
         self.assertEqual(restarted.status()["state"], "unknown")
         self.assertEqual(restarted.status()["request_id"], "repair")
-        with self.assertRaises(FileExistsError):
+        with self.assertRaises(ValueError):
             restarted.launch(self.request)
         self.spawn.assert_called_once()
+
+    def test_preflight_is_repeated_before_launch(self):
+        self.assertTrue(self.launcher.status()["qualified"])
+        self.ready.return_value = False
+        self.assertEqual(self.launcher.status()["state"], "unknown")
+        with self.assertRaises(ValueError):
+            self.launcher.launch(self.request)
+        self.spawn.assert_not_called()
+
+    def test_device_and_transport_qualification(self):
+        root = Path(self.env["IRO_STATE_DIR"])
+        launcher = Launcher({**self.env, "IRO_TRANSPORT_CHECK": "/check"}, [str(root), "--served-model-name", "model"])
+        peers = self.request["peers"]
+        self.assertFalse(launcher.preflight("model", peers))
+        (root / "config.json").write_text('{"model_type":"test"}')
+        (root / "model.safetensors.index.json").write_text('{"weight_map":{"first":"weights"}}')
+        self.assertFalse(launcher.preflight("model", peers))
+        (root / "weights").write_bytes(b"weights")
+        with patch("launcher.Path.glob", return_value=[]), patch("launcher.subprocess.run") as check:
+            self.assertFalse(launcher.preflight("model", peers))
+            check.assert_not_called()
+        with (
+            patch("launcher.Path.glob", return_value=[root]),
+            patch("launcher.Path.is_char_device", return_value=True),
+            patch("launcher.subprocess.run") as check,
+        ):
+            for reachable in ([], peers[:1], peers):
+                check.return_value.stdout = json.dumps({"reachable": reachable, "compatible": True})
+                self.assertEqual(launcher.preflight("model", peers), reachable == peers)
+            self.assertFalse(launcher.preflight("other", peers))
+            self.assertFalse(launcher.preflight("model", peers[:1]))
 
     def test_refuse_wrong_subject(self):
         for change in (
             {"pod_uid": "other"},
+            {"launcher_id": "another"},
+            {"roster_digest": "invalid"},
+            {"deadline_us": 1},
             {"initial": "false"},
             {"request_id": ""},
             {"rpc_port": True},

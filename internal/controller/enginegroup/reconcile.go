@@ -14,7 +14,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/events"
 	clientretry "k8s.io/client-go/util/retry"
@@ -28,6 +27,7 @@ import (
 )
 
 type Source interface {
+	Retains(context.Context, *r.Replica, *r.Replica, r.DrainPolicy) error
 	Load(context.Context, client.ObjectKey) (*api.EngineGroup, *r.Inventory, error)
 	Inspect(context.Context, *r.Replica) (*r.Topology, error)
 }
@@ -42,6 +42,7 @@ type Traffic interface {
 	Published(*r.Replica, *r.Target) bool
 	DrainStarted(*r.Replica, *r.Target) bool
 	Closed(context.Context, *r.Replica, *r.Target, string, func() error) error
+	Candidate(context.Context, *r.Replica, *r.Target, string) error
 	Opened(context.Context, *r.Replica, *r.Target, string) error
 	Routed(context.Context, *r.Replica, *r.Target, string) error
 }
@@ -57,7 +58,7 @@ type Reconciler struct {
 	Recorder  events.EventRecorder
 	Enabled   bool
 	Timeout   time.Duration
-	recent    sync.Map // namespaced LWS key to terminal samples by leader UID
+	recent    sync.Map // namespaced LWS key to schedule
 }
 
 const backstop = 30 * time.Second
@@ -67,7 +68,11 @@ func (rec *Reconciler) config(ctx context.Context) (r.Config, error) {
 	if err := rec.Reader.Get(ctx, client.ObjectKey{Namespace: rec.Namespace, Name: r.ConfigName}, cm); err != nil {
 		return r.Config{}, err
 	}
-	return r.Parse(cm)
+	cfg, err := r.Parse(cm)
+	if err == nil && rec.Enabled && cfg.RouteProofTTL < 2*(rec.timeout()+cfg.ObservationInterval) {
+		return r.Config{}, errors.New("routeProofTTL too short for observation and probe deadlines")
+	}
+	return cfg, err
 }
 
 // Temporary API or transport errors do not revoke an in-progress route.
@@ -83,14 +88,17 @@ func retryRead(err error) bool {
 // status, so two replicas never compete for the same resource version.
 type work struct {
 	r.Replica
-	active   bool
-	serving  bool
-	remove   bool
-	delay    time.Duration
-	sample   observation
-	id       string
-	request  *r.Transition
-	dispatch *attempt
+	active    bool
+	serving   bool
+	proof     *routeProof
+	pinFailed bool
+	remove    bool
+	delay     time.Duration
+	finished  time.Time
+	sample    observation
+	id        string
+	request   *r.Transition
+	dispatch  *attempt
 }
 
 func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -100,6 +108,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	// A failed pass can hide a healthy sample. Only an uninterrupted series
 	// of successful reads and writes can confirm the same terminal instance.
 	key := req.NamespacedName
+	start := time.Now()
 	prior, _ := rec.recent.LoadAndDelete(key)
 	group, inv, err := rec.Source.Load(ctx, key)
 	if err != nil {
@@ -108,7 +117,6 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	if group == nil {
 		return ctrl.Result{}, nil
 	}
-	cached, hasPrior := prior.(map[types.UID]observation)
 	jobs := replicas(group, inv)
 	// The API list-map has no ordering. Keep status and its first blocked reason stable.
 	sort.Slice(jobs, func(i, j int) bool {
@@ -126,48 +134,40 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	if err != nil {
 		settings = nil
 	}
-	workqueue.ParallelizeUntil(ctx, 8, len(jobs), func(i int) {
-		job := &jobs[i]
+	queue, ok := prior.(*schedule)
+	if !ok {
+		queue = &schedule{}
+	}
+	batch := queue.selectJobs(group, inv, jobs, cfg, rec.Enabled, start)
+	workqueue.ParallelizeUntil(ctx, batchSize, len(batch), func(i int) {
+		job := batch[i]
 		job.id = string(uuid.NewUUID())
-		if hasPrior {
-			job.sample = cached[job.State.LeaderPodUID]
-		}
 		bounded, cancel := context.WithTimeout(ctx, rec.timeout())
 		defer cancel()
 		if err := rec.step(bounded, job, settings, inv); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "reconcile replica", "leader", job.State.LeaderPodName)
 			job.fail(group, "ReconcileFailed")
 		}
+		job.finished = time.Now()
 	})
 	if err := ctx.Err(); err != nil {
 		return ctrl.Result{}, err
 	}
 	rec.admit(ctx, group, jobs, settings)
-	if inv != nil && inv.Desired > 1 {
-		keepServing(jobs, settings)
+	if inv != nil && settings != nil {
+		rec.keepServing(ctx, jobs, settings, inv)
 	}
-	next := make(map[types.UID]observation)
-	delay := backstop
 	var sends []*work
-	for i := range jobs {
-		job := &jobs[i]
-		if job.remove {
-			delay = min(delay, time.Second)
-			continue
-		}
-		if job.active && job.sample.terminal() {
-			next[job.State.LeaderPodUID] = job.sample
-		}
+	for _, job := range batch {
 		if job.dispatch != nil {
 			job.apply(job.dispatch.plan)
 			sends = append(sends, job)
 		}
-		delay = min(delay, job.delay)
 	}
 	if err := rec.commit(ctx, group, inv, jobs); err != nil {
 		return ctrl.Result{}, err
 	}
-	if inv != nil && inv.Desired == 0 && len(jobs) == 0 {
+	if inv != nil && inv.Desired == 0 && len(jobs) == 0 && group.DeletionTimestamp == nil {
 		return ctrl.Result{}, nil
 	}
 	if group.DeletionTimestamp != nil && len(group.Status.Replicas) == 0 && controllerutil.RemoveFinalizer(group, api.Finalizer) {
@@ -176,9 +176,14 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	if len(sends) > 0 {
 		// Authorize a first close and send it in the same pass. Later retries
 		// must still find a serving peer while all gates remain published.
-		workqueue.ParallelizeUntil(ctx, 8, len(sends), func(i int) {
+		workqueue.ParallelizeUntil(ctx, batchSize, len(sends), func(i int) {
 			rec.send(ctx, sends[i])
 		})
+		for _, job := range sends {
+			if run := job.dispatch; run != nil && run.peerLost {
+				run.peer.unverified()
+			}
+		}
 		// Retry only the result write, under the same version. Never
 		// repeat a dispatch or detach commands from leader cancellation.
 		if err := clientretry.OnError(clientretry.DefaultRetry, retryRead, func() error {
@@ -187,8 +192,12 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 			return ctrl.Result{}, err
 		}
 	}
-	if len(next) > 0 {
-		rec.recent.Store(key, next)
+	if err := ctx.Err(); err != nil {
+		return ctrl.Result{}, err
+	}
+	delay := queue.update(ctx, group, jobs)
+	if len(queue.checks) > 0 {
+		rec.recent.Store(key, queue)
 	}
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
@@ -229,10 +238,15 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 		job.hold("AwaitingObservation")
 		return nil
 	}
+	if !boundedSnapshot(obs.Snapshot, st.Size) {
+		job.hold("CheckpointIdentityTooLarge")
+		return nil
+	}
 	enabled := rec.Enabled && view.Mode == api.Recover
 	obs.Unstable = !view.Stable
 	obs.Published = enabled && st.RouteID != "" && rec.Traffic.Published(&job.Replica, &view.Target)
 	job.sample.Observation = obs
+	defer rec.checkRoute(ctx, job, cfg, view)
 	if !enabled {
 		if st.Pending != nil || st.GrowthClaim != "" {
 			job.hold("RecoveryPaused")
@@ -253,6 +267,12 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 	plan, err := r.Plan(st, obs, cfg, time.Now(), job.id)
 	if err != nil {
 		return err
+	}
+	if plan.Reason == "ConfirmingTerminalMember" && job.sample.first.After(obs.Started) {
+		plan.RequeueAfter = min(cfg.ProgressInterval, cfg.ConfirmWindow)
+		if action := st.Pending; action != nil && action.Deadline.After(time.Now()) {
+			plan.RequeueAfter = min(plan.RequeueAfter, time.Until(action.Deadline.Time))
+		}
 	}
 	if !plan.NeedsAdmission && plan.Action == "" {
 		job.apply(&plan)
@@ -285,6 +305,9 @@ func (job *work) apply(plan *r.Transition) {
 		job.clearObservation(plan.Reason)
 	} else {
 		job.summarize(job.sample.Snapshot, true)
+		if !job.serving {
+			job.State.RouteProof = nil
+		}
 	}
 	job.report(plan.Blocked, plan.Reason)
 }

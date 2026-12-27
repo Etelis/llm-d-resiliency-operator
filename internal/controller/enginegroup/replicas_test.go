@@ -36,15 +36,28 @@ type pair struct {
 	r.Driver
 	eg.Traffic
 	eg.Operations
-	store   client.Client
-	rec     *eg.Reconciler
-	key     client.ObjectKey
-	targets [3]r.Target
-	samples [3]r.Snapshot
-	calls   [2]atomic.Int32
-	closes  [3]atomic.Int32
-	fail    string
-	writes  atomic.Int32
+	store       client.Client
+	rec         *eg.Reconciler
+	key         client.ObjectKey
+	targets     [3]r.Target
+	samples     [3]r.Snapshot
+	calls       [2]atomic.Int32
+	closes      [3]atomic.Int32
+	fail        string
+	writes      atomic.Int32
+	allowSingle bool
+}
+
+func attest(row *api.ReplicaStatus, snap *r.Snapshot) {
+	row.MembershipEpoch, row.RosterDigest = "epoch", r.RosterDigest(row.Admitted)
+	for i := range snap.Samples {
+		snap.Samples[i].MembershipEpoch, snap.Samples[i].RosterDigest = row.MembershipEpoch, row.RosterDigest
+	}
+	if row.Pending != nil {
+		row.Pending.ExpectedEpoch, row.Pending.TargetDigest = row.MembershipEpoch, row.RosterDigest
+		row.IncidentDeadline = row.Pending.Deadline.DeepCopy()
+		row.AttemptsRemaining = 8
+	}
 }
 
 func newPair(t *testing.T, phase string) *pair {
@@ -94,6 +107,7 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 			test.samples[idx].Samples[1] = r.Sample{Member: standby, State: r.Standby, LayoutVerified: true}
 			test.targets[idx].Endpoints[1].Member = standby
 		}
+		attest(&row, &test.samples[idx])
 		group.Status.Replicas = append(group.Status.Replicas, row)
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: test.key.Namespace, Name: r.ConfigName, UID: "cm"}}
@@ -139,7 +153,10 @@ func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGr
 	if err := test.store.Get(ctx, key, group); err != nil {
 		return nil, nil, err
 	}
-	inv := &r.Inventory{Mode: api.Recover, Desired: int64(len(group.Status.Replicas))}
+	inv := &r.Inventory{
+		Mode: api.Recover, Desired: int64(len(group.Status.Replicas)),
+		Policy: r.DrainPolicy{AllowSingle: test.allowSingle},
+	}
 	for i := range group.Status.Replicas {
 		inv.Leaders = append(inv.Leaders, group.Status.Replicas[i].ReplicaBinding)
 	}
@@ -151,7 +168,8 @@ func (test *pair) Inspect(_ context.Context, replica *r.Replica) (*r.Topology, e
 		return nil, apierrors.NewServiceUnavailable("read failed")
 	}
 	return &r.Topology{
-		Mode: api.Recover, Target: test.targets[replica.State.GroupIndex.IntValue()],
+		Mode: api.Recover, Policy: r.DrainPolicy{AllowSingle: test.allowSingle, Desired: 1},
+		Target: test.targets[replica.State.GroupIndex.IntValue()],
 		Stable: true, Isolated: true, Gated: true, Owner: metav1.OwnerReference{UID: replica.Spec.Set.UID},
 	}, nil
 }
@@ -210,6 +228,10 @@ func (test *pair) Idle(context.Context, *r.Target, []api.Member) error {
 	}
 	return nil
 }
+
+func (*pair) Retains(context.Context, *r.Replica, *r.Replica, r.DrainPolicy) error { return nil }
+
+func (*pair) Routed(context.Context, *r.Replica, *r.Target, string) error { return nil }
 
 func (*pair) Published(_ *r.Replica, target *r.Target) bool {
 	return target.Endpoints[0].Stamp == "" && target.Endpoints[1].Ports == ""
@@ -335,6 +357,7 @@ func (test *pair) admitPeerWorker(t *testing.T, state string) {
 	peer.Excluded = nil
 	test.targets[1].Endpoints[1].Member = member
 	test.samples[1].Samples[1] = r.Sample{Member: member, State: state, LayoutVerified: true}
+	attest(peer, &test.samples[1])
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
@@ -416,6 +439,7 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	full.Pending, full.Excluded, full.GrowthClaim, full.RouteID = nil, nil, "", "restored"
 	test.targets[0].Endpoints[1].Member = joined
 	test.samples[0].Samples[1] = r.Sample{Member: joined, State: r.Serving, LayoutVerified: true}
+	attest(full, &test.samples[0])
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +501,7 @@ func TestIssuedDrainNeedsPeerBeforeFirstPatch(t *testing.T) {
 		test.samples[1].Samples[0].State = r.Unknown
 		for pass := range 3 {
 			if pass == 1 {
-				time.Sleep(10 * time.Minute)
+				time.Sleep(4 * time.Minute)
 			}
 			st := test.tick(t).Replicas[0]
 			if test.closes[0].Load() != 0 || st.Pending == nil || !st.Pending.Issued || st.Pending.ID != action.ID ||
@@ -607,6 +631,7 @@ func TestContendingReservations(t *testing.T) {
 		t.Run(string(uid), func(t *testing.T) {
 			t.Parallel()
 			test := newReplicas(t, r.Reserve, 1)
+			test.allowSingle = true
 			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthPending {
 				t.Fatal("missing initial reservation")
 			}

@@ -22,6 +22,19 @@ func member(index int32) api.Member {
 	return api.Member{Slot: index, Pod: api.Ref{Name: name, UID: types.UID(name)}, ContainerID: "c-" + name, Instance: "start"}
 }
 
+func checkpoint(st *api.ReplicaStatus, samples []r.Sample) {
+	st.MembershipEpoch, st.RosterDigest = "start", r.RosterDigest(st.Admitted)
+	for i := range samples {
+		samples[i].MembershipEpoch, samples[i].RosterDigest = st.MembershipEpoch, st.RosterDigest
+	}
+}
+
+func shrunk(st *api.ReplicaStatus, s *r.Sample) {
+	s.CommandID, s.CommandState = st.Pending.ID, r.Succeeded
+	s.MembershipEpoch, s.RosterDigest = st.Pending.ID, st.Pending.TargetDigest
+	s.PauseID = ""
+}
+
 func incident() (*api.ReplicaStatus, r.Observation) {
 	status := &api.ReplicaStatus{RouteID: "initial"}
 	snap := &r.Snapshot{Expected: 4}
@@ -30,6 +43,7 @@ func incident() (*api.ReplicaStatus, r.Observation) {
 		status.Admitted = append(status.Admitted, current)
 		snap.Samples = append(snap.Samples, r.Sample{State: r.Serving, Member: current, LayoutVerified: true})
 	}
+	checkpoint(status, snap.Samples)
 	since := time.Unix(100, 0)
 	snap.Samples[3].State = r.Terminal
 	return status, r.Observation{Snapshot: snap, Since: since, Started: since.Add(5 * time.Second)}
@@ -105,6 +119,7 @@ func TestPartialAndLateResult(t *testing.T) {
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.Pending = action
+	action.ExpectedEpoch, action.TargetDigest = "start", r.RosterDigest(status.Admitted[:3])
 	status.RouteID = ""
 	status.DrainID = "closed"
 	samples := obs.Snapshot.Samples
@@ -122,7 +137,7 @@ func TestPartialAndLateResult(t *testing.T) {
 	if got := r.Decide(status, obs, cfg, now.Add(time.Hour)); got.Step != r.Hold {
 		t.Fatal("healthy is not proof", got)
 	}
-	samples[0].CommandID, samples[0].CommandState = "op", r.Succeeded
+	shrunk(status, &samples[0])
 	got := r.Decide(status, obs, cfg, now)
 	if got.Step != r.Record || !slices.Equal(got.Completed, []int32{0}) {
 		t.Fatal(got)
@@ -130,8 +145,12 @@ func TestPartialAndLateResult(t *testing.T) {
 	action.Completed = got.Completed
 	samples[0].CommandID, samples[0].CommandState = "", ""
 	for i := 1; i < 3; i++ {
-		samples[i].CommandID, samples[i].CommandState = "op", r.Succeeded
+		shrunk(status, &samples[i])
 	}
+	if step := r.Decide(status, obs, cfg, now.Add(time.Hour)).Step; step != r.Hold {
+		t.Fatal("missing live receipt", step)
+	}
+	shrunk(status, &samples[0])
 	if step := r.Decide(status, obs, cfg, now.Add(time.Hour)).Step; step != r.Commit {
 		t.Fatal(step)
 	}
@@ -183,6 +202,13 @@ func TestInPlaceRecovery(t *testing.T) {
 						t.Fatal("command issued without a checkpoint")
 					}
 				default:
+					if plan.Action == r.Resume {
+						if err := r.Finish(status, obs.Snapshot, cfg, nextID, obs.Started); err == nil {
+							t.Fatal("published before private proof")
+						}
+						status.Pending.Issued = true
+						status = replay(t, status, obs, cfg, nextID).Next
+					}
 					if err := r.Finish(status, obs.Snapshot, cfg, nextID, obs.Started); err != nil {
 						t.Fatal(err)
 					}
@@ -199,13 +225,13 @@ func TestInPlaceRecovery(t *testing.T) {
 			next(r.Retarget)
 			next(r.Execute)
 			samples[0].State, samples[2].State = r.Paused, r.Paused
+			samples[0].PauseID, samples[2].PauseID = status.Pending.ID, status.Pending.ID
 			next(r.Commit)
 			next(r.Execute)
 			down := status.Pending.ID
 			next(r.Wait)
 			for i := range 3 {
-				samples[i].CommandID = down
-				samples[i].CommandState = r.Succeeded
+				shrunk(status, &samples[i])
 				samples[i].State = r.Serving
 			}
 			standby := r.Sample{Member: member(3), State: r.Standby, LayoutVerified: true}
@@ -246,12 +272,22 @@ func TestInPlaceRecovery(t *testing.T) {
 				samples[i].CommandID = up
 				samples[i].CommandState = r.Running
 			}
+			next(r.Wait)
+			for i := range 3 {
+				samples[i].Prepared, samples[i].TargetDigest = true, status.Pending.TargetDigest
+			}
+			samples[0].TargetDigest = "another-roster"
+			next(r.Wait)
+			samples[0].TargetDigest = status.Pending.TargetDigest
 			next(r.Launch)
 			samples[3].Member.Instance = up
 			samples[3].State = r.Serving
 			for i := range 3 {
-				samples[i].CommandState = r.Succeeded
+				shrunk(status, &samples[i])
 			}
+			samples[3].MembershipEpoch, samples[3].RosterDigest = up, "wrong"
+			next(r.Hold)
+			samples[3].RosterDigest = status.Pending.TargetDigest
 			next(r.Commit)
 			next(r.Execute)
 			next(r.Execute)
@@ -305,15 +341,15 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 	status, obs := incident()
 	status.RouteID, status.DrainID = "", "closed"
 	status.Pending = &api.Action{
-		Removing: 3,
-		Kind:     r.Pause, ID: "pause", Issued: true,
+		Removing:      3,
+		ExpectedEpoch: "start", TargetDigest: status.RosterDigest, Kind: r.Pause, ID: "pause", Issued: true,
 		Participants: []int32{0, 1}, StartedAt: metav1.NewMicroTime(obs.Since),
 		Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 	}
 	samples := obs.Snapshot.Samples
 	samples[0].State, samples[2].State = r.Paused, r.Waiting
 	for _, tc := range []struct{ state, step string }{
-		{r.Serving, r.Wait}, {r.Unknown, r.Hold}, {r.Terminal, r.Hold}, {r.Waiting, r.Commit}, {r.Paused, r.Commit},
+		{r.Serving, r.Wait}, {r.Unknown, r.Hold}, {r.Terminal, r.Hold}, {r.Waiting, r.Wait}, {r.Paused, r.Wait},
 	} {
 		samples[1].State = tc.state
 		if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != tc.step {
@@ -321,6 +357,10 @@ func TestFaultRacesIssuedPause(t *testing.T) {
 		}
 	}
 	samples[1].State = r.Waiting
+	samples[0].PauseID, samples[1].PauseID = "pause", "pause"
+	if d := r.Decide(status, obs, &r.Config{}, obs.Started); d.Step != r.Commit {
+		t.Fatal(d)
+	}
 	samples[2].State = r.Serving
 	if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != r.Hold {
 		t.Fatal("resumed unpaused survivor", got)
@@ -336,11 +376,14 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 			status.RouteID, status.DrainID = "", "drain"
 			status.Pending = &api.Action{
 				Removing: 3,
-				Kind:     kind, ID: "action",
+				Kind:     kind, ID: "action", ExpectedEpoch: "start", TargetDigest: r.RosterDigest(status.Admitted[:3]),
 				StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Minute)),
 			}
 			for i := range 3 {
 				obs.Snapshot.Samples[i].State = r.Waiting
+			}
+			if kind == r.Pause {
+				status.Pending.TargetDigest = status.RosterDigest
 			}
 			sample := &obs.Snapshot.Samples[1]
 			sample.State = r.Diagnosing
@@ -368,6 +411,7 @@ func TestDiagnosisCannotAuthorizeACommand(t *testing.T) {
 			sample.SuspectWorker = 3
 			want := r.Execute
 			if kind == r.Pause {
+				obs.Snapshot.Samples[0].PauseID = "action"
 				want = r.Commit
 			}
 			if got := r.Decide(status, obs, &r.Config{}, obs.Started); got.Step != want {
@@ -382,13 +426,13 @@ func TestCompletedResizeNeedsHealthyPeers(t *testing.T) {
 	status, obs := incident()
 	status.Pending = &api.Action{
 		Removing: 3,
-		Kind:     r.ScaleDown, ID: "op", Issued: true,
+		Kind:     r.ScaleDown, ID: "op", Issued: true, ExpectedEpoch: "start", TargetDigest: r.RosterDigest(status.Admitted[:3]),
 		StartedAt: metav1.NewMicroTime(obs.Since), Deadline: metav1.NewMicroTime(obs.Started.Add(time.Second)),
 	}
 	status.RouteID, status.DrainID = "", "closed"
 	for i := range 3 {
 		sample := &obs.Snapshot.Samples[i]
-		sample.CommandID, sample.CommandState = "op", r.Succeeded
+		shrunk(status, sample)
 	}
 	obs.Snapshot.Samples[1].State = r.Waiting
 	cfg := &r.Config{ConfirmWindow: time.Second}
@@ -451,6 +495,7 @@ func TestTerminalSlotDuringGrowthPreflight(t *testing.T) {
 	status.Excluded = &status.Admitted[3]
 	status.Admitted = status.Admitted[:3]
 	status.GrowthClaim = api.GrowthPending
+	checkpoint(status, obs.Snapshot.Samples)
 	cfg := &r.Config{ConfirmWindow: time.Second, ActionTimeout: time.Minute, GrowthTimeout: 2 * time.Minute}
 	decision := r.Decide(status, obs, cfg, obs.Started)
 	if decision.Step != r.Replace {

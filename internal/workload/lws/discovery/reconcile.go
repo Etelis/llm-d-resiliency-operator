@@ -53,9 +53,6 @@ func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineG
 	}
 	scope, err := src.resolve(ctx, set)
 	if errors.Is(err, ErrUnmanaged) {
-		if group != nil && checkpointed(group) {
-			return group, nil, nil
-		}
 		return nil, nil, src.remove(ctx, group)
 	}
 	if errors.Is(err, ErrChanging) || apierrors.IsNotFound(err) {
@@ -81,7 +78,7 @@ func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineG
 	if group.Spec != spec {
 		return group, nil, nil
 	}
-	inv := &r.Inventory{Mode: scope.mode, Desired: 1}
+	inv := &r.Inventory{Policy: scope.policy, Mode: scope.mode, Desired: 1}
 	count, ok, err := unstructured.NestedInt64(set.Object, "spec", "replicas")
 	if err != nil {
 		return nil, nil, err
@@ -122,15 +119,6 @@ func (src *Source) remove(ctx context.Context, group *api.EngineGroup) error {
 	return client.IgnoreNotFound(src.Client.Delete(ctx, group, client.Preconditions{
 		UID: &group.UID, ResourceVersion: &group.ResourceVersion,
 	}))
-}
-
-func checkpointed(group *api.EngineGroup) bool {
-	for i := range group.Status.Replicas {
-		if r.Checkpointed(&group.Status.Replicas[i]) {
-			return true
-		}
-	}
-	return false
 }
 
 // A Pod, its LWS and its EngineGroup all enqueue the same namespaced key.

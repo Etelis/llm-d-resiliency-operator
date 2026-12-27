@@ -36,6 +36,7 @@ const (
 	Execute    = "Execute"
 	Record     = "Record"
 	Launch     = "Launch"
+	Replay     = "Replay"
 )
 
 type Decision struct {
@@ -115,9 +116,17 @@ func foreign(status *api.ReplicaStatus, snap *Snapshot) bool {
 			sample.CommandState == Succeeded && sample.CommandID != "" {
 			continue
 		}
+		if sample.ActiveID != "" && (status.Pending == nil || !status.Pending.Issued || sample.ActiveID != status.Pending.ID) {
+			return true
+		}
 		if status.Pending != nil && status.Pending.Issued && sample.CommandID == status.Pending.ID &&
 			(status.Pending.Kind == ScaleDown || status.Pending.Kind == ScaleUp) {
 			continue
+		}
+		if sample.PauseID != "" && (status.Pending == nil ||
+			status.Pending.Kind != ScaleDown && (status.Pending.Kind != Pause || !status.Pending.Issued ||
+				sample.PauseID != status.Pending.ID || !slices.Contains(status.Pending.Participants, sample.Member.Slot))) {
+			return true
 		}
 		if sample.CommandID != "" && sample.CommandID != status.LastCommandID || sample.CommandState == Running ||
 			sample.CommandState == Failed || sample.CommandState != "" && sample.CommandID == "" {
@@ -125,6 +134,12 @@ func foreign(status *api.ReplicaStatus, snap *Snapshot) bool {
 		}
 	}
 	return false
+}
+
+// ServingMembers excludes conflicting operations even when every member reports healthy.
+func ServingMembers(status *api.ReplicaStatus, snap *Snapshot) bool {
+	return ServingRoute(status) && snap.valid(status) && MembershipMatches(status, snap) && !foreign(status, snap) &&
+		snap.matches(status.Admitted, Serving)
 }
 
 // Decide uses only the checkpoint, a matched observation and an explicit time.
@@ -175,13 +190,21 @@ func Decide(status *api.ReplicaStatus, obs Observation, cfg *Config, now time.Ti
 		if bootstrapAllowed(snap) {
 			return Decision{Step: Bootstrap, Target: all}
 		}
-		if !snap.matches(all, Serving) {
+		if !snap.matches(all, Serving) || !pristine(snap, all) {
 			return hold("ReconstructionRequired")
 		}
 		return Decision{Step: Adopt, Target: all}
 	}
 	if !snap.matches(status.Admitted) {
 		return hold("MemberChanged")
+	}
+	if a := status.Pending; a == nil || !a.Issued || a.Kind != ScaleUp && a.Kind != ScaleDown {
+		if !MembershipMatches(status, snap) {
+			return hold("UnprovenMembership")
+		}
+	}
+	if confirmedLoss && phase == Pause && status.Pending.Issued {
+		return hold(reason)
 	}
 	if confirmedLoss && canStop(status) {
 		return Decision{Step: StopRepair, Reason: reason}
@@ -215,13 +238,10 @@ func full(status *api.ReplicaStatus, obs *Observation, cfg *Config) Decision {
 	return Decision{Step: Drain, Removing: fault.Slot}
 }
 
-// A late pause cannot reopen a closed route. An issued resize can still
-// change membership and retains its checkpoint until its outcome is known.
+// Issued commands stay charged until their outcome is known.
 func canStop(status *api.ReplicaStatus) bool {
 	switch PhaseOf(status) {
-	case Pause:
-		return true
-	case ScaleDown, ScaleUp, Verify:
+	case Pause, ScaleDown, ScaleUp, Verify:
 		return !status.Pending.Issued
 	default:
 		return false
@@ -368,10 +388,13 @@ func progress(status *api.ReplicaStatus, obs *Observation, cfg *Config, now time
 			return d
 		}
 	}
-	if !now.Before(action.Deadline.Time) && renewable(action) {
+	if !now.Before(action.Deadline.Time) && renewable(action) && status.IncidentDeadline != nil && !exhausted(status, now) {
 		return Decision{Step: Renew, Reason: "RecheckingProof"}
 	}
 	if action.Kind == Pause || action.Kind == ScaleDown || action.Kind == ScaleUp {
+		if action.ExpectedEpoch != status.MembershipEpoch || action.TargetDigest == "" || action.TargetDigest != targetDigest(status) {
+			return hold("CommandBindingChanged")
+		}
 		return command(status, obs.Snapshot, now)
 	}
 	if !now.Before(action.Deadline.Time) && action.Kind != Replace {

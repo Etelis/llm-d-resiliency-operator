@@ -3,6 +3,7 @@ kind: ConfigMap
 metadata:
   name: iro-config
 data:
+  routeProofTTL: "60s"
   confirmWindow: "2s"
   maxConcurrentGrowthPerSet: "1"
   observationInterval: "3s"

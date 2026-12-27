@@ -1143,3 +1143,22 @@
              )
 
          self._redistribute_experts(dead_ep_ranks)
+--- a/tests/v1/engine/test_engine_core.py
++++ b/tests/v1/engine/test_engine_core.py
+@@ -8,6 +8,7 @@
+ from collections import deque
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from functools import partial
++from queue import Queue
+ from unittest.mock import MagicMock, PropertyMock, call, patch
+
+ import pytest
+@@ -829,6 +830,8 @@
+         monkeypatch, [(False, generation_paused), (False, False)], 1
+     )
+     core.engine_index = 0
++    core.input_queue = Queue()
++    core._deferred_inputs = deque()
+     core.output_queue = MagicMock()
+     core.model_executor = MagicMock(failure_callback=None, is_failed=False)
+     core.scheduler = MagicMock()
