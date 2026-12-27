@@ -306,6 +306,38 @@ def lws_enginegroups():
     s.save("lws-enginegroups.svg")
 
 
+def lws_drains():
+    s = Svg(
+        1000,
+        384,
+        "Two interruptions during worker recovery",
+        "Each column shows which ranks can take new requests. The stages have different durations.",
+    )
+    phases = [
+        ("Serving", "4 ranks", "green"),
+        ("Shrink", "Closed", "grey"),
+        ("Replace", "3 ranks", "blue"),
+        ("Grow", "Closed", "grey"),
+        ("Restored", "4 ranks", "green"),
+    ]
+    for i, (stage, label, tone) in enumerate(phases):
+        x = 132 + 169 * i
+        s.text(x + 78, 105, stage, 14, bold=True, anchor="middle")
+        if i:
+            s.arrow([(x - 30, 100), (x + 16, 100)], C["lane"])
+        s.box(x, 122, 156, 56, label, tone=tone, center=True)
+    s.text(32, 155, "D0", 16, bold=True)
+    s.text(32, 226, "D1", 16, bold=True)
+    s.box(132, 193, 832, 56, "4 ranks throughout", tone="green", center=True)
+    s.rect(32, 272, 932, 86, C["rule"], C["grey_bg"], sw=1)
+    s.text(50, 302, "Before the second drain", 15, bold=True)
+    s.text(50, 331, "Check the standby, reserve a slot and verify D1 again.")
+    s.line(500, 289, 500, 341, C["rule"])
+    s.text(524, 302, "If D1 cannot serve", 15, bold=True)
+    s.text(524, 331, "Keep D0 open on three ranks and defer growth.")
+    s.save("lws-drains.svg")
+
+
 def step():
     sequence(
         "controller-step.svg",
@@ -671,6 +703,7 @@ if __name__ == "__main__":
     for draw in (
         architecture,
         lws_enginegroups,
+        lws_drains,
         step,
         recovery_sequence,
         recovery_timeline,

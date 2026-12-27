@@ -16,14 +16,14 @@
     {
       "title": "Rank 3 stops",
       "phase": "recovering",
-      "note": "A second observation confirms the same terminal worker after the confirmation window.",
+      "note": "Wait a full confirmation window after the first terminal reply. A second read confirms the same worker.",
       "pods": {"ds-decode-0-3": {"rank 3": "dead"}},
       "decision": "Save a drain for D0. Close its gates and wait for in-flight work to finish. D1 can take new requests."
     },
     {
       "title": "Pause the survivors",
       "phase": "recovering",
-      "note": "Ranks 0 through 2 have paused or completed fault cleanup. D0 is closed.",
+      "note": "D0 is drained. Ranks 0 through 2 are parked. Every issued Pause is settled.",
       "pods": {
         "ds-decode-0": {"rank 0": "paused"},
         "ds-decode-0-1": {"rank 1": "paused"},
@@ -34,28 +34,28 @@
     {
       "title": "D0 serves on three ranks",
       "phase": "serving",
-      "note": "The survivors report the same successful resize. Direct and routed generation checks pass.",
+      "note": "Survivors agree on the new roster. Direct and private pinned checks pass before D0 reopens.",
       "pods": {
         "ds-decode-0": {"rank 0": "serving"},
         "ds-decode-0-1": {"rank 1": "serving"},
         "ds-decode-0-2": {"rank 2": "serving"},
         "ds-decode-0-3": {"rank 3": "excluded"}
       },
-      "decision": "Record verified service at reduced capacity. Check the route again before deleting the excluded worker."
+      "decision": "Record verified service at reduced capacity. Verify the public route again before requesting eviction."
     },
     {
       "title": "LWS replaces only the excluded Pod",
       "phase": "serving",
-      "note": "The delete targets pod-d3 with a resource version precondition. D0 and D1 both serve.",
+      "note": "The eviction targets pod-d3 at its observed resource version. A disruption budget can defer it.",
       "pods": {"ds-decode-0-3": {"gone": true}},
       "decision": "Keep the three admitted ranks in service while waiting for a replacement in slot 3."
     },
     {
       "title": "A standby arrives with a new UID",
       "phase": "serving",
-      "note": "The Pod name is unchanged. The new launcher reports a compatible standby with a closed gate.",
+      "note": "The new Pod keeps its gate closed. Its model, device layout and transport checks pass.",
       "pods": {"ds-decode-0-3": {"uid": "pod-e4", "rank 3": "starting"}},
-      "decision": "Check the growth limit and verify D1 can serve. While either check is outstanding, keep D0 open on three ranks."
+      "decision": "Reserve growth and check D1 again before closing D0. If D1 cannot serve, keep D0 open on three ranks."
     },
     {
       "title": "Drain D0 for the planned scale-up",
@@ -67,12 +67,12 @@
         "ds-decode-0-2": {"rank 2": "paused"},
         "ds-decode-0-3": {"rank 3": "joining"}
       },
-      "decision": "Use one ScaleUp ID for the survivors. Launch the pinned standby after they accept the command."
+      "decision": "Use one ScaleUp ID for the survivors. Launch the pinned standby once every survivor has prepared the join."
     },
     {
       "title": "Both replicas serve at full capacity",
       "phase": "serving",
-      "note": "Direct and routed probes verify the four admitted ranks in D0, including pod-e4.",
+      "note": "All four ranks agree on the roster, including pod-e4. Direct, private and public checks pass.",
       "pods": {
         "ds-decode-0": {"rank 0": "serving"},
         "ds-decode-0-1": {"rank 1": "serving"},
