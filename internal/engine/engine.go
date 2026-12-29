@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 
 	"github.com/llm-d/llm-d-resiliency-operator/internal/workload"
 )
@@ -23,7 +24,8 @@ type Capabilities struct {
 type Driver interface {
 	Observe(ctx context.Context, pods []workload.Pod) Observation
 	Probe(ctx context.Context, observation Observation) error
-	Apply(ctx context.Context, observation Observation, reconfig Reconfig) ([]Acceptance, error)
+	Apply(ctx context.Context, observation Observation, reconfig Reconfig,
+		beforeSend func(context.Context) error) ([]Acceptance, error)
 	Verify(ctx context.Context, observation Observation, members []MemberID) error
 }
 
@@ -32,6 +34,11 @@ type Policy interface {
 	Plan(observation Observation, admitted, candidates []MemberID) Plan
 	Progress(observation Observation, reconfig Reconfig) Progress
 }
+
+// ErrReplan tells the controller to drop the reconfig without resetting the group. A staged driver
+// returns it when a participant dies after staging began and before the instruction was sent, so
+// the next Plan can include the new dead member.
+var ErrReplan = errors.New("replan")
 
 type MemberID string
 

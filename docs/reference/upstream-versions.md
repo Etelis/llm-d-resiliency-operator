@@ -5,8 +5,6 @@
 
 ## Dependencies
 
-<!-- Add your tracked dependencies using the format below. Remove this comment when populated. -->
-
 | Dependency | Current Pin | Pin Type | File Location | Upstream Repo |
 |-----------|-------------|----------|---------------|---------------|
-<!-- | **example-lib** | `v1.2.3` | tag | `go.mod` line 10 | example-org/example-lib | -->
+| **vLLM** | `31e1946` | commit | `docs/components/engines/vllm.md` | vllm-project/vllm |

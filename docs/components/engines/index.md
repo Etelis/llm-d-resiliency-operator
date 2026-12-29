@@ -117,9 +117,9 @@ Detail: "pod lost"}`.
 | **Side effects** | engine-specific, bounded, never user-visible |
 
 `m3`'s process has exited, but `m0`-`m2` are idle and still report healthy: they only notice a dead peer inside
-a collective operation. The controller calls `Probe` once when it enters `recovering`. The driver sends one short
-completion through a healthy member, the collective fails, and on the next `Observe` `m3` is `Terminal` and the
-others are paused.
+a collective operation. The controller calls `Probe` once when it enters `recovering`. A driver may send a short
+request through a healthy member, or use an engine instruction that moves the member out of service. On the next
+`Observe` `m3` is `Terminal` and the others are paused.
 
 ## Deciding
 
@@ -177,7 +177,7 @@ Plan(obs, admitted: [m0@identity-a1 m1@identity-b1 m2@identity-c1], candidates: 
 
 | | |
 |---|---|
-| **Input** | the observation the reconfig was planned on, and the [`Reconfig`](#objects) |
+| **Input** | the observation the reconfig was planned on, the [`Reconfig`](#objects), and a `beforeSend` callback. A driver that stages the reconfig calls it immediately before it sends the change; the controller saves the send marker there. |
 | **Output** | one [`Acceptance`](#objects) per member it sent to: accepted means started, not done. An error unless every one accepted. |
 | **Side effects** | the engine starts the reconfig |
 
@@ -186,13 +186,16 @@ Apply(ctx, obs, Reconfig{
     ID:           "iro-ft-7c1e",
     Participants: []MemberID{"m0@identity-a1", "m1@identity-b1", "m2@identity-c1"},
     Remove:       []MemberID{"m3@identity-d1"},
-})
+}, beforeSend)
 // all accept:    [{m0@identity-a1 true} {m1@identity-b1 true} {m2@identity-c1 true}], nil
 // one refuses:   [{m0@identity-a1 true} {m1@identity-b1 false "expected 202, got 409"} {m2@identity-c1 true}], error
 // pod-3 deleted: obs holds m3@identity-d1 as the controller added it, Apply sends to m0-m2 and all accept
 ```
 
-An error means the reconfig did not start everywhere, and the controller resets the group.
+An error means the reconfig did not start everywhere, and the controller resets the group, unless the error wraps
+`ErrReplan`: the controller drops the reconfig without resetting and asks for a new `Plan`. A staged driver
+returns `ErrReplan` when a participant dies after staging began and before the instruction was sent, so the next
+plan can include the new dead member.
 
 | Rule | Why |
 |---|---|
@@ -206,9 +209,9 @@ An error means the reconfig did not start everywhere, and the controller resets 
 
 | State | Means | The controller |
 |---|---|---|
-| `NotStarted` | the engine can prove no member got it | resends it, if no acceptance was saved |
+| `NotStarted` | the engine can prove no member got it, or the driver can send it now | resends it if no acceptance was saved; resets the group if one was saved |
 | `Running` | not done yet | waits, under the apply deadline |
-| `Succeeded` | every participant finished it | checks the result with `Verify` |
+| `Succeeded` | every participant finished it | checks the result with `Verify` when an acceptance or the send marker was saved; otherwise sends the reconfig again |
 | `Failed`, scope `Joiners` | only the joiners failed; admitted members are untouched | rejects the joiners, keeps the group |
 | `Failed`, scope `Group` | the group may be broken | resets the group |
 
@@ -224,6 +227,8 @@ An error means the reconfig did not start everywhere, and the controller resets 
 |---|---|
 | Stay `Running` until the engine reports a result for this reconfig, or proves no member got it | the apply deadline covers a reconfig that never finishes |
 | `NotStarted` only when every participant and joiner is observed, could start the reconfig now and has not got it, and the engine would still show a reconfig a member got earlier | otherwise a reconfig that finished before a new fault looks unsent, and sending it again would run it twice |
+| `Succeeded` counts only when the controller saved an acceptance or the driver's `beforeSend` marker | the observation alone cannot prove an unsent change ran; a new leader sends the reconfig again when it has neither, and verifies it when the marker is saved |
+| A driver may stage a reconfig, for example by preparing the participants before sending the change | it calls `beforeSend` immediately before sending; `Apply` returns after the change is sent; `Progress` says `NotStarted` when the change can be sent, and the controller resends the same reconfig |
 | `Failed` with scope `Joiners` only when admitted members are untouched | otherwise the group may be broken and must be reset |
 
 ## Checking the result
@@ -267,7 +272,7 @@ type Engine interface {
 type Driver interface {
     Observe(ctx context.Context, pods []Pod) Observation
     Probe(ctx context.Context, observation Observation) error
-    Apply(ctx context.Context, observation Observation, reconfig Reconfig) ([]Acceptance, error)
+    Apply(ctx context.Context, observation Observation, reconfig Reconfig, beforeSend func(context.Context) error) ([]Acceptance, error)
     Verify(ctx context.Context, observation Observation, members []MemberID) error
 }
 

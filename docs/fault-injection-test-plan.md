@@ -134,16 +134,24 @@ Flag/deadline names below are the defaults from the controller docs:
 
 **5. [A member hangs](https://llm-d-incubation.github.io/llm-d-resiliency-operator/docs/failures/member-hangs)**
 - *Prerequisites*: group fully serving.
-- *Injection (kind)*: flip `Member`s to paused (not `Terminal`); fake
-  `Policy.Plan` returns `Wait`.
+- *Injection (kind)*: hang one member in a collective while it still
+  reports healthy; its peers report unhealthy. For the unstuck outcome,
+  have the stuck member report unhealthy after the pause; for the stuck
+  outcome, keep it healthy past `--vllm-pause-timeout`.
 - *Injection (GPU)*: hang one rank's RPC/collective participation without
   exiting, and don't release it.
-- *Pass criteria*: group stays `recovering` until `--ft-diagnosis-timeout`
-  (75s default) elapses with `Policy` still returning `Wait`, then a full
-  group reset — not a targeted remove, since nothing proved the member
-  `Terminal`. Detect-to-reset should land at diagnosis timeout + ~1 poll
-  interval, not earlier (would violate "never guess Terminal") and not
-  materially later.
+- *Pass criteria*:
+  - `Policy` returns a same-members `Change` (a retry, not a remove). The
+    driver pauses the healthy participants, sends `retry` once every
+    participant reports `unhealthy` within `--vllm-pause-timeout`, and the
+    group ends with the same members serving and no reset.
+  - A stuck member that never reports `unhealthy` — `pause` does not
+    interrupt an in-flight collective — makes the pause wait time out; the
+    reconfig fails and the group resets with reason `reconfig_failed` after
+    the pause timeout, not `diagnosis_deadline`. Nothing is classified
+    `Terminal`.
+  - A second same-members retry within `FlapWindow` resets with `flap`
+    (C6).
 - *Production signal(s)*: worker RPC timeout (persistent), NCCL watchdog
   stall (never clears), DeepEP dispatch timeout (EP>1, stall tagged to
   dispatch — same contract, no separate EP-aware behavior is documented

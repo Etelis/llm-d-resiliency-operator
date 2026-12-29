@@ -30,6 +30,7 @@ import (
 type cluster struct {
 	mu       sync.Mutex
 	refault  bool
+	onPause  func(rank int)
 	ranks    []*fakeRank
 	dead     map[int]bool
 	received map[string]map[int]map[string]any
@@ -49,6 +50,13 @@ func (sim *cluster) apply(fake *fakeRank, payload map[string]any) {
 	defer sim.mu.Unlock()
 	id := fmt.Sprint(payload["request_id"])
 	sim.applies = append(sim.applies, fmt.Sprintf("%s:%v:dp%d", id, payload["instruction"], fake.rank))
+	if payload["instruction"] == "pause" {
+		// The fake rank reports unhealthy with FaultTolerancePause after this hook.
+		if sim.onPause != nil {
+			sim.onPause(fake.rank)
+		}
+		return
+	}
 	current := fake.get()
 	if status := current["status"]; status != "unhealthy" {
 		fake.put(map[string]any{
@@ -170,12 +178,13 @@ func (*lwsToday) Release(context.Context, []workload.PodRef) error { return work
 func (*lwsToday) SetActivePorts(context.Context, workload.PodRef, []int) error { return nil }
 
 type flow struct {
-	t     *testing.T
-	fleet *fleet
-	sim   *cluster
-	wl    *lwsToday
-	store *memoryJournal
-	fsm   enginefault.Controller
+	t      *testing.T
+	fleet  *fleet
+	sim    *cluster
+	wl     *lwsToday
+	store  *memoryJournal
+	fsm    enginefault.Controller
+	config enginefault.Config
 }
 
 func newFlow(t *testing.T) *flow {
@@ -199,6 +208,7 @@ func newFlowLayoutWith(t *testing.T, pods, perPod int, applyTimeout time.Duratio
 	run := &flow{t: t, fleet: test, sim: newCluster(test), wl: &lwsToday{pods: test.pods}, store: &memoryJournal{}}
 	config := enginefault.Defaults()
 	config.PollInterval, config.DiagnosisTimeout, config.ApplyTimeout = time.Millisecond, time.Second, applyTimeout
+	run.config = config
 	fsm, err := enginefault.New(t.Context(), run.wl, test.eng, run.store, telemetry.New(logr.Discard(), time.Minute), config)
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +243,90 @@ func (run *flow) fault(dead ...int) {
 		} else {
 			fake.unhealthy()
 		}
+	}
+}
+
+func (run *flow) idleFault(dead ...int) {
+	for rank, fake := range run.fleet.ranks {
+		if slices.Contains(dead, rank) {
+			fake.set("dead", nil)
+		}
+	}
+}
+
+func (test *fleet) newDriver() *Engine {
+	return &Engine{options: test.eng.options, client: test.eng.client}
+}
+
+func (run *flow) restart() {
+	run.t.Helper()
+	run.fleet.eng = run.fleet.newDriver()
+	fsm, err := enginefault.New(run.t.Context(), run.wl, run.fleet.eng, run.store,
+		telemetry.New(logr.Discard(), time.Minute), run.config)
+	if err != nil {
+		run.t.Fatal(err)
+	}
+	run.fsm = fsm
+}
+
+func (run *flow) saveRecord(record *enginefault.Record) {
+	run.t.Helper()
+	data, err := json.Marshal(record)
+	if err != nil {
+		run.t.Fatal(err)
+	}
+	_, version, err := run.store.Load(run.t.Context())
+	if err != nil {
+		run.t.Fatal(err)
+	}
+	if _, err := run.store.Save(run.t.Context(), data, version); err != nil {
+		run.t.Fatal(err)
+	}
+}
+
+func (run *flow) recoveringRecord(dead int) enginefault.Record {
+	run.t.Helper()
+	record := run.store.record(run.t)
+	now := time.Now().UTC()
+	record.Phase, record.Since, record.Reason = enginefault.Recovering, now, "resume test"
+	record.ReconfigSince, record.Acceptances = now, nil
+	reconfig := &engine.Reconfig{ID: "resume"}
+	for rank := range run.fleet.ranks {
+		id := engine.MemberID(fmt.Sprintf("dp%d@id%d", rank, rank))
+		if rank == dead {
+			reconfig.Remove = append(reconfig.Remove, id)
+		} else {
+			reconfig.Participants = append(reconfig.Participants, id)
+		}
+	}
+	record.Reconfig = reconfig
+	return record
+}
+
+func TestFlowNewLeaderVerifiesSentChange(t *testing.T) {
+	t.Parallel()
+	run := newFlow(t)
+	run.fleet.ranks[3].set("dead", nil)
+	resuming := run.recoveringRecord(3)
+	resuming.InstructionSent = true
+	run.saveRecord(&resuming)
+	run.restart()
+
+	if err := run.fsm.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	record := run.store.record(t)
+	if record.Phase != enginefault.Serving || record.Reconfig != nil || record.Verifying != nil {
+		t.Fatalf("new leader did not verify the sent change: %+v", record)
+	}
+	if len(run.sim.applies) != 0 {
+		t.Fatalf("new leader sent the change again: %v", run.sim.applies)
+	}
+	if run.wl.resetAll != 0 {
+		t.Fatalf("group resets %d", run.wl.resetAll)
+	}
+	if state := record.Members["dp3@id3"]; state != enginefault.Excluded && state != enginefault.Rejected {
+		t.Fatalf("removed member state %s", state)
 	}
 }
 
@@ -417,14 +511,152 @@ func TestFlowSecondFaultRemovesAnotherRank(t *testing.T) {
 	}
 }
 
-func TestFlowWedgedRankResetsTheGroup(t *testing.T) {
+func TestFlowIdleMemberDies(t *testing.T) {
+	t.Parallel()
+	run := newFlow(t)
+	run.idleFault(3)
+	record := run.until("shrunk and kept below full", kept("dp3@id3"))
+	if run.wl.resetAll != 0 {
+		t.Fatalf("a single dead rank must not reset the group, resets %d, applies %v", run.wl.resetAll, run.sim.applies)
+	}
+	if len(record.Members) != 4 || record.Members[engine.MemberID("dp3@id3")] != enginefault.Rejected {
+		t.Fatalf("members %v", record.Members)
+	}
+	paused, scaled := 0, 0
+	for _, apply := range run.sim.applies {
+		switch {
+		case strings.Contains(apply, ":pause:"):
+			paused++
+		case strings.Contains(apply, ":scale_down:"):
+			scaled++
+		default:
+			t.Fatalf("unexpected apply %v", run.sim.applies)
+		}
+	}
+	if paused != 3 || scaled != 3 {
+		t.Fatalf("applies %v, want one pause and one scale_down per survivor", run.sim.applies)
+	}
+	for _, survivor := range []int{0, 1, 2} {
+		if run.fleet.ranks[survivor].prompts != 1 {
+			t.Fatalf("survivor dp%d should only be verified, prompts %d", survivor, run.fleet.ranks[survivor].prompts)
+		}
+	}
+	if run.fleet.ranks[3].prompts != 0 {
+		t.Fatalf("removed dp3 should never be verified, prompts %d", run.fleet.ranks[3].prompts)
+	}
+}
+
+func TestFlowRankDiesWhilePausingRemovesBoth(t *testing.T) {
+	t.Parallel()
+	run := newFlow(t)
+	run.fleet.ranks[3].set("dead", nil)
+	run.fleet.ranks[0].unhealthy()
+	run.sim.onPause = func(rank int) {
+		if rank == 1 {
+			run.fleet.ranks[0].set("dead", nil)
+		}
+	}
+	run.until("both dead ranks removed", func(record enginefault.Record) bool {
+		return record.Phase == enginefault.Serving && record.Reconfig == nil &&
+			record.Members["dp0@id0"] == enginefault.Rejected &&
+			record.Members["dp3@id3"] == enginefault.Rejected
+	})
+	if run.wl.resetAll != 0 {
+		t.Fatalf("group resets %d", run.wl.resetAll)
+	}
+	found := false
+	for _, sent := range run.sim.received {
+		for _, payload := range sent {
+			removed := removedRanks(payload)
+			if removed[0] && removed[3] && len(removed) == 2 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no scale_down removed both ranks: applies %v, received %v", run.sim.applies, run.sim.received)
+	}
+}
+
+func TestFlowNewLeaderResumesPausedChange(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		paused    []int
+		faultInfo string
+		pauses    int
+	}{
+		{name: "zero pauses", pauses: 3},
+		{name: "partial pause", paused: []int{0}, pauses: 2},
+		{name: "all pauses", paused: []int{0, 1, 2}, pauses: 0},
+		{name: "all unhealthy after collective timeout", paused: []int{0, 1, 2}, faultInfo: "RuntimeError", pauses: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			run := newFlow(t)
+			run.fleet.ranks[3].set("dead", nil)
+			faultInfo := test.faultInfo
+			if faultInfo == "" {
+				faultInfo = "FaultTolerancePause"
+			}
+			for _, rank := range test.paused {
+				run.fleet.ranks[rank].set("unhealthy", map[string]any{"fault_info": faultInfo})
+			}
+			resuming := run.recoveringRecord(3)
+			run.saveRecord(&resuming)
+			run.restart()
+
+			if err := run.fsm.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			record := run.store.record(t)
+			if record.Phase == enginefault.Serving || record.Members[engine.MemberID("dp3@id3")] == enginefault.Excluded {
+				t.Fatalf("new leader recorded an unsent change as complete: %+v, applies %v", record, run.sim.applies)
+			}
+			paused, scaled := 0, 0
+			for _, apply := range run.sim.applies {
+				switch {
+				case strings.Contains(apply, ":pause:"):
+					paused++
+				case strings.Contains(apply, ":scale_down:"):
+					scaled++
+				}
+			}
+			if paused != test.pauses || scaled != 3 {
+				t.Fatalf("applies %v, want %d pauses and 3 scale_downs", run.sim.applies, test.pauses)
+			}
+
+			run.until("shrunk and kept below full", kept("dp3@id3"))
+			if run.wl.resetAll != 0 {
+				t.Fatalf("group resets %d", run.wl.resetAll)
+			}
+		})
+	}
+}
+
+func TestFlowWedgedRankIsPaused(t *testing.T) {
 	t.Parallel()
 	run := newFlow(t)
 	run.fault(1)
 	run.fleet.ranks[3].set("healthy", nil)
-	run.until("reset", func(record enginefault.Record) bool { return record.Phase == enginefault.Starting })
-	if run.wl.resetAll == 0 || len(run.sim.applies) != 0 {
+	record := run.until("shrunk and kept below full", kept("dp1@id1"))
+	if run.wl.resetAll != 0 {
 		t.Fatalf("group resets %d, applies %v", run.wl.resetAll, run.sim.applies)
+	}
+	if len(record.Members) != 4 || record.Members[engine.MemberID("dp1@id1")] != enginefault.Rejected {
+		t.Fatalf("members %v", record.Members)
+	}
+	paused, scaled := 0, 0
+	for _, apply := range run.sim.applies {
+		if strings.HasSuffix(apply, ":pause:dp3") {
+			paused++
+		}
+		if strings.Contains(apply, ":scale_down:") {
+			scaled++
+		}
+	}
+	if paused != 1 || scaled != 3 {
+		t.Fatalf("applies %v", run.sim.applies)
 	}
 }
 

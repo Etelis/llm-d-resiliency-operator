@@ -91,6 +91,7 @@ func (wl *kindWorkload) SetActivePorts(_ context.Context, pod workload.PodRef, p
 // kindEngine serves two members and lets the test script what happens while a reconfig runs.
 type kindEngine struct {
 	dead          bool
+	applyErr      error
 	progress      engine.Progress
 	verify        error
 	probes        int
@@ -124,7 +125,17 @@ func (eng *kindEngine) Probe(context.Context, engine.Observation) error {
 }
 
 //nolint:gocritic // The interface passes the reconfig by value.
-func (eng *kindEngine) Apply(_ context.Context, _ engine.Observation, reconfig engine.Reconfig) ([]engine.Acceptance, error) {
+func (eng *kindEngine) Apply(
+	ctx context.Context, _ engine.Observation, reconfig engine.Reconfig, beforeSend func(context.Context) error,
+) ([]engine.Acceptance, error) {
+	if eng.applyErr != nil {
+		return nil, eng.applyErr
+	}
+	if beforeSend != nil {
+		if err := beforeSend(ctx); err != nil {
+			return nil, err
+		}
+	}
 	eng.applies = append(eng.applies, reconfig)
 	acceptances := make([]engine.Acceptance, 0, len(reconfig.Participants))
 	for _, id := range reconfig.Participants {
@@ -259,6 +270,38 @@ func (harness *kindHarness) toReconfig() Record {
 		harness.t.Fatalf("reconfig %v, applies %d, want one in flight", record.Reconfig, len(harness.eng.applies))
 	}
 	return record
+}
+
+func TestReplanDropsReconfigWithoutReset(t *testing.T) {
+	t.Parallel()
+	harness := newKindHarness(t, nil)
+	if record := harness.step(); record.Phase != Serving {
+		t.Fatalf("phase %s, want serving", record.Phase)
+	}
+	harness.eng.dead = true
+	harness.eng.applyErr = engine.ErrReplan
+	harness.clock.advance(harness.config.PollInterval)
+	harness.step()
+	harness.clock.advance(2 * harness.config.PollInterval)
+	record := harness.step()
+	if record.Reconfig != nil || record.Phase != Recovering || harness.wl.resetAlls != 0 {
+		t.Fatalf("phase %s reconfig %v resets %d, want dropped without reset",
+			record.Phase, record.Reconfig, harness.wl.resetAlls)
+	}
+	if !strings.Contains(record.Reason, "dropped ") || !strings.Contains(record.Reason, engine.ErrReplan.Error()) {
+		t.Fatalf("reason %q", record.Reason)
+	}
+	if len(harness.eng.applies) != 0 {
+		t.Fatalf("applies %v", harness.eng.applies)
+	}
+
+	harness.eng.applyErr = nil
+	harness.clock.advance(2 * harness.config.PollInterval)
+	record = harness.step()
+	if record.Reconfig == nil || len(harness.eng.applies) != 1 || harness.wl.resetAlls != 0 {
+		t.Fatalf("reconfig %v applies %v resets %d, want a new reconfig",
+			record.Reconfig, harness.eng.applies, harness.wl.resetAlls)
+	}
 }
 
 func TestActivePortsFollowAdmission(t *testing.T) {
@@ -409,9 +452,9 @@ func TestVerifyFailureResetsAfterVerifyTimeout(t *testing.T) {
 	}
 }
 
-// takeoverRecord is the journal a leader leaves behind mid-reconfig. The saved record is the same whether the
-// old leader died before or after Apply; only the members' own state tells the two apart.
-func takeoverRecord(t *testing.T, now time.Time, acceptances []engine.Acceptance) []byte {
+// takeoverRecord is the journal a leader leaves behind mid-reconfig. instructionSent is true when the old
+// leader died after beforeSend saved the send marker; acceptances are saved only after Apply returns.
+func takeoverRecord(t *testing.T, now time.Time, acceptances []engine.Acceptance, instructionSent bool) []byte {
 	t.Helper()
 	data, err := json.Marshal(&Record{
 		Phase: Recovering, Since: now, Reason: "remove dead",
@@ -423,8 +466,9 @@ func takeoverRecord(t *testing.T, now time.Time, acceptances []engine.Acceptance
 		Reconfig: &engine.Reconfig{
 			ID: "iro-ft-fixed", Participants: []engine.MemberID{"m0@p0"}, Remove: []engine.MemberID{"m1@p1"},
 		},
-		ReconfigSince: now,
-		Acceptances:   acceptances,
+		ReconfigSince:   now,
+		InstructionSent: instructionSent,
+		Acceptances:     acceptances,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +487,7 @@ func TestNewLeaderResendsUnconfirmedReconfig(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			harness := newKindHarness(t, takeoverRecord(t, kindStart(), nil))
+			harness := newKindHarness(t, takeoverRecord(t, kindStart(), nil, tt.applied))
 			harness.eng.dead = true
 			harness.eng.progress = engine.Progress{State: engine.NotStarted, Reason: "no member has it"}
 			if tt.applied {
@@ -491,19 +535,41 @@ func TestNewLeaderResendsUnconfirmedReconfig(t *testing.T) {
 	}
 }
 
+func TestNewLeaderVerifiesSentReconfig(t *testing.T) {
+	t.Parallel()
+	harness := newKindHarness(t, takeoverRecord(t, kindStart(), nil, true))
+	harness.eng.dead = true
+	harness.eng.progress = engine.Progress{State: engine.Succeeded, Reason: "serving"}
+
+	record := harness.step()
+	if len(harness.eng.applies) != 0 {
+		t.Fatalf("applies %v after the send marker was saved", harness.eng.applies)
+	}
+	if record.Phase != Serving || record.Members["m1@p1"] != Excluded || record.Reconfig != nil {
+		t.Fatalf("phase %s, members %v, reconfig %v", record.Phase, record.Members, record.Reconfig)
+	}
+	if !slices.Equal(harness.eng.verified, []engine.MemberID{"m0@p0"}) {
+		t.Fatalf("verified %v, want the participant only", harness.eng.verified)
+	}
+	if harness.wl.resetAlls != 0 {
+		t.Fatalf("group resets %d", harness.wl.resetAlls)
+	}
+}
+
 func TestNewLeaderWatchesConfirmedReconfig(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name     string
 		progress engine.Progress
+		reset    bool
 	}{
 		{name: "reports Running", progress: engine.Progress{State: engine.Running, Reason: "rendezvous"}},
-		{name: "reports NotStarted", progress: engine.Progress{State: engine.NotStarted, Reason: "no member has it"}},
+		{name: "reports NotStarted", progress: engine.Progress{State: engine.NotStarted, Reason: "no member has it"}, reset: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			accepted := []engine.Acceptance{{Member: "m0@p0", Accepted: true}}
-			harness := newKindHarness(t, takeoverRecord(t, kindStart(), accepted))
+			harness := newKindHarness(t, takeoverRecord(t, kindStart(), accepted, true))
 			harness.eng.dead = true
 			harness.eng.progress = tt.progress
 
@@ -513,6 +579,17 @@ func TestNewLeaderWatchesConfirmedReconfig(t *testing.T) {
 			}
 			if harness.eng.progressCalls == 0 {
 				t.Fatal("the new leader did not follow Progress")
+			}
+			if tt.reset {
+				if harness.wl.resetAlls != 1 || record.Phase != Starting ||
+					!strings.HasPrefix(record.Reason, string(ResetReconfigFailed)+": ") {
+					t.Fatalf("phase %s, reason %q, resets %d, want one reconfig_failed reset",
+						record.Phase, record.Reason, harness.wl.resetAlls)
+				}
+				if harness.eng.verifies != 0 {
+					t.Fatalf("verified %v after NotStarted", harness.eng.verified)
+				}
+				return
 			}
 			if record.Reconfig == nil || len(record.Acceptances) == 0 {
 				t.Fatalf("reconfig %v, acceptances %v", record.Reconfig, record.Acceptances)

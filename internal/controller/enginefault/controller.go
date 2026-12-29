@@ -68,10 +68,11 @@ type Record struct {
 	Pods    map[string]PodRecord            `json:"pods"`
 	Members map[engine.MemberID]MemberState `json:"members"`
 
-	Reconfig      *engine.Reconfig    `json:"reconfig,omitempty"`
-	ReconfigSince time.Time           `json:"reconfig_since,omitzero"`
-	Acceptances   []engine.Acceptance `json:"acceptances,omitempty"`
-	Verifying     []engine.MemberID   `json:"verifying,omitempty"`
+	Reconfig        *engine.Reconfig    `json:"reconfig,omitempty"`
+	ReconfigSince   time.Time           `json:"reconfig_since,omitzero"`
+	InstructionSent bool                `json:"instruction_sent,omitempty"`
+	Acceptances     []engine.Acceptance `json:"acceptances,omitempty"`
+	Verifying       []engine.MemberID   `json:"verifying,omitempty"`
 
 	LastNoChangeReconfig time.Time `json:"last_no_change_reconfig,omitzero"`
 	VerifyFailedSince    time.Time `json:"verify_failed_since,omitzero"`

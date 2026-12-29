@@ -5,6 +5,7 @@ package enginefault
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -17,6 +18,12 @@ func (fsm *controller) watch(ctx context.Context, next *Record, current *view, n
 	progress := fsm.eng.Progress(current.obs, reconfig)
 	switch progress.State {
 	case engine.Succeeded:
+		// Without the send marker this leader has no record that the change reached the engine.
+		// With the marker, every participant serving means the instruction ran; verify instead of
+		// sending it again, which a completed scale_down would reject.
+		if len(next.Acceptances) == 0 && !next.InstructionSent {
+			return fsm.resend(ctx, next, current, &progress, now)
+		}
 		for _, id := range reconfig.Remove {
 			next.Members[id] = Excluded
 		}
@@ -32,6 +39,12 @@ func (fsm *controller) watch(ctx context.Context, next *Record, current *view, n
 		}
 		return fsm.verify(ctx, next, current, now)
 	case engine.Failed:
+		if progress.Scope == engine.Group && len(next.Acceptances) == 0 {
+			// The engine reports no instruction for this reconfig and this leader never saved an
+			// acceptance. The participants may still be unhealthy from the pause or a collective
+			// timeout; resend the same reconfig instead of resetting a group that never got it.
+			return fsm.resend(ctx, next, current, &progress, now)
+		}
 		fsm.finishReconfig(next, &progress, now)
 		if progress.Scope != engine.Joiners {
 			return fsm.resetAll(ctx, next, ResetReconfigFailed, progress.Reason, now)
@@ -47,6 +60,9 @@ func (fsm *controller) watch(ctx context.Context, next *Record, current *view, n
 		if len(next.Acceptances) == 0 {
 			return fsm.resend(ctx, next, current, &progress, now)
 		}
+		failed := engine.Progress{State: engine.Failed, Scope: engine.Group, Reason: progress.Reason}
+		fsm.finishReconfig(next, &failed, now)
+		return fsm.resetAll(ctx, next, ResetReconfigFailed, progress.Reason, now)
 	}
 	if now.Sub(next.ReconfigSince) > fsm.config.ApplyTimeout {
 		fsm.finishReconfig(next, &progress, now)
@@ -76,7 +92,11 @@ func (fsm *controller) send(ctx context.Context, next *Record, current *view, pl
 		ID: newID("iro-ft-", 16), Participants: slices.Clone(plan.Participants),
 		Remove: slices.Clone(plan.Remove), Add: slices.Clone(plan.Add),
 	}
-	next.Reconfig, next.ReconfigSince, next.Acceptances, next.Reason = &reconfig, now, nil, plan.Reason
+	next.Reconfig = &reconfig
+	next.ReconfigSince = now
+	next.Acceptances = nil
+	next.InstructionSent = false
+	next.Reason = plan.Reason
 	if noChange {
 		next.LastNoChangeReconfig = now
 	}
@@ -115,13 +135,34 @@ func (fsm *controller) apply(
 	if err := fsm.save(ctx, next); err != nil {
 		return err
 	}
-	acceptances, err := fsm.eng.Apply(ctx, current.obs, *reconfig)
+	var markErr error
+	beforeSend := func(markCtx context.Context) error {
+		next.InstructionSent = true
+		if err := fsm.save(markCtx, next); err != nil {
+			markErr = err
+			return err
+		}
+		return nil
+	}
+	acceptances, err := fsm.eng.Apply(ctx, current.obs, *reconfig, beforeSend)
 	fsm.recorder.ReconfigStarted(reconfig, plan)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	next.Acceptances = acceptances
+	if markErr != nil {
+		next.InstructionSent = false
+		return markErr
+	}
 	if err != nil {
+		if errors.Is(err, engine.ErrReplan) {
+			fsm.finishReconfig(next, &engine.Progress{State: engine.NotStarted, Reason: err.Error()}, now)
+			next.Reason = "dropped " + reconfig.ID + ": " + err.Error()
+			if next.Phase == Recovering {
+				next.Since = now
+			}
+			return nil
+		}
 		fsm.finishReconfig(next, &engine.Progress{State: engine.Failed, Scope: engine.Group, Reason: err.Error()}, now)
 		return fsm.resetAll(ctx, next, ResetReconfigFailed, err.Error(), now)
 	}
@@ -198,6 +239,7 @@ func (fsm *controller) resetAll(ctx context.Context, next *Record, reason ResetR
 		next.Pods[uid] = pod
 	}
 	next.Members, next.Verifying, next.VerifyFailedSince, next.LastNoChangeReconfig = nil, nil, time.Time{}, time.Time{}
+	next.InstructionSent = false
 	next.UnseenSince, next.UnseenByDiscover = time.Time{}, false
 	if inc := next.Incident; inc != nil && inc.Durations.Diagnose == 0 {
 		inc.Durations.Diagnose = now.Sub(inc.Opened)
@@ -219,6 +261,6 @@ func (fsm *controller) finishReconfig(next *Record, progress *engine.Progress, n
 		inc.Reconfigs = append(inc.Reconfigs, ReconfigResult{Reconfig: reconfig, Progress: result})
 		inc.Durations.Apply += now.Sub(next.ReconfigSince)
 	}
-	next.Reconfig, next.ReconfigSince, next.Acceptances = nil, time.Time{}, nil
+	next.Reconfig, next.ReconfigSince, next.Acceptances, next.InstructionSent = nil, time.Time{}, nil, false
 	fsm.later(func() { fsm.recorder.ReconfigFinished(&reconfig, result) })
 }

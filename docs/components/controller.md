@@ -78,9 +78,9 @@ This example assumes an engine that can grow and the default `reset-pod` capacit
 | Poll | Discover | Observe | Policy says | Controller does | Phase, reconfig |
 |---|---|---|---|---|---|
 | 1 | 4 Pods `Ready` | all `Serving` | `Plan`: Healthy | nothing | serving |
-| 2 | same | `m3` Terminal, `m0`-`m2` paused | `Plan`: Change, remove `m3@identity-d1` | enters `recovering`, saves, calls `Probe` once | recovering |
+| 2 | same | `m3` Terminal, `m0`-`m2` healthy or paused | `Plan`: Change, remove `m3@identity-d1` | enters `recovering`, saves, calls `Probe` once | recovering |
 | 3 | same | same | same | waits: under 2 polls in `recovering` | recovering |
-| 4 | same | same | same | checks the plan, saves reconfig `iro-ft-7c1e`, `Apply`, saves acceptances | recovering, reconfig in flight |
+| 4 | same | same | same | checks the plan, saves reconfig `iro-ft-7c1e`, `Apply` (a driver may stage it), saves acceptances | recovering, reconfig in flight |
 | 5 | same | survivors rebuilding | `Progress`: Running | waits, under the apply deadline | recovering, reconfig in flight |
 | 6 | same | `m0`-`m2` healthy | `Progress`: Succeeded | marks `m3@identity-d1` excluded, clears the reconfig, saves, `Verify(m0, m1, m2)` | serving |
 | 7 | same | same | `Plan`: Healthy | `pod-3` holds only excluded members: marks it `Removing`, saves, `Reset([pod-3 (UID d1)])` | serving |
@@ -100,7 +100,7 @@ it picks up a recovery where the last leader stopped.
 |---|---|
 | nothing (IRO's first run, or the record was deleted) | starts over in `starting`. A group that serves is admitted again, not reset. |
 | a phase, no reconfig in flight | continues in that phase. Its deadlines restart. |
-| a reconfig in flight | follows its `Progress`. It sends the same reconfig again only if no acceptance was saved and `Progress` says `NotStarted` (see [sending a reconfig](#sending-a-reconfig)). |
+| a reconfig in flight | follows its `Progress`. It sends the same reconfig again when no acceptance was saved and `Progress` says `NotStarted`, or when `Progress` says `Succeeded` from the observation but no acceptance was saved (see [sending a reconfig](#sending-a-reconfig)). With acceptances saved, `NotStarted` resets the group. |
 | `Verifying` members | continues the check |
 | something it cannot read, or a phase it does not know | an unreadable record: logs it and tries again next poll. An unknown phase: starts over. |
 
@@ -234,23 +234,36 @@ cleared when `Progress` reports `Succeeded` or `Failed`. A reconfig runs in `rec
 ### Sending a reconfig
 
 1. Check the plan (C1 to C3, C6, C7), and wait while it names a member IRO cannot read.
-2. Save the reconfig, then `Apply` it, then save the acceptances.
+2. Save the reconfig, then `Apply` it. A driver that stages the reconfig calls the `beforeSend` hook
+   immediately before it sends the change; the controller saves the send marker (`instruction_sent`) there.
+   Save the acceptances after `Apply` returns.
 3. Follow `Progress` every poll until it reports `Succeeded` or `Failed`.
 
-**At most one run.** No saved acceptances means the send was never confirmed: the leader may have died before
-`Apply` reached the engine. When `Progress` then says `NotStarted`, the controller checks the reconfig again,
-saves, and sends the same reconfig: same ID, same members. A reconfig that no longer passes is dropped, since
-nothing reached the engine, and the controller plans again. A resend restarts the apply deadline and is not a
-new reconfig for C6. With acceptances saved, `NotStarted` counts as `Running`. An engine that cannot prove
-that no member got a reconfig never says `NotStarted`: the reconfig then fails, or runs into its deadline.
+**At most one run.** The send marker and the acceptances say how far the send got. With no acceptances saved
+and `Progress` saying `NotStarted`, the controller checks the reconfig again, saves, and sends the same
+reconfig: same ID, same members. This covers a leader that died before the send and a group still paused after
+the send. A reconfig that no longer passes is dropped, and the controller plans again. A resend restarts the
+apply deadline and is not a new reconfig for C6. If `Apply` returns an error wrapping `engine.ErrReplan` (a
+participant died during a staged pause), the controller drops the reconfig without resetting, keeps the group
+in `recovering`, and asks for a new `Plan`; the new plan can include the member that died during the pause.
+
+With the send marker saved and `Progress` saying `Succeeded` (every participant serves), the instruction ran
+before the old leader died: the controller verifies the group instead of sending the instruction again, which a
+completed `scale_down` would reject. With `Succeeded`, no acceptances and no send marker, the controller
+resends rather than recording an unsent change. With `Failed`, scope `Group`, and no acceptances saved, the
+controller resends the same reconfig: the participants may still be unhealthy from the pause or a collective
+timeout and never received the instruction. With acceptances saved, `NotStarted` or `Failed`, scope `Group`,
+resets the group at once. An
+engine that cannot prove that no member got a reconfig never says `NotStarted`: the reconfig then fails, or
+runs into its deadline.
 
 | `Progress` says | Controller does |
 |---|---|
 | `Running` | waits, under the apply deadline |
-| `Succeeded` | marks removed members excluded and added members admitted, then [checks the result](#checking-the-result) |
+| `Succeeded` | with an acceptance or the send marker, marks removed members excluded and added members admitted, then [checks the result](#checking-the-result); with neither, resends |
 | `Failed`, scope `Joiners` | only the joiners failed: marks them rejected; the group is untouched |
-| `Failed`, scope `Group` | the group may be broken: [resets it](#resetting-the-group) |
-| `NotStarted` | resends, as above, if no acceptance was saved |
+| `Failed`, scope `Group` | with no acceptance saved, resends as above; otherwise the group may be broken: [resets it](#resetting-the-group) |
+| `NotStarted` | resends, as above, if no acceptance was saved; with an acceptance saved, resets the group |
 
 ### Deadlines
 
@@ -310,8 +323,8 @@ when to stop, is the workload's restart policy. When the workload stops recreati
 | Reason | When | Step by step |
 |---|---|---|
 | `unrecoverable` | the policy says `Unrecoverable`, or a plan fails C1 to C3 | [the engine cannot recover in place](../failures/unrecoverable.md) |
-| `reconfig_failed` | `Progress` says `Failed` for the group, or `Apply` fails | [a reconfig fails](../failures/reconfig-fails.md) |
-| `diagnosis_deadline` | in `recovering` past `--ft-diagnosis-timeout` with nothing sent | [a member hangs](../failures/member-hangs.md), [a member cannot be read](../failures/member-unreadable.md) |
+| `reconfig_failed` | `Progress` says `Failed` for the group, or `Apply` fails with an error other than `ErrReplan` | [a reconfig fails](../failures/reconfig-fails.md), [a member hangs](../failures/member-hangs.md) |
+| `diagnosis_deadline` | in `recovering` past `--ft-diagnosis-timeout` with nothing sent | [a member cannot be read](../failures/member-unreadable.md) |
 | `apply_deadline` | a reconfig in flight past `--ft-apply-timeout` | [a reconfig never finishes](../failures/reconfig-hangs.md) |
 | `flap` | a reconfig that changes no membership would repeat within `FlapWindow` (C6) | [a transient fault](../failures/transient-fault.md) |
 | `verify_failed` | a checked member still cannot generate after `--ft-verify-timeout` | [the group cannot generate after a recovery](../failures/verify-fails.md) |
@@ -349,7 +362,7 @@ unrecoverable".
 | Guarantee | How |
 |---|---|
 | One writer per group | runs only on the elected leader. Journal saves are compare-and-swap on the version this controller loaded or saved; after a conflict it loads again. |
-| At most one run per reconfig | saved before `Apply`, acceptances saved after. Sent again, same ID, only when the send was never confirmed and `Progress` says `NotStarted`. A member that already got it does not start it again. |
+| At most one run per reconfig | saved before `Apply`, the send marker saved by `beforeSend` before the instruction, acceptances saved after. Sent again, same ID, when `Progress` says `NotStarted` and no acceptance was saved, or when `Succeeded` has neither acceptance nor marker. With the marker and `Succeeded`, the leader verifies. With acceptances saved, `NotStarted` or `Failed`, scope `Group`, resets the group. A member that already got it does not start it again. |
 | Repeatable workload calls | `Reset`, `ResetAll` and `Release` are saved first and repeated until `Discover` shows the result |
 | One reconfig at a time | a new plan is asked for only when no reconfig is in flight |
 | Faults come first | capacity is restored only while `serving` |

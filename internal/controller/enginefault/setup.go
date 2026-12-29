@@ -24,6 +24,10 @@ type EngineFactory interface {
 	New() (engine.Engine, error)
 }
 
+type applyTimeoutValidator interface {
+	ValidateApplyTimeout(applyTimeout time.Duration) error
+}
+
 type WorkloadFactory interface {
 	BindFlags(flags *flag.FlagSet)
 	New(reader client.Reader, writer client.Client) (workload.Workload, journal.Journal, error)
@@ -85,6 +89,11 @@ func (options *Options) Setup(mgr ctrl.Manager, recorder Recorder) error {
 	}
 	if err := options.Config.validate(); err != nil {
 		return err
+	}
+	if validator, ok := engineFactory.(applyTimeoutValidator); ok {
+		if err := validator.ValidateApplyTimeout(options.Config.ApplyTimeout); err != nil {
+			return err
+		}
 	}
 	eng, err := engineFactory.New()
 	if err != nil {

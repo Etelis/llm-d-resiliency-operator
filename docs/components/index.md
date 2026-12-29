@@ -48,7 +48,7 @@ Two kinds of action, with opposite delivery rules:
 
 | Action | Delivery | Why |
 |---|---|---|
-| Engine reconfig (`Apply`) | at most one run. Saved first. Sent again, same ID, only when the send was never confirmed and `Progress` proves no member got it. | running a reconfig twice can break the group, so a resend needs proof, and a member that already got it ignores it |
+| Engine reconfig (`Apply`) | at most one run. Saved first; the driver calls `beforeSend` to save the send marker before the instruction. Sent again, same ID, when still paused with no acceptance saved and `Progress` says `NotStarted`, or when neither acceptance nor marker was saved. With acceptance saved, `NotStarted` resets the group; with the marker and `Succeeded`, the leader verifies. | running a reconfig twice can break the group, so a resend needs proof, and a member that already got it ignores it |
 | Workload call (`Reset`, `ResetAll`, `Release`) | saved first, repeated every poll until `Discover` shows the result | each call names Pods by UID and does nothing once they are gone, so repeating it is harmless |
 
 ## Where each object lives
