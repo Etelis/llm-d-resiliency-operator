@@ -12,8 +12,8 @@
 <text x="396.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Enforce disruption limits</text>
 <rect x="732.0" y="96.0" width="236.0" height="84.0" rx="6" fill="#e6f4ea" stroke="#1e8e3e" stroke-width="2"/>
 <text x="746.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Engine plugin</text>
-<text x="746.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Read observations and plan</text>
-<text x="746.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Issue and verify native actions</text>
+<text x="746.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Observer, Planner, Verifier</text>
+<text x="746.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Optional ActionExecutor</text>
 <path d="M 382.0 138.0 L 267.0 138.0" fill="none" stroke="#1a73e8" stroke-width="1.8"/>
 <polygon points="267.0,138.0 276.2,134.1 276.2,141.9" fill="#1a73e8"/>
 <text x="324.0" y="127.0" font-size="12" fill="#1a73e8" text-anchor="middle" xml:space="preserve">save</text>

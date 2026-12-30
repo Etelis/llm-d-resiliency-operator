@@ -281,7 +281,7 @@ def lws_enginegroups():
         250,
         78,
         "Engine plugin",
-        ["Observe and plan per replica", "Dispatch and verify native work"],
+        ["Observer, Planner, Verifier", "Optional ActionExecutor"],
         tone="green",
     )
     s.arrow([(256, 133), (368, 133)], C["grey"], "settings", (312, 124))
@@ -321,7 +321,7 @@ def lws_recovery():
         236,
         84,
         "Engine plugin",
-        ["Read observations and plan", "Issue and verify native actions"],
+        ["Observer, Planner, Verifier", "Optional ActionExecutor"],
         tone="green",
     )
     s.arrow([(382, 138), (267, 138)], C["blue"], "save", (324, 127))

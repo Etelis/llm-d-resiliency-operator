@@ -11,8 +11,8 @@
 <text x="382.0" y="156.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Checkpoint by leader UID</text>
 <rect x="718.0" y="94.0" width="250.0" height="78.0" rx="6" fill="#e6f4ea" stroke="#1e8e3e" stroke-width="2"/>
 <text x="732.0" y="118.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Engine plugin</text>
-<text x="732.0" y="138.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Observe and plan per replica</text>
-<text x="732.0" y="156.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Dispatch and verify native work</text>
+<text x="732.0" y="138.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Observer, Planner, Verifier</text>
+<text x="732.0" y="156.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Optional ActionExecutor</text>
 <path d="M 256.0 133.0 L 368.0 133.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
 <polygon points="368.0,133.0 358.8,136.9 358.8,129.1" fill="#5f6368"/>
 <text x="312.0" y="124.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">settings</text>

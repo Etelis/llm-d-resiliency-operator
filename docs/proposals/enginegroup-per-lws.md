@@ -147,6 +147,25 @@ owns its own EngineGroup. The set UID scopes the disruption limit across both re
 
 ## Design details
 
+### Engine plugin contract
+
+The namespace controller selects one recovery plugin per workload. Every plugin implements
+`Observer`, `Planner` and `Verifier`. An engine that accepts recovery commands also implements
+`ActionExecutor`.
+
+| Interface | Method | Responsibility |
+| --- | --- | --- |
+| `Observer` | `Observe` | Read member identities, health and native recovery progress. |
+| `Planner` | `Plan` | Derive one decision from the observation and checkpoint without I/O. |
+| `Verifier` | `Verify` | Check that the proposed members can serve inference. |
+| `ActionExecutor` (optional) | `Dispatch` | Send an authorized command with the saved request ID and check acceptance. |
+
+The vLLM executor sends `pause`, `retry` and `scale_down`. Later observations establish completion.
+SGLang handles recovery internally. Its plugin observes and verifies a rejoin without implementing
+`ActionExecutor`. If a plugin without an executor proposes a command, IRO reports
+`CommandUnsupported` before reserving a disruption or recording the command as issued.
+The workload adapter handles Pod eviction and port publication for either engine.
+
 ### One reconciliation
 
 ![The controller saves status and authorizes engine and workload operations. EPP watches the Pods and reads engine health.](../figures/lws-recovery.svg)
@@ -162,7 +181,7 @@ owns its own EngineGroup. The set UID scopes the disruption limit across both re
    on separate reads. Start `confirmWindow` when the first read finishes. Start the second read
    after that window. An intervening unknown, identity change or manager restart resets confirmation.
 4. **Plan.** Give the plugin the target, snapshot, replica checkpoint and confirmation result.
-   Its pure planner returns one decision. Only the driver does engine I/O. Plugins have no
+   Its pure planner returns one decision. Plugins have no
    Kubernetes client and cannot patch routing, evict a Pod or change status.
 5. **Authorize.** Check the proposed change against live ownership, enrollment, settings,
    identities and disruption policy. Save intent before an effect. Combine changed rows in a

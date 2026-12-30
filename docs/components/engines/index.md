@@ -1,5 +1,8 @@
 # Engine
 
+The namespace manager uses the [EngineGroup plugin contract](../../proposals/enginegroup-per-lws.md#engine-plugin-contract).
+The driver and policy below describe the single-group controller.
+
 ## What it does
 
 The engine plugin is everything IRO knows about one inference engine. It reads the engine's members, says what
