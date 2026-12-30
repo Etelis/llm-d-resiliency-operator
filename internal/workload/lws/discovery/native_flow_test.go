@@ -21,6 +21,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -497,5 +498,64 @@ func TestNativeTurnoverDuringCommandThroughDiscovery(t *testing.T) {
 				t.Fatalf("withdrawal disturbed an unresolved command: %+v", row)
 			}
 		}
+	})
+}
+
+func TestNativeDiagnosisTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire := &nativeWire{}
+		run := newNativeFlow(t, "vllm", wire.plugins(t))
+		run.serving(t, 3)
+		wire.silent = true
+		first := run.tick(t)
+		if first.DiagnosisDeadline == nil || time.Until(first.DiagnosisDeadline.Time) != 75*time.Second {
+			t.Fatalf("missing diagnosis deadline: %+v", first)
+		}
+		time.Sleep(74 * time.Second)
+		run.restart()
+		run.tick(t)
+		run.ports(t, "8000", "8000", "8000")
+		time.Sleep(time.Second)
+		row := run.tick(t)
+		blocked := meta.FindStatusCondition(row.Conditions, "Blocked")
+		if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "DiagnosisTimedOut" ||
+			row.Pending != nil || row.IncidentDeadline != nil || row.Excluded != nil || len(wire.commands) != 0 {
+			t.Fatalf("unexpected timeout: %+v", row)
+		}
+		run.ports(t, "", "", "")
+		wire.silent = false
+		if run.serving(t, 3).DiagnosisDeadline != nil {
+			t.Fatal("verified service retained the old deadline")
+		}
+		run.ports(t, "8000", "8000", "8000")
+	})
+}
+
+func TestTransientDiagnosisClearsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire := &nativeWire{}
+		run := newNativeFlow(t, "vllm", wire.plugins(t))
+		cfg := &corev1.ConfigMap{}
+		must(t, run.source.Client.Get(t.Context(), client.ObjectKey{Name: r.ConfigName, Namespace: run.key.Namespace}, cfg))
+		cfg.Data["diagnosisTimeout"] = "10s"
+		must(t, run.source.Client.Update(t.Context(), cfg))
+		run.serving(t, 3)
+		wire.silent = true
+		first := run.tick(t)
+		if first.DiagnosisDeadline == nil || time.Until(first.DiagnosisDeadline.Time) != 10*time.Second {
+			t.Fatal("configured timeout was ignored")
+		}
+		time.Sleep(9 * time.Second)
+		wire.silent = false
+		if run.serving(t, 3).DiagnosisDeadline != nil {
+			t.Fatal("healthy sample did not end diagnosis")
+		}
+		time.Sleep(2 * time.Second)
+		wire.silent = true
+		next := run.tick(t)
+		if next.DiagnosisDeadline == nil || time.Until(next.DiagnosisDeadline.Time) != 10*time.Second {
+			t.Fatal("second outage inherited a stale deadline")
+		}
+		run.ports(t, "8000", "8000", "8000")
 	})
 }

@@ -4,6 +4,7 @@ metadata:
   name: iro-config
 data:
   healthTTL: "60s"
+  diagnosisTimeout: "75s"
   confirmWindow: "2s"
   maxConcurrentGrowthPerSet: "1"
   observationInterval: "3s"

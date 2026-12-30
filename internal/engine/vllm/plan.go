@@ -259,9 +259,9 @@ func (v *view) next() r.Decision {
 	}
 	switch {
 	case unread:
-		return wait("MemberUnreadable")
+		return r.Decision{Kind: r.Diagnose, Reason: "MemberUnreadable"}
 	case diagnosing:
-		return wait("EngineDiagnosing")
+		return r.Decision{Kind: r.Diagnose, Reason: "EngineDiagnosing"}
 	case len(lost) > 0 && !v.in.Confirmed:
 		return wait("ConfirmingLoss")
 	case len(lost) > 0 && len(healthy) > 0:

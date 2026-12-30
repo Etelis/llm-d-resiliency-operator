@@ -212,8 +212,14 @@ func (rec *Reconciler) record(group *api.EngineGroup, before, status *api.Replic
 	prior := meta.FindStatusCondition(before.Conditions, "Blocked")
 	if c := meta.FindStatusCondition(status.Conditions, "Blocked"); c != nil && c.Status == metav1.ConditionTrue &&
 		(prior == nil || prior.Status != c.Status || prior.Reason != c.Reason) {
-		rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "RecoveryBlocked", "Reconcile",
-			"Recovery held for %s: %s", status.LeaderPodName, c.Reason)
+		if c.Reason == "DiagnosisTimedOut" || c.Reason == "DiagnosisWithdrawalFailed" {
+			rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "ReconstructionRequired", "Diagnose",
+				"%s for %s (UID %s). Workload owner should isolate and rebuild the replica if the fault persists.",
+				c.Reason, status.LeaderPodName, status.LeaderPodUID)
+		} else {
+			rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "RecoveryBlocked", "Reconcile",
+				"Recovery held for %s: %s", status.LeaderPodName, c.Reason)
+		}
 	}
 	if !slices.Equal(status.Faulted, before.Faulted) && len(status.Faulted) > 0 {
 		rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "FaultObserved", "Reconcile",

@@ -28,6 +28,7 @@ const (
 	Unknown    = "Unknown"
 	Starting   = "Starting"
 
+	Diagnose = "Diagnose"
 	Wait     = "Wait"
 	Block    = "Block"
 	Ready    = "Ready"

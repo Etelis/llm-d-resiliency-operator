@@ -217,6 +217,10 @@ func (in *ReplicaStatus) DeepCopyInto(out *ReplicaStatus) {
 		*out = new(Action)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.DiagnosisDeadline != nil {
+		in, out := &in.DiagnosisDeadline, &out.DiagnosisDeadline
+		*out = (*in).DeepCopy()
+	}
 	if in.IncidentDeadline != nil {
 		in, out := &in.IncidentDeadline, &out.IncidentDeadline
 		*out = (*in).DeepCopy()

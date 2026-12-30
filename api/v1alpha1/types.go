@@ -153,9 +153,10 @@ type ReplicaStatus struct {
 	EngineState string `json:"engineState,omitempty"`
 	Version     int32  `json:"version,omitempty"`
 	// +kubebuilder:validation:Enum=Pending;Admitted
-	GrowthClaim      string            `json:"growthClaim,omitempty"`
-	Pending          *Action           `json:"pendingAction,omitempty"`
-	IncidentDeadline *metav1.MicroTime `json:"incidentDeadline,omitempty"`
+	GrowthClaim       string            `json:"growthClaim,omitempty"`
+	Pending           *Action           `json:"pendingAction,omitempty"`
+	DiagnosisDeadline *metav1.MicroTime `json:"diagnosisDeadline,omitempty"`
+	IncidentDeadline  *metav1.MicroTime `json:"incidentDeadline,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	AttemptsRemaining int32             `json:"attemptsRemaining,omitempty"`
 	VerifiedAt        *metav1.MicroTime `json:"verifiedAt,omitempty"`

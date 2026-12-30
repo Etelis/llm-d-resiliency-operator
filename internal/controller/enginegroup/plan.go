@@ -204,6 +204,8 @@ func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, vie
 		st.GrowthClaim = ""
 	}
 	switch plan.Kind {
+	case r.Diagnose:
+		rec.diagnose(ctx, job, cfg, view, plan.Reason)
 	case r.Ready:
 		if action != nil && action.Kind == r.Publish && !sameRoster(st, plan) || !rec.verify(ctx, in, plan) {
 			job.report(true, "ServiceUnverified")
@@ -214,6 +216,7 @@ func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, vie
 			job.report(true, "TopologyChanged")
 			return
 		}
+		st.DiagnosisDeadline = nil
 		st.EngineState, st.Admitted, st.Excluded = plan.State, slices.Clone(plan.Admitted), plan.Excluded.DeepCopy()
 		if r.Published(in.Target, st.Admitted) {
 			st.Pending, st.GrowthClaim, st.IncidentDeadline, st.AttemptsRemaining = nil, "", nil, 0
@@ -251,6 +254,9 @@ func (rec *Reconciler) decide(ctx context.Context, job *work, cfg *r.Config, vie
 			return
 		}
 		job.stage(cfg, view, in, plan, plan.Kind)
+		if job.dispatch != nil {
+			st.DiagnosisDeadline = nil
+		}
 	case r.Wait, r.Block:
 		if plan.Reason == "" {
 			plan.Reason = plan.Kind
@@ -367,5 +373,38 @@ func (job *work) issue() {
 	}
 	if action.Kind == r.Command {
 		job.unverified()
+	}
+}
+
+// A persisted deadline authorizes withdrawal of recorded offers only. A
+// later confirmed loss still follows the normal command and verification path.
+func (rec *Reconciler) diagnose(ctx context.Context, job *work, cfg *r.Config, view *r.Topology, reason string) {
+	st := &job.State
+	if st.Pending != nil || len(st.Admitted) == 0 {
+		job.report(true, "DiagnosisUnavailable")
+		return
+	}
+	now := time.Now()
+	if st.DiagnosisDeadline == nil {
+		deadline := metav1.NewMicroTime(now.Add(cfg.DiagnosisTimeout).Truncate(time.Microsecond))
+		st.DiagnosisDeadline = &deadline
+	}
+	until := st.DiagnosisDeadline.Sub(now)
+	if until > 0 {
+		job.delay = min(job.delay, until)
+		job.report(false, reason)
+		return
+	}
+	job.report(true, "DiagnosisTimedOut")
+	live, err := rec.config(ctx)
+	if err != nil || live != *cfg || !rec.current(ctx, &job.Replica, view) {
+		return
+	}
+	id := string(st.LeaderPodUID) + "/" + st.DiagnosisDeadline.UTC().Format(time.RFC3339Nano)
+	done, err := rec.closeOffers(ctx, job, id)
+	if err != nil {
+		job.report(true, "DiagnosisWithdrawalFailed")
+	} else if done {
+		job.delay = cfg.ObservationInterval
 	}
 }

@@ -134,6 +134,7 @@ func (rec *Reconciler) send(ctx context.Context, job *work) {
 func (job *work) unsent(reason string) {
 	if job.State.Pending.Kind != r.Publish {
 		job.State.Pending = job.dispatch.before.Pending.DeepCopy()
+		job.State.DiagnosisDeadline = job.dispatch.before.DiagnosisDeadline.DeepCopy()
 		if job.dispatch.plan.Disruptive {
 			job.restoreBudget()
 			job.State.GrowthClaim = ""

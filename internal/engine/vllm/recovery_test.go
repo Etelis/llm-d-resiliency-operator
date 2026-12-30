@@ -415,8 +415,8 @@ func TestPlanHolds(t *testing.T) {
 			}
 		}},
 		// An unreachable rank is not a lost rank.
-		"MemberUnreadable": {r.Wait, func(rep *replica) { rep.fleet.set(2, fakeRank{}) }},
-		"EngineDiagnosing": {r.Wait, func(rep *replica) {
+		"MemberUnreadable": {r.Diagnose, func(rep *replica) { rep.fleet.set(2, fakeRank{}) }},
+		"EngineDiagnosing": {r.Diagnose, func(rep *replica) {
 			rep.lose(2)
 			rep.fleet.set(1, fakeRank{status: "diagnosing"})
 		}},

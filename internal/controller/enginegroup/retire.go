@@ -102,7 +102,7 @@ func (rec *Reconciler) retire(ctx context.Context, job *work, inv *r.Inventory) 
 	// Complete a partial withdrawal even when a different participant is missing.
 	// Even a paused manager may finish withdrawing an existing offer.
 	// An observe-only Role cannot patch Pods and retains the finalizer.
-	done, err := rec.closeRetiring(ctx, job)
+	done, err := rec.closeOffers(ctx, job, st.Retirement.ID)
 	waiting, count, readErr := rec.participants(ctx, st)
 	if readErr != nil {
 		return readErr
@@ -129,10 +129,10 @@ func (rec *Reconciler) retire(ctx context.Context, job *work, inv *r.Inventory) 
 	return nil
 }
 
-func (rec *Reconciler) closeRetiring(ctx context.Context, job *work) (bool, error) {
+func (rec *Reconciler) closeOffers(ctx context.Context, job *work, id string) (bool, error) {
 	replica := job.Replica
 	st := &replica.State
-	st.Pending = &api.Action{Kind: r.Withdraw, ID: st.Retirement.ID, Issued: true}
+	st.Pending = &api.Action{Kind: r.Withdraw, ID: id, Issued: true}
 	if len(st.Admitted) == 0 && st.Excluded == nil {
 		return true, nil
 	}

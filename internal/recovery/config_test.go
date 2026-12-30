@@ -20,12 +20,13 @@ func TestNamespaceSettings(t *testing.T) {
 		Data:       map[string]string{"confirmWindow": "2s", "maxConcurrentGrowthPerSet": "1"},
 	}
 	cfg, err := recovery.Parse(cm)
-	if err != nil || cfg.ConfirmWindow != 2*time.Second || cfg.MaxConcurrentGrowthPerSet != 1 {
+	if err != nil || cfg.DiagnosisTimeout != 75*time.Second || cfg.ConfirmWindow != 2*time.Second ||
+		cfg.MaxConcurrentGrowthPerSet != 1 {
 		t.Fatalf("namespace settings: %+v %v", cfg, err)
 	}
 	for key, value := range map[string]string{
 		"confirmWindow": "-1s", "maxConcurrentGrowthPerSet": "0", "actionTimeout": "broken", "growthTimeout": "1ms",
-		"unknownKey": "true", "observationInterval": "10ms", "progressInterval": "3h",
+		"diagnosisTimeout": "0s", "unknownKey": "true", "observationInterval": "10ms", "progressInterval": "3h",
 	} {
 		invalid := cm.DeepCopy()
 		invalid.Data[key] = value

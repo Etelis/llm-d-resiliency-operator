@@ -254,6 +254,14 @@ whose outcome is unknown. An incident has eight attempts and a deadline of `grow
 expires after `actionTimeout`. Verified service with published ports ends the incident. A fresh manager must
 confirm an uncommitted terminal loss again.
 
+For an admitted vLLM replica with no pending action, an unreadable rank or an engine stuck
+in diagnosis starts `diagnosisTimeout` (default 75s). The per-replica `diagnosisDeadline`
+survives elections. Update the CRD before installing this manager so the API persists the deadline.
+On expiry, IRO sets `Blocked=True` with `DiagnosisTimedOut`, attempts to withdraw the recorded
+ports and emits a `ReconstructionRequired` warning. Check for `DiagnosisWithdrawalFailed` and
+isolate the old processes before rebuilding a persistently stalled replica. IRO keeps observing.
+Verified service clears the timer. Silence alone never authorizes eviction or shrink.
+
 The `maxConcurrentGrowthPerSet` setting bounds planned interruptions across LWS resources with the same
 set UID. A candidate writes `growthClaim: Pending` and then reads a consistent, uncached list of
 EngineGroups in the namespace. All claims count, including those on retiring replicas. It records
