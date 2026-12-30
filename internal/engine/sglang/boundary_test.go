@@ -92,7 +92,11 @@ func pass(t *testing.T, plugin r.Plugin, target *r.Target, st *api.ReplicaStatus
 			ID: "id", Kind: r.Command, Issued: true, Payload: plan.Payload, Removing: plan.Removing,
 			StartedAt: metav1.NewMicroTime(now), Deadline: metav1.NewMicroTime(now.Add(time.Minute)),
 		}
-		if err := plugin.Dispatch(t.Context(), read()); err != nil {
+		executor, ok := plugin.(r.ActionExecutor)
+		if !ok {
+			t.Fatal("command proposed without an executor")
+		}
+		if err := executor.Dispatch(t.Context(), read()); err != nil {
 			t.Fatal(err)
 		}
 	}

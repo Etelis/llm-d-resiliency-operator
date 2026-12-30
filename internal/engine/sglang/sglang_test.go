@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
@@ -526,15 +525,11 @@ func TestVerifyPinsEveryRank(t *testing.T) {
 	}
 }
 
-func TestDispatchNeverSends(t *testing.T) {
+func TestNativeRecoveryHasNoExecutor(t *testing.T) {
 	t.Parallel()
 	rep := admitted(t, 2)
-	rep.state.Pending = &api.Action{
-		ID: "action", Kind: r.Command, Issued: true, Payload: `{"new_ep_size":4}`, Removing: 1,
-		Deadline: metav1.NewMicroTime(time.Now().Add(time.Minute)),
-	}
-	if err := rep.driver.Dispatch(t.Context(), rep.input(true)); err == nil || len(rep.cohort.writes) != 0 {
-		t.Fatalf("error %v, sent %v", err, rep.cohort.writes)
+	if _, ok := rep.driver.(r.ActionExecutor); ok {
+		t.Fatal("native recovery advertised a command executor")
 	}
 }
 

@@ -67,7 +67,7 @@ func (rec *Reconciler) refresh(ctx context.Context, job *work) *r.Input {
 		Target: target, Snapshot: obs.Snapshot, State: run.before.DeepCopy(),
 		Confirmed: obs.Started.Sub(obs.Since) >= run.cfg.ConfirmWindow,
 	}
-	plan := rec.Engines[target.Engine].Plan(in)
+	plan := enginePlan(rec.Engines[target.Engine], in)
 	if !reflect.DeepEqual(&plan, run.plan) {
 		return nil
 	}
@@ -118,7 +118,12 @@ func (rec *Reconciler) send(ctx context.Context, job *work) {
 			job.report(true, "ReplacementUnconfirmed")
 		}
 	case r.Command:
-		if err := rec.Engines[in.Target.Engine].Dispatch(bounded, *in); err != nil {
+		executor, ok := rec.Engines[in.Target.Engine].(r.ActionExecutor)
+		if !ok {
+			job.unsent("CommandUnsupported")
+			return
+		}
+		if err := executor.Dispatch(bounded, *in); err != nil {
 			job.report(true, "CommandUnconfirmed")
 		}
 	}

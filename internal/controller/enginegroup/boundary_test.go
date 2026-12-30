@@ -46,6 +46,22 @@ func (driver *nativeEvidence) Verify(context.Context, r.Input, []api.Member) err
 	return nil
 }
 
+func TestCommandRequiresExecutor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newReplicas(t, "", 1)
+		// Expose the same planner without the optional command capability.
+		test.rec.Engines["test"] = struct{ r.Plugin }{test}
+		test.tick(t)
+		time.Sleep(2 * time.Second)
+		st := test.tick(t).Replicas[0]
+		blocked := meta.FindStatusCondition(st.Conditions, "Blocked")
+		if blocked == nil || blocked.Status != "True" || blocked.Reason != "CommandUnsupported" ||
+			st.Pending != nil || st.IncidentDeadline != nil || st.GrowthClaim != "" || test.calls[0].Load() != 0 {
+			t.Fatalf("unsupported command changed recovery state: %+v", st)
+		}
+	})
+}
+
 func TestRemovalCompletionAfterDeparture(t *testing.T) {
 	for _, scenario := range []string{"gone", "closed-successor", "active-successor", "unconfirmed"} {
 		t.Run(scenario, func(t *testing.T) {

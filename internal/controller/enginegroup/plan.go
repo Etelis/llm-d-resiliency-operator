@@ -90,7 +90,7 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 		Target: target, Snapshot: obs.Snapshot, State: st.DeepCopy(),
 		Confirmed: obs.Started.Sub(obs.Since) >= cfg.ConfirmWindow,
 	}
-	plan := plugin.Plan(in)
+	plan := enginePlan(plugin, in)
 	job.unsettled = !view.Stable || view.Policy.Unsettled || inv.Policy.Unsettled
 	// A standalone rollout can require the new revision to serve before
 	// the next replica starts. Discovery separately verifies that revision.
@@ -120,6 +120,16 @@ func (rec *Reconciler) observeUnsettled(ctx context.Context, job *work, view *r.
 		job.serving, job.verified = true, job.sample.Started
 	}
 	job.report(true, "WaitingForWorkload")
+}
+
+func enginePlan(plugin r.Plugin, in r.Input) r.Decision {
+	plan := plugin.Plan(in)
+	if plan.Kind == r.Command {
+		if _, ok := plugin.(r.ActionExecutor); !ok {
+			return r.Decision{Kind: r.Block, Reason: "CommandUnsupported"}
+		}
+	}
+	return plan
 }
 
 func compatible(st *api.ReplicaStatus, target *r.Target) bool {

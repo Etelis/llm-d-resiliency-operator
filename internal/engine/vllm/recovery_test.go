@@ -172,7 +172,7 @@ func runtimeFor(t *testing.T, opts *vllm.Options, enabled bool, server roundTrip
 type replica struct {
 	t      *testing.T
 	fleet  *fleet
-	driver r.Plugin
+	driver *vllm.Runtime
 	target *r.Target
 	state  *api.ReplicaStatus
 	count  int

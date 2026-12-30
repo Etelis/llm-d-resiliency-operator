@@ -244,10 +244,6 @@ func (driver *Runtime) Plan(in r.Input) r.Decision {
 	return plan(&in, int32(driver.options.APIPort)) //nolint:gosec // NewRuntime bounds the port.
 }
 
-// Dispatch always refuses. SGLang accepts no request that recovers a rank, and
-// its resize request is rejected while a rank is inactive.
-func (*Runtime) Dispatch(context.Context, r.Input) error { return errUnsupported }
-
 // Verify pins one completion to every data parallel rank. A reply names its
 // rank, and SGLang refuses a pin to an inactive rank.
 func (driver *Runtime) Verify(ctx context.Context, in r.Input, desired []api.Member) error {

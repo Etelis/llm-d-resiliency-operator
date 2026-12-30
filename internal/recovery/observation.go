@@ -147,12 +147,29 @@ type Decision struct {
 	Excluded   *api.Member
 }
 
-// Plugin keeps engine-specific state in versioned JSON. Plan must be pure.
-type Plugin interface {
+type Observer interface {
 	Observe(context.Context, *Target) *Snapshot
+}
+
+// Planner must be pure so a fresh observation can revalidate a saved decision.
+type Planner interface {
 	Plan(Input) Decision
-	Dispatch(context.Context, Input) error
+}
+
+type Verifier interface {
 	Verify(context.Context, Input, []api.Member) error
+}
+
+// ActionExecutor is optional. Only plugins that issue native commands implement it.
+type ActionExecutor interface {
+	Dispatch(context.Context, Input) error
+}
+
+// Plugin keeps engine-specific state in versioned JSON.
+type Plugin interface {
+	Observer
+	Planner
+	Verifier
 }
 
 // SameMember compares a live identity with the checkpoint, ignoring its routing assignment.

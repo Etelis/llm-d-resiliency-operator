@@ -206,7 +206,7 @@ func (rec *Reconciler) peerReady(ctx context.Context, run *attempt) bool {
 		return false
 	}
 	in := r.Input{Target: &view.Target, State: peer.State.DeepCopy(), Snapshot: snap}
-	plan := plugin.Plan(in)
+	plan := enginePlan(plugin, in)
 	if plan.Kind == r.Command && plan.Disruptive && safeAction(&in, &plan) {
 		plan = r.Decision{Kind: r.Ready, Admitted: peer.State.Admitted, Excluded: peer.State.Excluded}
 	}
