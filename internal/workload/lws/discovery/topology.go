@@ -12,7 +12,6 @@ import (
 	"strconv"
 
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -34,9 +33,7 @@ const (
 	IndexLabel    = Prefix + "worker-index"
 	RevisionLabel = Prefix + "template-revision-hash"
 	Ports         = "llm-d.ai/active-ports"
-	GateID        = "iro.llm-d.ai/route-id"
 	GroupLabel    = Prefix + "group-index"
-	RuntimeLabel  = "iro.llm-d.ai/runtime"
 	ModeKey       = "iro.llm-d.ai/mode"
 	ModelKey      = "iro.llm-d.ai/model"
 	RoleKey       = "iro.llm-d.ai/role"
@@ -157,67 +154,57 @@ func leaderOwner(ctx context.Context, reader client.Reader, pod *corev1.Pod,
 	return sts, nil
 }
 
-func endpoint(pod *corev1.Pod, index int32, container string) (r.Endpoint, error) {
-	ip, err := netip.ParseAddr(pod.Status.PodIP)
-	if err != nil || !ip.IsGlobalUnicast() || pod.Spec.HostNetwork || pod.Status.Phase != corev1.PodRunning ||
-		pod.DeletionTimestamp != nil {
+// inspectPod reports the process behind one slot. An endpoint without an IP
+// cannot serve, and one without a container ID proves nothing about its engine.
+func inspectPod(pod *corev1.Pod, slot int32, container string, old *api.Member) (r.Endpoint, error) {
+	ports, set := pod.Annotations[Ports]
+	ep := r.Endpoint{
+		Member: api.Member{Slot: slot, Pod: Ref(pod)}, ResourceVersion: pod.ResourceVersion, Ports: ports, PortsSet: set,
+	}
+	if pod.Spec.HostNetwork {
 		return r.Endpoint{}, ErrChanging
 	}
-	for i := range pod.Status.ContainerStatuses {
-		status := &pod.Status.ContainerStatuses[i]
-		if status.Name == container && status.ContainerID != "" && status.State.Running != nil {
-			active := pod.Annotations[Ports]
-			return r.Endpoint{
-				Member: api.Member{
-					Slot: index, Pod: Ref(pod), ContainerID: status.ContainerID,
-					Address: pod.Status.PodIP, RestartCount: status.RestartCount,
-				},
-				IP: pod.Status.PodIP, Ports: active, ResourceVersion: pod.ResourceVersion,
-				Stamp: pod.Annotations[GateID],
-			}, nil
-		}
+	i := slices.IndexFunc(pod.Status.ContainerStatuses, func(c corev1.ContainerStatus) bool { return c.Name == container })
+	if i < 0 {
+		return ep, nil
 	}
-	return r.Endpoint{}, ErrChanging
+	status := &pod.Status.ContainerStatuses[i]
+	// A running successor must be visible to withdraw an inherited offer.
+	// Its predecessor's LastTerminationState is not a fault of the new process.
+	if status.State.Running == nil && old != nil && old.Pod == ep.Member.Pod && exited(status, old.ContainerID) {
+		ep.Member = *old
+		ep.Member.Port = 0
+		ep.Terminal = true
+		return ep, nil
+	}
+	if status.ContainerID == "" || status.State.Running == nil {
+		return ep, nil
+	}
+	ep.Member.ContainerID, ep.Member.RestartCount = status.ContainerID, status.RestartCount
+	if !routable(pod.Status.PodIP) {
+		return ep, nil
+	}
+	ep.Member.Address = pod.Status.PodIP
+	if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
+		ep.IP = pod.Status.PodIP
+	}
+	return ep, nil
 }
 
-// A missing engine address alone cannot disprove an admitted identity.
-// Keep the Pod and its actual route metadata for the withdrawal checks.
-func offline(group *r.Replica, pod *corev1.Pod, slot int32, container string) (r.Endpoint, error) {
-	status := &group.State
-	old := recorded(status, slot)
-	if old == nil || pod.Name != old.Pod.Name || pod.Spec.HostNetwork {
-		return r.Endpoint{}, ErrChanging
-	}
-	ep := r.Endpoint{
-		Member: api.Member{Slot: slot, Pod: Ref(pod)}, ResourceVersion: pod.ResourceVersion,
-		Stamp: pod.Annotations[GateID], Ports: pod.Annotations[Ports],
-	}
-	if pod.UID != old.Pod.UID && ep.Ports == "" && ep.Stamp == "" {
-		// Only a new, unassigned Pod is guaranteed to have no running gate.
-		ep.Absent = pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending &&
-			pod.Status.PodIP == "" && len(pod.Status.ContainerStatuses) == 0
-		return ep, nil
-	}
-	if status.RouteID == "" && status.Pending != nil || pod.UID != old.Pod.UID {
-		return r.Endpoint{}, ErrChanging
-	}
-	if old == status.Excluded {
-		if status.Pending != nil && status.Pending.Kind == r.Replace && pod.DeletionTimestamp != nil &&
-			ep.Ports == "" && gate.ClosedFor(ep.Stamp, group.UID, pod.UID) {
-			return ep, nil
-		}
-		return r.Endpoint{}, ErrChanging
-	}
-	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-		return ep, nil
-	}
-	for i := range pod.Status.ContainerStatuses {
-		c := &pod.Status.ContainerStatuses[i]
-		if c.Name == container && (c.State.Terminated != nil || c.State.Waiting != nil && c.RestartCount > old.RestartCount) {
-			return ep, nil
-		}
-	}
-	return r.Endpoint{}, ErrChanging
+func routable(address string) bool {
+	ip, err := netip.ParseAddr(address)
+	return err == nil && ip.IsGlobalUnicast()
+}
+
+// exited requires the kubelet's record of this exact container. A restart
+// count, a Pod phase or a deletion timestamp alone is insufficient.
+func exited(status *corev1.ContainerStatus, id string) bool {
+	return slices.ContainsFunc([]*corev1.ContainerStateTerminated{
+		status.State.Terminated, status.LastTerminationState.Terminated,
+	}, func(exit *corev1.ContainerStateTerminated) bool {
+		return id != "" && exit != nil && exit.ContainerID == id && !exit.FinishedAt.IsZero() &&
+			exit.Reason != "ContainerStatusUnknown"
+	})
 }
 
 func recorded(status *api.ReplicaStatus, slot int32) *api.Member {
@@ -381,7 +368,7 @@ func closedTemplate(set *unstructured.Unstructured) bool {
 		}
 		annotations, _, err := unstructured.NestedStringMap(tmpl, "metadata", "annotations")
 		ports, has := annotations[Ports]
-		if err != nil || !has || ports != "" || annotations[GateID] != "" {
+		if err != nil || !has || ports != "" {
 			return false
 		}
 	}
@@ -420,8 +407,11 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 		return nil, ErrChanging
 	}
 	topology := &r.Topology{
-		Policy: scope.policy, Owner: scope.owner, Mode: scope.mode, Isolated: restart == "None", Gated: closedTemplate(set),
-		Target: r.Target{Endpoints: make([]r.Endpoint, spec.Size), Model: scope.model, Recover: scope.mode == api.Recover},
+		Policy: scope.policy, Owner: scope.owner, Mode: scope.mode, Isolated: restart == "None",
+		Target: r.Target{
+			Engine: set.GetAnnotations()[r.EngineAnnotation], Endpoints: make([]r.Endpoint, spec.Size), Model: scope.model,
+			Recover: scope.mode == api.Recover && restart == "None" && group.Spec.Role == "decode" && closedTemplate(set),
+		},
 	}
 	if a := group.State.Pending; a != nil && a.Issued {
 		topology.Target.LookupID = a.ID
@@ -448,17 +438,15 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 			return nil, err
 		}
 		slot := int32(index)
-		ep, err := endpoint(pod, slot, src.Container)
+		old := recorded(&group.State, slot)
+		ep, err := inspectPod(pod, slot, src.Container, old)
 		if err != nil {
-			ep, err = offline(group, pod, slot, src.Container)
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
-		_, has := pod.Annotations[Ports]
-		topology.Gated = topology.Gated && has && pod.Labels[RuntimeLabel] == "gated"
-		if len(group.State.Admitted) == 0 && group.State.Pending == nil && (ep.Ports != "" || ep.Stamp != "") {
-			topology.Gated = false
+		// Without the annotation the picker serves every pool port. An open
+		// port on a Pod that was never admitted belongs to another writer.
+		if !ep.PortsSet || ep.Ports != "" && (old == nil || old.Pod != ep.Member.Pod) {
+			topology.Target.Recover = false
 		}
 		topology.Target.Endpoints[index] = ep
 	}
@@ -479,17 +467,8 @@ func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, 
 		if !apierrors.IsNotFound(err) {
 			return nil, err
 		}
-		ep.Member.Slot = missing.Slot
+		ep.Member.Slot = i
 		ep.Absent = true
-	}
-	managed := topology.Gated && topology.Isolated && group.Spec.Role == "decode"
-	topology.Target.Recover = topology.Target.Recover && managed
-	if managed && scope.mode == api.Observe {
-		for _, member := range group.State.Admitted {
-			if member.Slot >= 0 && member.Slot < spec.Size && matches(&member, &topology.Target.Endpoints[member.Slot]) {
-				topology.Target.Endpoints[member.Slot].ReadInstance = member.Instance
-			}
-		}
 	}
 	return topology, nil
 }

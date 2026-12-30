@@ -18,23 +18,24 @@ import (
 const batchSize = 8
 
 type check struct {
-	due    time.Time
-	active bool
-	growth bool
-	sample observation
-	proof  *routeProof
+	due      time.Time
+	active   bool
+	growth   bool
+	sample   observation
+	verified time.Time
 }
 
 type schedule struct {
-	uid     types.UID
-	version string
-	cfg     r.Config
-	enabled bool
-	mode    string
-	desired int64
-	wakeup  time.Time
-	urgent  bool
-	checks  map[types.UID]*check
+	uid       types.UID
+	version   string
+	cfg       r.Config
+	enabled   bool
+	mode      string
+	desired   int64
+	unsettled bool
+	wakeup    time.Time
+	urgent    bool
+	checks    map[types.UID]*check
 }
 
 // A watch and a timer enqueue the same key. Wake early for a watch and
@@ -46,9 +47,10 @@ func (q *schedule) selectJobs(group *api.EngineGroup, inv *r.Inventory, jobs []w
 	if inv != nil {
 		mode, desired = inv.Mode, inv.Desired
 	}
-	if q.uid != group.UID || q.version != group.ResourceVersion || q.cfg != cfg ||
+	unsettled := inv != nil && inv.Policy.Unsettled
+	if q.unsettled != unsettled || q.uid != group.UID || q.version != group.ResourceVersion || q.cfg != cfg ||
 		q.enabled != enabled || q.mode != mode || q.desired != desired {
-		*q = schedule{uid: group.UID, cfg: cfg, enabled: enabled, mode: mode, desired: desired}
+		*q = schedule{uid: group.UID, cfg: cfg, enabled: enabled, mode: mode, desired: desired, unsettled: unsettled}
 	}
 	now := time.Now()
 	wake := start.Before(q.wakeup)
@@ -64,7 +66,7 @@ func (q *schedule) selectJobs(group *api.EngineGroup, inv *r.Inventory, jobs []w
 		if wake && next.due.After(now) {
 			next.due = now
 		}
-		job.proof = next.proof
+		job.verified, job.ttl = next.verified, cfg.HealthTTL
 		checks[uid] = next
 		if !next.due.After(now) {
 			due = append(due, job)
@@ -84,12 +86,12 @@ func (q *schedule) selectJobs(group *api.EngineGroup, inv *r.Inventory, jobs []w
 	return batch
 }
 
-// A reservation and a first close each need a peer observed in this
+// A reservation and a planned action each need a peer observed in this
 // turn. Pull one check forward without accelerating the whole group.
 func (q *schedule) withPeer(batch []*work, jobs []work) []*work {
 	var growing *work
 	for _, job := range batch {
-		if job.active && job.State.RouteID != "" &&
+		if job.active && len(job.State.Admitted) > 0 &&
 			(job.State.GrowthClaim != "" || q.checks[job.State.LeaderPodUID].growth) {
 			growing = job
 			break
@@ -101,7 +103,7 @@ func (q *schedule) withPeer(batch []*work, jobs []work) []*work {
 	var peer *work
 	for i := range jobs {
 		job := &jobs[i]
-		if !job.active || job == growing || job.State.GrowthClaim != "" || !r.ServingRoute(&job.State) {
+		if !job.active || job == growing || job.State.GrowthClaim != "" || job.State.Pending != nil || len(job.State.Admitted) == 0 {
 			continue
 		}
 		if slices.Contains(batch, job) {
@@ -117,10 +119,10 @@ func (q *schedule) withPeer(batch []*work, jobs []work) []*work {
 	return batch
 }
 
-// Give late confirmations and withdrawals a turn without slow siblings.
+// Give late confirmations and retirements a turn without slow siblings.
 // Alternate with a shared batch so a backlog cannot starve ordinary checks.
 func (q *schedule) reserve(due []*work, now time.Time) []*work {
-	withdraw := func(job *work) bool { return job.State.Pending != nil && job.State.Pending.Kind == r.Withdraw }
+	withdraw := func(job *work) bool { return job.State.Retirement != nil }
 	confirm := func(job *work) bool {
 		sample := &q.checks[job.State.LeaderPodUID].sample
 		return sample.Snapshot != nil && sample.Started.Before(sample.first.Add(q.cfg.ConfirmWindow))
@@ -175,13 +177,13 @@ func (q *schedule) update(ctx context.Context, group *api.EngineGroup, jobs []wo
 		next := q.checks[uid]
 		if !job.finished.IsZero() {
 			next.due = job.finished.Add(job.delay)
-			next.growth = job.request != nil
-			next.proof = nil
+			next.growth = job.request
+			next.verified = time.Time{}
 			if job.serving {
-				next.proof = job.proof
+				next.verified = job.verified
 			}
 			next.sample = observation{}
-			if job.active && job.sample.terminal() {
+			if job.active && job.confirming() {
 				next.sample = job.sample
 			}
 		}

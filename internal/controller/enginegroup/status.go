@@ -23,7 +23,7 @@ func (job *work) summarize(snap *r.Snapshot, managed bool) {
 	status := &job.State
 	status.Faulted, status.Unknown = nil, nil
 	full := len(snap.Samples) == int(status.Size)
-	verified := managed && len(status.Admitted) > 0 && r.ServingRoute(status)
+	verified := managed && job.serving
 	for i := range snap.Samples {
 		sample := &snap.Samples[i]
 		switch sample.State {
@@ -33,19 +33,8 @@ func (job *work) summarize(snap *r.Snapshot, managed bool) {
 		default:
 			status.Unknown = append(status.Unknown, sample.Member.Slot)
 		}
-		if sample.State != r.Serving || sample.CommandState == r.Failed || sample.CommandState == r.Running {
+		if sample.State != r.Serving {
 			full = false
-		}
-	}
-	for _, member := range status.Admitted {
-		if member.Slot < 0 || int(member.Slot) >= len(snap.Samples) {
-			verified = false
-			continue
-		}
-		current := &snap.Samples[member.Slot]
-		if current.State != r.Serving || current.Member != member || !current.LayoutVerified ||
-			current.CommandState == r.Failed || current.CommandState == r.Running {
-			verified = false
 		}
 	}
 	health := "Unavailable"
@@ -53,7 +42,7 @@ func (job *work) summarize(snap *r.Snapshot, managed bool) {
 	switch {
 	case full && (!managed || verified) && status.Excluded == nil:
 		health = "Healthy"
-		if managed && !job.sample.Unstable {
+		if managed {
 			capacity = metav1.ConditionTrue
 		}
 	case verified && status.Excluded != nil:
@@ -83,7 +72,8 @@ func condition(group *r.Replica, kind string, state metav1.ConditionStatus, reas
 
 func (job *work) clearObservation(reason string) {
 	job.serving = false
-	job.State.RouteProof = nil
+	job.State.VerifiedAt = nil
+	job.verified = time.Time{}
 	job.State.Faulted = nil
 	job.State.Unknown = nil
 	condition(&job.Replica, "Available", metav1.ConditionUnknown, reason)
@@ -177,7 +167,7 @@ func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *
 	}
 	for i := range jobs {
 		st := &jobs[i].State
-		jobs[i].publishProof(time.Now())
+		jobs[i].publishHealth(time.Now())
 		if old := previous[st.LeaderPodUID]; old != nil {
 			for j := range st.Conditions {
 				c := &st.Conditions[j]
@@ -229,7 +219,7 @@ func (rec *Reconciler) record(group *api.EngineGroup, before, status *api.Replic
 		rec.Recorder.Eventf(group, nil, corev1.EventTypeWarning, "FaultObserved", "Reconcile",
 			"Affected members of %s: %v", status.LeaderPodName, status.Faulted)
 	}
-	if status.RouteID != "" && status.RouteID != before.RouteID {
+	if status.VerifiedAt != nil && before.VerifiedAt == nil {
 		rec.Recorder.Eventf(group, nil, corev1.EventTypeNormal, "ServiceVerified", "Resume",
 			"%s serving on %d members", status.LeaderPodName, len(status.Admitted))
 	}

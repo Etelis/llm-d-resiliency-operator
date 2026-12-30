@@ -14,8 +14,7 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-// Recheck every peer before authorizing a drain. Only terminal evidence
-// carries over between passes, and a new manager confirms it from scratch.
+// Each manager starts a new confirmation window for terminal and restart evidence.
 type observation struct {
 	r.Observation
 	uid     types.UID
@@ -24,21 +23,30 @@ type observation struct {
 	expires time.Time
 }
 
-func (obs *observation) terminal() bool {
-	return obs.Snapshot != nil && slices.ContainsFunc(obs.Snapshot.Samples, func(s r.Sample) bool {
-		return s.State == r.Terminal
-	})
+func restarted(old, current *api.Member) bool {
+	return old.Slot > 0 && old.Slot == current.Slot && old.Pod.UID != "" && old.Pod == current.Pod &&
+		old.ContainerID != "" && current.ContainerID != "" && old.ContainerID != current.ContainerID &&
+		current.RestartCount > old.RestartCount
 }
 
-func (rec *Reconciler) observe(ctx context.Context, job *work, view *r.Topology) r.Observation {
-	return rec.read(ctx, &job.sample, job.UID, &view.Target, job.delay)
+func (job *work) confirming() bool {
+	snap := job.sample.Snapshot
+	if snap == nil {
+		return false
+	}
+	if slices.ContainsFunc(snap.Samples, func(s r.Sample) bool { return s.State == r.Terminal }) {
+		return true
+	}
+	return slices.ContainsFunc(job.State.Admitted, func(m api.Member) bool {
+		return m.Slot > 0 && int(m.Slot) < len(snap.Samples) && restarted(&m, &snap.Samples[m.Slot].Member)
+	})
 }
 
 func (rec *Reconciler) read(ctx context.Context, prior *observation, uid types.UID,
 	target *r.Target, delay time.Duration,
 ) r.Observation {
 	start := time.Now()
-	snapshot := rec.Engine.Observe(ctx, target)
+	snapshot := rec.Engines[target.Engine].Observe(ctx, target)
 	reply := time.Now()
 	if snapshot == nil || ctx.Err() != nil {
 		*prior = observation{}
@@ -64,7 +72,7 @@ func (job *work) fail(group *api.EngineGroup, reason string) {
 			break
 		}
 	}
-	job.State, job.request, job.dispatch = st, nil, nil
+	job.State, job.request, job.dispatch = st, false, nil
 	job.delay = time.Second
 	job.sample = observation{}
 	job.clearObservation(reason)
@@ -79,7 +87,7 @@ func sameLosses(before, after []r.Sample) bool {
 	}
 	for i := range before {
 		a, b := &before[i], &after[i]
-		if a.Member != b.Member || a.LayoutVerified != b.LayoutVerified || (a.State == r.Unknown) != (b.State == r.Unknown) {
+		if a.Member != b.Member || (a.State == r.Unknown) != (b.State == r.Unknown) {
 			return false
 		}
 		if a.State != r.Terminal && b.State != r.Terminal {

@@ -38,23 +38,13 @@ type Operations interface {
 	Withdraw(context.Context, *r.Replica) (bool, error)
 }
 
-type Traffic interface {
-	Published(*r.Replica, *r.Target) bool
-	DrainStarted(*r.Replica, *r.Target) bool
-	Closed(context.Context, *r.Replica, *r.Target, string, func() error) error
-	Candidate(context.Context, *r.Replica, *r.Target, string) error
-	Opened(context.Context, *r.Replica, *r.Target, string) error
-	Routed(context.Context, *r.Replica, *r.Target, string) error
-}
-
 type Reconciler struct {
 	Client    client.Client
 	Reader    client.Reader
 	Namespace string
 	Source    Source
-	Engine    r.Driver
+	Engines   map[string]r.Plugin
 	Ops       Operations
-	Traffic   Traffic
 	Recorder  events.EventRecorder
 	Enabled   bool
 	Timeout   time.Duration
@@ -69,8 +59,8 @@ func (rec *Reconciler) config(ctx context.Context) (r.Config, error) {
 		return r.Config{}, err
 	}
 	cfg, err := r.Parse(cm)
-	if err == nil && rec.Enabled && cfg.RouteProofTTL < 2*(rec.timeout()+cfg.ObservationInterval) {
-		return r.Config{}, errors.New("routeProofTTL too short for observation and probe deadlines")
+	if err == nil && rec.Enabled && cfg.HealthTTL < 2*(rec.timeout()+cfg.ObservationInterval) {
+		return r.Config{}, errors.New("healthTTL too short for observation and probe deadlines")
 	}
 	return cfg, err
 }
@@ -89,15 +79,16 @@ func retryRead(err error) bool {
 type work struct {
 	r.Replica
 	active    bool
+	unsettled bool
 	serving   bool
-	proof     *routeProof
-	pinFailed bool
+	verified  time.Time
+	ttl       time.Duration
 	remove    bool
 	delay     time.Duration
 	finished  time.Time
 	sample    observation
 	id        string
-	request   *r.Transition
+	request   bool
 	dispatch  *attempt
 }
 
@@ -160,7 +151,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	var sends []*work
 	for _, job := range batch {
 		if job.dispatch != nil {
-			job.apply(job.dispatch.plan)
+			job.issue()
 			sends = append(sends, job)
 		}
 	}
@@ -174,8 +165,6 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 		return ctrl.Result{}, client.IgnoreNotFound(rec.Client.Update(ctx, group))
 	}
 	if len(sends) > 0 {
-		// Authorize a first close and send it in the same pass. Later retries
-		// must still find a serving peer while all gates remain published.
 		workqueue.ParallelizeUntil(ctx, batchSize, len(sends), func(i int) {
 			rec.send(ctx, sends[i])
 		})
@@ -206,108 +195,5 @@ func (rec *Reconciler) timeout() time.Duration {
 	if rec.Timeout > 0 {
 		return rec.Timeout
 	}
-	return backstop
-}
-
-func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *r.Inventory) error {
-	st := &job.State
-	if !job.active {
-		return rec.retire(ctx, job, cfg, inv)
-	}
-	if st.Pending != nil && st.Pending.Kind == r.Withdraw {
-		return rec.withdraw(ctx, job, cfg)
-	}
-	if cfg == nil {
-		job.hold("InvalidConfiguration")
-		return nil
-	}
-	view, err := rec.Source.Inspect(ctx, &job.Replica)
-	if err != nil {
-		if retryRead(err) {
-			return err
-		}
-		job.hold("TopologyUnavailable")
-		return nil
-	}
-	job.delay = cfg.ObservationInterval
-	if st.Pending != nil || len(st.Faulted) > 0 || st.GrowthClaim != "" {
-		job.delay = cfg.ProgressInterval
-	}
-	obs := rec.observe(ctx, job, view)
-	if obs.Snapshot == nil {
-		job.hold("AwaitingObservation")
-		return nil
-	}
-	if !boundedSnapshot(obs.Snapshot, st.Size) {
-		job.hold("CheckpointIdentityTooLarge")
-		return nil
-	}
-	enabled := rec.Enabled && view.Mode == api.Recover
-	obs.Unstable = !view.Stable
-	obs.Published = enabled && st.RouteID != "" && rec.Traffic.Published(&job.Replica, &view.Target)
-	job.sample.Observation = obs
-	defer rec.checkRoute(ctx, job, cfg, view)
-	if !enabled {
-		if st.Pending != nil || st.GrowthClaim != "" {
-			job.hold("RecoveryPaused")
-			return nil
-		}
-		job.summarize(obs.Snapshot, false)
-		reason := "ObserveOnly"
-		if view.Mode == api.Recover {
-			reason = "RecoveryDisabled"
-		}
-		job.report(false, reason)
-		return nil
-	}
-	if !eligible(&job.Replica, view, obs.Snapshot) {
-		job.hold("RecoveryUnsupported")
-		return nil
-	}
-	plan, err := r.Plan(st, obs, cfg, time.Now(), job.id)
-	if err != nil {
-		return err
-	}
-	if plan.Reason == "ConfirmingTerminalMember" && job.sample.first.After(obs.Started) {
-		plan.RequeueAfter = min(cfg.ProgressInterval, cfg.ConfirmWindow)
-		if action := st.Pending; action != nil && action.Deadline.After(time.Now()) {
-			plan.RequeueAfter = min(plan.RequeueAfter, time.Until(action.Deadline.Time))
-		}
-	}
-	if !plan.NeedsAdmission && plan.Action == "" {
-		job.apply(&plan)
-		return nil
-	}
-	job.delay = plan.RequeueAfter
-	job.summarize(obs.Snapshot, true)
-	if plan.NeedsAdmission {
-		job.request = &plan
-		return nil
-	}
-	return rec.execute(ctx, job, cfg, view, &plan)
-}
-
-func eligible(group *r.Replica, view *r.Topology, snap *r.Snapshot) bool {
-	return view.Gated && view.Isolated && view.Target.Recover && view.Target.Model != "" &&
-		len(view.Target.Endpoints) == int(group.State.Size) && snap != nil &&
-		len(snap.Samples) == int(group.State.Size) && group.State.Size > 1
-}
-
-func (job *work) hold(reason string) {
-	plan := r.Suspend(&job.State, reason, job.id, time.Now())
-	job.apply(&plan)
-}
-
-func (job *work) apply(plan *r.Transition) {
-	job.State, job.delay = *plan.Next, plan.RequeueAfter
-	if plan.ClearObservation {
-		job.sample = observation{}
-		job.clearObservation(plan.Reason)
-	} else {
-		job.summarize(job.sample.Snapshot, true)
-		if !job.serving {
-			job.State.RouteProof = nil
-		}
-	}
-	job.report(plan.Blocked, plan.Reason)
+	return 10 * time.Second
 }

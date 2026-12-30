@@ -21,8 +21,7 @@ import (
 func TestNamespaceSetup(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []string{
-		"valid", "no-election", "no-namespace", "invalid", "legacy", "no-router",
-		"no-launch-key", "bootstrap",
+		"valid", "no-election", "no-namespace", "invalid", "legacy", "enabled", "invalid-container",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			t.Parallel()
@@ -41,17 +40,13 @@ func TestNamespaceSetup(t *testing.T) {
 				conf.resize = true
 			case "invalid":
 				conf.namespace = "ALL"
-			case "no-router":
+			case "enabled":
 				conf.resize = true
-				conf.launcherKey = "mounted"
-			case "no-launch-key":
-				conf.resize = true
-				conf.gateway = "http://router"
-			case "bootstrap":
-				conf.bootstrap = true
+			case "invalid-container":
+				conf.container = "!"
 			}
 			err := conf.configure(&options, tc == "legacy")
-			if tc != "valid" {
+			if tc != "valid" && tc != "enabled" {
 				if err == nil {
 					t.Fatal("invalid manager configuration accepted")
 				}
@@ -61,7 +56,7 @@ func TestNamespaceSetup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(options.Cache.DefaultNamespaces) != 1 || options.LeaderElectionNamespace != "serving" ||
-				!options.Scheme.Recognizes(api.GroupVersion.WithKind("EngineGroup")) || conf.resize || conf.bootstrap {
+				!options.Scheme.Recognizes(api.GroupVersion.WithKind("EngineGroup")) || conf.resize != (tc == "enabled") {
 				t.Fatal("unexpected namespace, scheme or defaults")
 			}
 			if _, ok := options.Cache.DefaultNamespaces["serving"]; !ok {

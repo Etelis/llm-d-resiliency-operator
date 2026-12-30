@@ -44,8 +44,14 @@ func (test *timedReplicas) reads() int32 {
 
 func (test *timedReplicas) Inspect(_ context.Context, group *r.Replica) (*r.Topology, error) {
 	members := group.State.Admitted
-	target := r.Target{Recover: true, Model: "test", Endpoints: []r.Endpoint{{Member: members[0]}, {Member: members[1]}}}
-	return &r.Topology{Stable: true, Isolated: true, Gated: true, Mode: api.Recover, Target: target}, nil
+	target := r.Target{
+		Engine: "test", Recover: true, Model: "test",
+		Endpoints: []r.Endpoint{endpoint(&members[0]), endpoint(&members[1])},
+	}
+	return &r.Topology{
+		Stable: true, Isolated: true,
+		Owner: metav1.OwnerReference{UID: group.Spec.Set.UID}, Mode: api.Recover, Target: target,
+	}, nil
 }
 
 func (test *timedReplicas) Observe(ctx context.Context, target *r.Target) *r.Snapshot {
@@ -66,10 +72,9 @@ func (test *timedReplicas) Observe(ctx context.Context, target *r.Target) *r.Sna
 		return test.pair.Observe(ctx, target)
 	}
 	snap := &r.Snapshot{Expected: 2, Samples: []r.Sample{
-		{Member: leader, State: r.Serving, LayoutVerified: true},
-		{Member: worker, State: r.Serving, LayoutVerified: true},
+		{Member: leader, State: r.Serving},
+		{Member: worker, State: r.Serving},
 	}}
-	attest(&api.ReplicaStatus{Admitted: []api.Member{leader, worker}}, snap)
 	return snap
 }
 
@@ -89,14 +94,12 @@ func timedGroup(t *testing.T, count int, latency func(int, int32) time.Duration)
 		row.Admitted[0].Pod = api.Ref{Name: row.LeaderPodName, UID: row.LeaderPodUID}
 		name := fmt.Sprintf("worker%d", i)
 		row.Admitted[1].Pod = api.Ref{Name: name, UID: types.UID(name)}
-		row.RosterDigest = r.RosterDigest(row.Admitted)
-		row.RouteID = fmt.Sprintf("route%d", i)
 		group.Status.Replicas = append(group.Status.Replicas, *row)
 	}
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
-	test.rec.Source, test.rec.Engine, test.rec.Timeout = test, test, 10*time.Second
+	test.rec.Source, test.rec.Engines["test"], test.rec.Timeout = test, test, 10*time.Second
 	return test
 }
 
@@ -126,7 +129,7 @@ func TestConfirmationFromFirstReplyToNextStart(t *testing.T) {
 			t.Fatal("counted time spent in a terminal read toward confirmation")
 		}
 		time.Sleep(time.Millisecond)
-		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Drain {
+		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Command {
 			t.Fatal("a new read outside the window did not confirm the loss")
 		}
 	})
@@ -134,7 +137,7 @@ func TestConfirmationFromFirstReplyToNextStart(t *testing.T) {
 
 func TestGrowthTimersRefreshOnePeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		test := newPair(t, r.Reserve)
+		test := newPair(t, growth)
 		test.admitPeerWorker(t, r.Serving)
 		for _, claim := range []string{api.GrowthPending, api.GrowthAdmitted} {
 			result, err := test.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: test.key})
@@ -148,7 +151,7 @@ func TestGrowthTimersRefreshOnePeer(t *testing.T) {
 			time.Sleep(result.RequeueAfter)
 		}
 		test.samples[1].Samples[0].State = r.Unknown
-		if status := test.tick(t); test.closes[0].Load() != 0 || status.AvailableReplicas != 1 {
+		if status := test.tick(t); test.calls[0].Load() != 0 || status.AvailableReplicas != 1 {
 			t.Fatal("first close used a peer from a previous pass")
 		}
 	})
@@ -165,7 +168,7 @@ func TestReplicaObservationIntervals(t *testing.T) {
 			time.Sleep(delay)
 		}
 		status := test.tick(t)
-		if test.callsByLeader[1].Load() != 1 || test.callsByLeader[0].Load() != 5 ||
+		if test.callsByLeader[1].Load() != 1 || test.callsByLeader[0].Load() != 6 ||
 			status.Replicas[0].Pending == nil || status.AvailableReplicas != 1 {
 			t.Fatalf("fast reads=%d healthy reads=%d available=%d", test.callsByLeader[0].Load(),
 				test.callsByLeader[1].Load(), status.AvailableReplicas)
@@ -192,13 +195,13 @@ func TestSlowSiblingsCannotStarveConfirmation(t *testing.T) {
 		}
 		time.Sleep(delay)
 		st := test.tick(t)
-		if len(st.Replicas) != 17 || st.Replicas[0].Pending == nil || st.Replicas[0].Pending.Kind != r.Drain {
+		if len(st.Replicas) != 17 || st.Replicas[0].Pending == nil || st.Replicas[0].Pending.Kind != r.Command {
 			t.Fatal("slow siblings prevented confirmation or lost a skipped checkpoint")
 		}
 		if elapsed := time.Since(start); elapsed > test.rec.Timeout {
-			t.Fatalf("drain waited behind a second batch of siblings: %s", elapsed)
+			t.Fatalf("command waited behind a second batch of siblings: %s", elapsed)
 		}
-		t.Logf("drain saved after %s with 16 slow siblings", time.Since(start))
+		t.Logf("command saved after %s with 16 slow siblings", time.Since(start))
 		for range 2 {
 			time.Sleep(time.Millisecond)
 			test.tick(t)
@@ -221,7 +224,7 @@ func TestWithdrawalAndRotationUnderLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		last := &group.Status.Replicas[9] // last in name order
-		last.Pending = &api.Action{Kind: r.Withdraw, ID: "close", OfferID: last.RouteID, StartedAt: metav1.NowMicro()}
+		last.Retirement = &api.Retirement{ID: "close"}
 		if err := test.store.Status().Update(t.Context(), group); err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +263,7 @@ func TestSettingsChangeRestartsConfirmation(t *testing.T) {
 			t.Fatal("settings change retained terminal evidence or deferred fresh inspection")
 		}
 		time.Sleep(500 * time.Millisecond)
-		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Drain {
+		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Command {
 			t.Fatal("new confirmation window did not take effect")
 		}
 	})

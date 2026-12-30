@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -66,23 +65,18 @@ func (eng *Engine) read(ctx context.Context, target *rank) {
 		SchemaVersion int  `json:"schema_version"`
 		Total         *int `json:"total_engines"`
 		Engines       []struct {
-			ID        *int          `json:"id"`
-			Proof     recoveryProof `json:"iro"`
-			Status    string        `json:"status"`
-			FaultInfo string        `json:"fault_info"`
-			Mask      []int         `json:"mask"`
-			FTState   string        `json:"ft_state"`
-			FTError   string        `json:"ft_error"`
-			RequestID string        `json:"last_ft_request_id"`
+			ID        *int   `json:"id"`
+			Status    string `json:"status"`
+			FaultInfo string `json:"fault_info"`
+			Mask      []int  `json:"mask"`
+			FTState   string `json:"ft_state"`
+			FTError   string `json:"ft_error"`
+			RequestID string `json:"last_ft_request_id"`
 		} `json:"engines"`
 	}
 	ctx, cancel := context.WithTimeout(ctx, eng.options.Timeout)
 	defer cancel()
-	path := "/v1/fault_tolerance/status"
-	if target.LookupID != "" {
-		path += "?request_id=" + url.QueryEscape(target.LookupID)
-	}
-	body, _, err := eng.call(ctx, http.MethodGet, target.Address, path, nil)
+	body, _, err := eng.call(ctx, http.MethodGet, target.Address, "/v1/fault_tolerance/status", nil)
 	if err == nil {
 		err = json.Unmarshal(body, &status)
 	}
@@ -99,7 +93,6 @@ func (eng *Engine) read(ctx context.Context, target *rank) {
 		return
 	}
 	e := status.Engines[0]
-	target.Proof = e.Proof
 	target.Status, target.FaultInfo, target.Mask = e.Status, e.FaultInfo, e.Mask
 	target.FTState, target.FTError, target.RequestID = e.FTState, e.FTError, e.RequestID
 	_, target.Health, err = eng.call(ctx, http.MethodGet, target.Address, "/health", nil)

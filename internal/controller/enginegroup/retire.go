@@ -52,52 +52,6 @@ func replicas(group *api.EngineGroup, inv *r.Inventory) []work {
 	return jobs
 }
 
-func (rec *Reconciler) withdraw(ctx context.Context, job *work, cfg *r.Config) error {
-	plan, err := r.Plan(&job.State, r.Observation{}, cfg, time.Now(), job.id)
-	if err != nil {
-		return err
-	}
-	if plan.Action != r.Withdraw {
-		job.apply(&plan)
-		return nil
-	}
-	// A prior offer authorizes only its exact compensating close, even after
-	// forward actions have been suspended. The observe Role cannot patch Pods.
-	done, err := rec.Ops.Withdraw(ctx, &job.Replica)
-	if errors.Is(err, r.ErrOfferChanged) {
-		job.hold("RoutingChanged")
-		return nil
-	}
-	if apierrors.IsForbidden(err) {
-		job.hold("WithdrawalRequired")
-		return nil
-	}
-	job.delay = plan.RequeueAfter
-	if err != nil || !done {
-		return err
-	}
-	if !job.active && job.State.RouteID == "" {
-		job.hold("WaitingForPodRemoval")
-		return nil
-	}
-	revoked := job.State.RouteID != ""
-	if !revoked && (cfg == nil || !rec.Enabled) {
-		job.hold("OfferWithdrawn")
-		return nil
-	}
-	if err := r.Finish(plan.Next, nil, cfg, job.id, time.Now()); err != nil {
-		return err
-	}
-	job.State = *plan.Next
-	if revoked {
-		job.report(true, "RouteRevoked")
-		return nil
-	}
-	job.delay = cfg.ProgressInterval
-	job.report(false, "OfferWithdrawn")
-	return nil
-}
-
 func (rec *Reconciler) retiring(ctx context.Context, job *work, inv *r.Inventory) (bool, error) {
 	if job.DeletionTimestamp != nil || inv != nil && inv.Desired == 0 {
 		return true, nil
@@ -111,16 +65,13 @@ func (rec *Reconciler) retiring(ctx context.Context, job *work, inv *r.Inventory
 	return leader.UID != job.State.LeaderPodUID || leader.DeletionTimestamp != nil, err
 }
 
-func (rec *Reconciler) startRetirement(ctx context.Context, job *work, cfg *r.Config, inv *r.Inventory) error {
+func (rec *Reconciler) startRetirement(ctx context.Context, job *work, inv *r.Inventory) error {
 	st := &job.State
 	retiring, err := rec.retiring(ctx, job, inv)
 	if err != nil {
 		return err
 	}
 	if !retiring {
-		if st.Pending != nil && st.Pending.Kind == r.Withdraw {
-			return rec.withdraw(ctx, job, cfg)
-		}
 		job.hold("TopologyUnavailable")
 		return nil
 	}
@@ -133,24 +84,30 @@ func (rec *Reconciler) startRetirement(ctx context.Context, job *work, cfg *r.Co
 
 // Retirement is irreversible. Keep the original command, joining identities and
 // claim alongside the authority to close the exact route, even with no settings.
-func (rec *Reconciler) retire(ctx context.Context, job *work, cfg *r.Config, inv *r.Inventory) error {
+func (rec *Reconciler) retire(ctx context.Context, job *work, inv *r.Inventory) error {
 	st := &job.State
 	if !r.Checkpointed(st) && st.Retirement == nil {
 		job.remove = true
 		return nil
 	}
+	if st.Version != r.Version {
+		job.hold("UnknownCheckpoint")
+		return nil
+	}
 	if st.Retirement == nil {
-		return rec.startRetirement(ctx, job, cfg, inv)
+		return rec.startRetirement(ctx, job, inv)
 	}
 	job.clearObservation("Retiring")
 	job.delay = 5 * time.Second
 	// Complete a partial withdrawal even when a different participant is missing.
+	// Even a paused manager may finish withdrawing an existing offer.
+	// An observe-only Role cannot patch Pods and retains the finalizer.
 	done, err := rec.closeRetiring(ctx, job)
 	waiting, count, readErr := rec.participants(ctx, st)
 	if readErr != nil {
 		return readErr
 	}
-	if count == 0 {
+	if count == 0 && err == nil && done {
 		job.remove = true
 		return nil
 	}
@@ -166,32 +123,17 @@ func (rec *Reconciler) retire(ctx context.Context, job *work, cfg *r.Config, inv
 	}
 	job.report(true, reason)
 	blocked := meta.FindStatusCondition(st.Conditions, "Blocked")
-	blocked.Message = fmt.Sprintf("%s: %d unresolved, including Pod %s (UID %s)", reason, count, waiting.Name, waiting.UID)
+	if count > 0 {
+		blocked.Message = fmt.Sprintf("%s: %d unresolved, including Pod %s (UID %s)", reason, count, waiting.Name, waiting.UID)
+	}
 	return nil
 }
 
 func (rec *Reconciler) closeRetiring(ctx context.Context, job *work) (bool, error) {
 	replica := job.Replica
 	st := &replica.State
-	offer, id := st.RouteID, st.Retirement.ID
-	if prior := st.Pending; prior != nil {
-		switch prior.Kind {
-		case r.Resume:
-			offer = prior.ID
-		case r.Withdraw:
-			offer, id = prior.OfferID, prior.ID
-		case r.Drain:
-			st.DrainID = prior.ID
-		}
-	}
-	if offer == "" {
-		return true, nil
-	}
-	st.Pending = &api.Action{Kind: r.Withdraw, ID: id, OfferID: offer}
-	st.Admitted = slices.DeleteFunc(slices.Clone(st.Admitted), func(m api.Member) bool {
-		return slices.Contains(st.Retirement.IsolatedPodUIDs, m.Pod.UID)
-	})
-	if len(st.Admitted) == 0 {
+	st.Pending = &api.Action{Kind: r.Withdraw, ID: st.Retirement.ID, Issued: true}
+	if len(st.Admitted) == 0 && st.Excluded == nil {
 		return true, nil
 	}
 	return rec.Ops.Withdraw(ctx, &replica)

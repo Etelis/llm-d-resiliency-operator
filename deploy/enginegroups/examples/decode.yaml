@@ -6,6 +6,7 @@ metadata:
   annotations:
     iro.llm-d.ai/mode: Recover
     iro.llm-d.ai/role: decode
+    iro.llm-d.ai/engine: vllm
     iro.llm-d.ai/model: deepseek
 spec:
   replicas: 2
@@ -17,7 +18,7 @@ spec:
       metadata:
         labels:
           app.kubernetes.io/name: deepseek-decode
-          iro.llm-d.ai/runtime: gated
+          iro.llm-d.ai/network: engine
           llm-d.ai/role: decode
         annotations:
           llm-d.ai/active-ports: ""
@@ -26,155 +27,77 @@ spec:
         terminationGracePeriodSeconds: 30
         containers:
           - name: engine
-            image: vllm-ft:local
+            image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
             imagePullPolicy: IfNotPresent
-            command: ["python3", "-B", "/iro/launcher.py"]
+            # LWS sets LWS_GROUP_SIZE, LWS_WORKER_INDEX and LWS_LEADER_ADDRESS.
             args:
               - deepseek-ai/DeepSeek-V2-Lite
               - --revision
               - 604d5664dddd88a0433dbae533b7fe9472482de0
               - --served-model-name
               - deepseek
+              - --port
+              - "8000"
+              - --data-parallel-size
+              - $(LWS_GROUP_SIZE)
+              - --data-parallel-size-local
+              - "1"
+              - --data-parallel-rank
+              - $(LWS_WORKER_INDEX)
+              - --data-parallel-external-lb
+              - --data-parallel-address
+              - $(LWS_LEADER_ADDRESS)
+              - --data-parallel-rpc-port
+              - "13345"
+              - --enable-expert-parallel
               - --all2all-backend
               - nixl_ep
+              - --all2all-timeout-seconds
+              - "30"
               - --enable-eplb
               - --eplb-config.num_redundant_experts
               - "64"
-              - --eplb-config.use_async
-              - "false"
-              - --eplb-config.communicator
-              - pynccl
-              - --all2all-timeout-seconds
-              - "30"
               - --cpu-distributed-timeout-seconds
               - "60"
-              - --disable-nccl-for-dp-synchronization
-              - --no-async-scheduling
               - --enforce-eager
               - --max-model-len
               - "2048"
+              - --enable-fault-tolerance
               - --fault-tolerance-config
               - '{"engine_recovery_timeout_sec":600,"request_failure_policy":"fail"}'
             env:
-              - name: POD_UID
-                valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.uid
-              - name: POD_IP
-                valueFrom:
-                  fieldRef:
-                    fieldPath: status.podIP
+              # Keep /health reachable after engine-core death.
+              - name: VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+                value: "1"
               - name: VLLM_HOST_IP
                 valueFrom:
                   fieldRef:
                     fieldPath: status.podIP
-              - name: IRO_NIXL_REBUILD_ON_REJOIN
-                value: "1"
-              - name: IRO_TRANSPORT_CHECK
-                value: builtin
-              - name: LWS_GROUP_KEY
+              - name: VLLM_API_KEY
                 valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/group-key']
-              - name: IRO_STATE_DIR
-                value: /work
-              - name: IRO_ENGINE_KEY_FILE
-                value: /auth/engine/token
-              - name: IRO_LAUNCHER_KEY_FILE
-                value: /auth/launcher/token
+                  secretKeyRef:
+                    name: iro-engine-key
+                    key: token
+            ports:
+              - name: inference
+                containerPort: 8000
+            # A parked engine still answers /health. A liveness probe that
+            # restarts it would turn a recoverable fault into a lost rank.
+            readinessProbe:
+              httpGet:
+                port: inference
+                path: /health
+              periodSeconds: 2
+              timeoutSeconds: 2
+              failureThreshold: 1
             resources:
               limits:
                 nvidia.com/gpu: 1
             volumeMounts:
               - name: shm
                 mountPath: /dev/shm
-              - name: launcher
-                mountPath: /iro
-                readOnly: true
-              - name: launch-state
-                mountPath: /work
-              - name: engine-key
-                mountPath: /auth/engine
-                readOnly: true
-              - name: launcher-key
-                mountPath: /auth/launcher
-                readOnly: true
-          - name: iro-gate
-            image: iro:local
-            imagePullPolicy: IfNotPresent
-            command: ["/iro-gate"]
-            args: ["--engine-key-file=/auth/engine/token", "--probe-key-file=/auth/router/token"]
-            ports:
-              - name: inference
-                containerPort: 8200
-            env:
-              - name: POD_UID
-                valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.uid
-              - name: POD_IP
-                valueFrom:
-                  fieldRef:
-                    fieldPath: status.podIP
-              - name: LWS_TEMPLATE_REVISION
-                valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/template-revision-hash']
-              - name: ROUTING_REVISION
-                valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.labels['disaggregatedset.x-k8s.io/revision']
-              - name: DISAGGREGATED_SET
-                valueFrom:
-                  fieldRef:
-                    fieldPath: metadata.labels['disaggregatedset.x-k8s.io/name']
-              - name: NVIDIA_VISIBLE_DEVICES
-                value: void
-            securityContext:
-              allowPrivilegeEscalation: false
-              readOnlyRootFilesystem: true
-              runAsNonRoot: true
-              capabilities:
-                drop: ["ALL"]
-            readinessProbe:
-              httpGet:
-                port: inference
-                path: /iro/ready
-              periodSeconds: 2
-              timeoutSeconds: 2
-              failureThreshold: 1
-            volumeMounts:
-              - name: route
-                mountPath: /etc/iro
-                readOnly: true
-              - name: engine-key
-                mountPath: /auth/engine
-                readOnly: true
-              - name: router-key
-                mountPath: /auth/router
-                readOnly: true
         volumes:
-          - name: router-key
-            secret:
-              secretName: iro-router-key
           - name: shm
             emptyDir:
               medium: Memory
               sizeLimit: 6Gi
-          - name: launcher
-            configMap:
-              name: iro-launcher
-          - name: launch-state
-            emptyDir: {}
-          - name: route
-            downwardAPI:
-              items:
-                - path: route
-                  fieldRef:
-                    fieldPath: metadata.annotations['iro.llm-d.ai/route-id']
-          - name: engine-key
-            secret:
-              secretName: iro-engine-key
-          - name: launcher-key
-            secret:
-              secretName: iro-launcher-key

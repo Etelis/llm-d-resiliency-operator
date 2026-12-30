@@ -21,7 +21,7 @@ const (
 // worker. Each slot also reserves its retirement UID and all four slot lists.
 // The fixed part covers binding, action, route IDs, conditions and separators.
 func reservation(size int32) int {
-	return 4096 + (int(size)+1)*1408
+	return 4096 + 2*payloadLimit + (int(size)+1)*1408
 }
 
 func enrollmentRoom(group *api.EngineGroup) int {
@@ -66,8 +66,7 @@ func boundedSnapshot(snapshot *r.Snapshot, size int32) bool {
 	for i := range snapshot.Samples {
 		member := &snapshot.Samples[i].Member
 		if !bounded(member.Pod.Name, 253) || !bounded(string(member.Pod.UID), 64) ||
-			!bounded(member.Address, 45) || !bounded(member.ContainerID, 256) || !bounded(member.Instance, 128) ||
-			!bounded(member.LauncherID, 128) {
+			!bounded(member.Address, 45) || !bounded(member.ContainerID, 256) {
 			return false
 		}
 	}

@@ -3,11 +3,10 @@ module github.com/llm-d/llm-d-resiliency-operator
 go 1.25.0
 
 require (
-	go.yaml.in/yaml/v3 v3.0.4
 	github.com/go-logr/logr v1.4.4
-	github.com/prometheus/common v0.66.1
 	github.com/onsi/ginkgo/v2 v2.27.2
 	github.com/onsi/gomega v1.38.2
+	go.yaml.in/yaml/v3 v3.0.4
 	k8s.io/api v0.35.12
 	k8s.io/apimachinery v0.35.12
 	k8s.io/client-go v0.35.12
@@ -43,6 +42,7 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/client_golang v1.23.2 // indirect
 	github.com/prometheus/client_model v0.6.2 // indirect
+	github.com/prometheus/common v0.66.1 // indirect
 	github.com/prometheus/procfs v0.16.1 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
 	github.com/x448/float16 v0.8.4 // indirect

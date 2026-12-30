@@ -28,36 +28,26 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	eg "github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 )
 
 type pair struct {
-	r.Driver
-	eg.Traffic
 	eg.Operations
 	store       client.Client
 	rec         *eg.Reconciler
 	key         client.ObjectKey
 	targets     [3]r.Target
 	samples     [3]r.Snapshot
-	calls       [2]atomic.Int32
-	closes      [3]atomic.Int32
+	calls       [3]atomic.Int32
+	routes      [3]atomic.Int32
 	fail        string
 	writes      atomic.Int32
 	allowSingle bool
 }
 
-func attest(row *api.ReplicaStatus, snap *r.Snapshot) {
-	row.MembershipEpoch, row.RosterDigest = "epoch", r.RosterDigest(row.Admitted)
-	for i := range snap.Samples {
-		snap.Samples[i].MembershipEpoch, snap.Samples[i].RosterDigest = row.MembershipEpoch, row.RosterDigest
-	}
-	if row.Pending != nil {
-		row.Pending.ExpectedEpoch, row.Pending.TargetDigest = row.MembershipEpoch, row.RosterDigest
-		row.IncidentDeadline = row.Pending.Deadline.DeepCopy()
-		row.AttemptsRemaining = 8
-	}
+const growth = "growth"
+
+func endpoint(m *api.Member) r.Endpoint {
+	return r.Endpoint{Member: *m, IP: "127.0.0.1", ResourceVersion: "1", PortsSet: true, Ports: "8000"}
 }
 
 func newPair(t *testing.T, phase string) *pair {
@@ -74,7 +64,7 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	test := &pair{Traffic: &routing.Verifier{}, key: client.ObjectKey{Name: "decode", Namespace: "serving"}}
+	test := &pair{key: client.ObjectKey{Name: "decode", Namespace: "serving"}}
 	group := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
 		Name: test.key.Name, Namespace: test.key.Namespace, UID: "group",
 		Finalizers: []string{api.Finalizer},
@@ -82,32 +72,32 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 	for idx := range count {
 		suffix := strconv.Itoa(int(idx))
 		members := []api.Member{
-			{Pod: api.Ref{Name: "leader" + suffix, UID: types.UID("leader" + suffix)}, ContainerID: "c", Instance: "a"},
-			{Pod: api.Ref{Name: "worker" + suffix, UID: types.UID("worker" + suffix)}, ContainerID: "d", Instance: "b", Slot: 1},
+			{Pod: api.Ref{Name: "leader" + suffix, UID: types.UID("leader" + suffix)}, ContainerID: "c", Port: 8000},
+			{Pod: api.Ref{Name: "worker" + suffix, UID: types.UID("worker" + suffix)}, ContainerID: "d", Port: 8000, Slot: 1},
 		}
 		row := api.ReplicaStatus{ReplicaBinding: api.ReplicaBinding{
 			GroupIndex: intstr.FromInt32(idx), GroupKey: suffix,
 			LeaderPodUID: members[0].Pod.UID, LeaderPodName: members[0].Pod.Name, Size: 2,
-		}, Admitted: members, RouteID: "route" + suffix}
-		test.targets[idx] = r.Target{Model: "test", Recover: true, Endpoints: []r.Endpoint{{Member: members[0]}, {Member: members[1]}}}
+		}, Admitted: members, Engine: "test", Model: "test", Version: r.Version}
+		test.targets[idx] = r.Target{
+			Engine: "test", Model: "test", Recover: true,
+			Endpoints: []r.Endpoint{endpoint(&members[0]), endpoint(&members[1])},
+		}
 		test.samples[idx] = r.Snapshot{Expected: 2, Samples: []r.Sample{
-			{Member: members[0], State: r.Serving, LayoutVerified: true}, {Member: members[1], State: r.Terminal, LayoutVerified: true},
+			{Member: members[0], State: r.Serving}, {Member: members[1], State: r.Terminal},
 		}}
 		switch phase {
-		case r.Pause:
-			row.RouteID, row.DrainID = "", "drain"
-			row.Pending = &api.Action{
-				Kind: r.Pause, ID: "pause" + suffix, Removing: 1, Participants: []int32{0},
-				StartedAt: metav1.NewMicroTime(time.Now().Add(-time.Second)), Deadline: metav1.NewMicroTime(time.Now().Add(time.Minute)),
-			}
-		case r.Reserve:
+		case r.Command:
+			test.samples[idx].Samples[1].State = r.Paused
+		case growth:
 			row.Excluded = &members[1]
 			row.Admitted = members[:1]
 			standby := api.Member{Pod: api.Ref{Name: "standby" + suffix, UID: types.UID("standby" + suffix)}, ContainerID: "new", Slot: 1}
-			test.samples[idx].Samples[1] = r.Sample{Member: standby, State: r.Standby, LayoutVerified: true}
+			test.samples[idx].Samples[1] = r.Sample{Member: standby, State: r.Starting}
 			test.targets[idx].Endpoints[1].Member = standby
+			test.targets[idx].Endpoints[1].Ports = ""
 		}
-		attest(&row, &test.samples[idx])
+
 		group.Status.Replicas = append(group.Status.Replicas, row)
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: test.key.Namespace, Name: r.ConfigName, UID: "cm"}}
@@ -134,6 +124,9 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 			if test.fail == "changed" || test.fail == "retry" {
 				test.samples[1].Samples[0].State = r.Unknown
 			}
+			if test.fail == "reused" {
+				test.targets[0].Endpoints[1].Member.Pod.UID = "successor"
+			}
 			if test.fail == "lost" {
 				return errRejected
 			}
@@ -141,7 +134,7 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 		}}).Build()
 	test.rec = &eg.Reconciler{
 		Source: test, Reader: test.store, Client: test.store, Namespace: test.key.Namespace,
-		Timeout: time.Second, Engine: test, Traffic: test, Ops: test, Enabled: true,
+		Timeout: time.Second, Engines: map[string]r.Plugin{"test": test}, Ops: test, Enabled: true,
 	}
 	return test
 }
@@ -167,10 +160,16 @@ func (test *pair) Inspect(_ context.Context, replica *r.Replica) (*r.Topology, e
 	if test.fail == "peer" && replica.State.GroupIndex.IntValue() == 1 {
 		return nil, apierrors.NewServiceUnavailable("read failed")
 	}
+	target := test.targets[replica.State.GroupIndex.IntValue()]
+	target.Endpoints = slices.Clone(target.Endpoints)
+	if action := replica.State.Pending; action != nil && action.Issued {
+		target.LookupID = action.ID
+	}
 	return &r.Topology{
 		Mode: api.Recover, Policy: r.DrainPolicy{AllowSingle: test.allowSingle, Desired: 1},
-		Target: test.targets[replica.State.GroupIndex.IntValue()],
-		Stable: true, Isolated: true, Gated: true, Owner: metav1.OwnerReference{UID: replica.Spec.Set.UID},
+		Target: target,
+		Stable: true, Isolated: true,
+		Owner: metav1.OwnerReference{UID: replica.Spec.Set.UID},
 	}, nil
 }
 
@@ -192,53 +191,70 @@ func (test *pair) Observe(ctx context.Context, target *r.Target) *r.Snapshot {
 	return &snap
 }
 
-func (test *pair) Route(ctx context.Context, group *r.Replica, _ *r.Topology, advertise bool) (bool, error) {
-	before, _, err := test.Load(ctx, test.key)
-	if err != nil {
-		return false, err
-	}
-	index := group.State.GroupIndex.IntValue()
-	saved := &before.Status.Replicas[index]
-	action := saved.Pending
-	if advertise || action == nil || action.Kind != r.Drain || action.ID != group.State.Pending.ID ||
-		saved.Excluded != nil && !action.Issued {
+func (test *pair) Route(_ context.Context, group *r.Replica, _ *r.Topology, advertise bool) (bool, error) {
+	if !advertise || group.State.Pending == nil || !group.State.Pending.Issued {
 		return false, errRejected
 	}
-	test.closes[index].Add(1)
+	test.routes[group.State.GroupIndex.IntValue()].Add(1)
 	return false, nil
 }
 
-func (test *pair) Dispatch(ctx context.Context, _ *r.Target, st *api.ReplicaStatus) error {
+func (test *pair) Dispatch(ctx context.Context, in r.Input) error {
+	st := in.State
 	test.calls[st.GroupIndex.IntValue()].Add(1)
 	group, _, err := test.Load(ctx, test.key)
 	if err != nil {
 		return err
 	}
 	for i := range group.Status.Replicas {
-		if action := group.Status.Replicas[i].Pending; action == nil || !action.Issued {
-			return errRejected
+		saved := &group.Status.Replicas[i]
+		if saved.LeaderPodUID == st.LeaderPodUID && saved.Pending != nil && saved.Pending.ID == st.Pending.ID && saved.Pending.Issued {
+			if test.fail == "uncertain" {
+				return errRejected
+			}
+			return nil
 		}
 	}
-	return nil
+	panic("missing durable intent")
 }
 
-func (test *pair) Idle(context.Context, *r.Target, []api.Member) error {
-	if test.fail == "busy" && test.writes.Load() != 0 {
+func (test *pair) Verify(_ context.Context, in r.Input, _ []api.Member) error {
+	if test.fail == "verify" && in.State.LeaderPodUID == "leader1" {
 		return errRejected
 	}
 	return nil
 }
 
-func (*pair) Retains(context.Context, *r.Replica, *r.Replica, r.DrainPolicy) error { return nil }
-
-func (*pair) Routed(context.Context, *r.Replica, *r.Target, string) error { return nil }
-
-func (*pair) Published(_ *r.Replica, target *r.Target) bool {
-	return target.Endpoints[0].Stamp == "" && target.Endpoints[1].Ports == ""
+func (*pair) Plan(in r.Input) r.Decision {
+	st := in.State
+	if st.Pending != nil && st.Pending.Kind == r.Command {
+		return r.Decision{Kind: r.Wait, Reason: "Unconfirmed"}
+	}
+	if in.Snapshot.Samples[0].State != r.Serving {
+		return r.Decision{Kind: r.Block, Reason: "Unavailable"}
+	}
+	worker := in.Snapshot.Samples[1]
+	switch worker.State {
+	case r.Starting:
+		return r.Decision{Kind: r.Command, Payload: "{}", Joining: []api.Member{worker.Member}, Disruptive: true}
+	case r.Terminal:
+		if !in.Confirmed {
+			return r.Decision{Kind: r.Wait, Reason: "ConfirmingTerminalMember"}
+		}
+		return r.Decision{Kind: r.Command, Payload: "{}", Removing: 1}
+	case r.Paused:
+		return r.Decision{Kind: r.Command, Payload: "{}"}
+	case r.Serving:
+		return r.Decision{Kind: r.Ready, State: "{}", Admitted: st.Admitted}
+	}
+	return r.Decision{Kind: r.Block, Reason: "Unknown"}
 }
 
-func (*pair) Closed(_ context.Context, _ *r.Replica, _ *r.Target, _ string, idle func() error) error {
-	return idle()
+func (test *pair) Retains(context.Context, *r.Replica, *r.Replica, r.DrainPolicy) error {
+	if test.fail == "hpa" {
+		return errRejected
+	}
+	return nil
 }
 
 func (test *pair) tick(t *testing.T) *api.GroupStatus {
@@ -259,20 +275,20 @@ func TestSiblingCommandsShareOneWrite(t *testing.T) {
 	for _, failure := range []string{"success", "conflict", "lost"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
-			test := newPair(t, r.Pause)
+			test := newPair(t, r.Command)
 			test.fail = failure
 			_, err := test.rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: test.key})
 			if (failure != "success") != errors.Is(err, errRejected) || test.writes.Load() != 1 {
 				t.Fatalf("write %v %d", err, test.writes.Load())
 			}
 			test.fail = ""
-			for i := range test.calls {
+			for i := range 2 {
 				if (failure == "success") != (test.calls[i].Load() == 1) {
 					t.Fatalf("premature dispatch for replica %d", i)
 				}
 			}
 			test.tick(t)
-			for i := range test.calls {
+			for i := range 2 {
 				want := int32(1)
 				if failure == "lost" {
 					want = 0
@@ -287,12 +303,12 @@ func TestSiblingCommandsShareOneWrite(t *testing.T) {
 
 func TestSiblingsShareGrowthLimit(t *testing.T) {
 	t.Parallel()
-	test := newPair(t, r.Reserve)
+	test := newPair(t, growth)
 	for _, claim := range []string{api.GrowthPending, api.GrowthAdmitted} {
 		status := test.tick(t)
 		if status.Replicas[0].GrowthClaim != claim || status.Replicas[1].GrowthClaim != "" ||
 			status.AvailableReplicas != 2 || meta.IsStatusConditionTrue(status.Conditions, "FullCapacity") {
-			t.Fatalf("lost reduced service or admitted two drains: %+v", status)
+			t.Fatalf("lost reduced service or admitted two actions: %+v", status)
 		}
 	}
 }
@@ -323,8 +339,8 @@ func TestIndependentObservations(t *testing.T) {
 		}
 		time.Sleep(2 * time.Second)
 		status = test.tick(t)
-		if action := status.Replicas[0].Pending; action == nil || action.Kind != r.Drain || status.Replicas[1].Pending != nil {
-			t.Fatal("lost a confirmed failure or drained the healthy sibling")
+		if action := status.Replicas[0].Pending; action == nil || action.Kind != r.Command || status.Replicas[1].Pending != nil {
+			t.Fatal("lost a confirmed failure or actioned the healthy sibling")
 		}
 	})
 }
@@ -334,10 +350,10 @@ func TestChangeDuringSharedCommit(t *testing.T) {
 	for _, failure := range []string{"changed", "retry"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
-			test := newPair(t, r.Pause)
+			test := newPair(t, r.Command)
 			test.fail = failure
 			status := test.tick(t)
-			if !status.Replicas[0].Pending.Issued || status.Replicas[1].Pending.Issued ||
+			if !status.Replicas[0].Pending.Issued || status.Replicas[1].Pending != nil ||
 				test.calls[0].Load() != 1 || test.calls[1].Load() != 0 {
 				t.Fatal("dispatched on a stale observation or suppressed a valid sibling")
 			}
@@ -356,8 +372,8 @@ func (test *pair) admitPeerWorker(t *testing.T, state string) {
 	peer.Admitted = append(peer.Admitted, member)
 	peer.Excluded = nil
 	test.targets[1].Endpoints[1].Member = member
-	test.samples[1].Samples[1] = r.Sample{Member: member, State: state, LayoutVerified: true}
-	attest(peer, &test.samples[1])
+	test.samples[1].Samples[1] = r.Sample{Member: member, State: state}
+	test.targets[1].Endpoints[1].Ports = "8000"
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +381,7 @@ func (test *pair) admitPeerWorker(t *testing.T, state string) {
 
 func TestGrowthListFailureDoesNotBlockShrink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		test := newPair(t, r.Reserve)
+		test := newPair(t, growth)
 		test.fail = "list"
 		test.admitPeerWorker(t, r.Terminal)
 		test.tick(t)
@@ -373,7 +389,7 @@ func TestGrowthListFailureDoesNotBlockShrink(t *testing.T) {
 		status := test.tick(t)
 		blocked := meta.FindStatusCondition(status.Replicas[0].Conditions, "Blocked")
 		action := status.Replicas[1].Pending
-		if blocked == nil || blocked.Reason != "GrowthDeferred" || action == nil || action.Kind != r.Drain || action.Removing != 1 {
+		if blocked == nil || blocked.Reason != "GrowthDeferred" || action == nil || action.Kind != r.Command || action.Removing != 1 {
 			t.Fatal("growth check prevented emergency shrink")
 		}
 	})
@@ -384,14 +400,14 @@ func TestGrowthNeedsServingPeer(t *testing.T) {
 	for _, passes := range []int{0, 1, 2} {
 		t.Run(strconv.Itoa(passes), func(t *testing.T) {
 			t.Parallel()
-			test := newPair(t, r.Reserve)
+			test := newPair(t, growth)
 			for range passes {
 				test.tick(t)
 			}
 			test.samples[1].Samples[0].State = r.Unknown
 			status := test.tick(t)
 			kept := &status.Replicas[0]
-			if status.AvailableReplicas != 1 || kept.RouteID != "route0" || kept.GrowthClaim != "" || kept.Pending != nil ||
+			if status.AvailableReplicas != 1 || kept.VerifiedAt == nil || kept.GrowthClaim != "" || kept.Pending != nil ||
 				meta.FindStatusCondition(kept.Conditions, "Blocked").Reason != "WaitingForServingPeer" {
 				t.Fatalf("no other replica can serve: claim=%q pending=%+v conditions=%+v", kept.GrowthClaim, kept.Pending, kept.Conditions)
 			}
@@ -404,9 +420,9 @@ func TestGrowthNeedsServingPeer(t *testing.T) {
 	}
 }
 
-func TestSerializePlannedDrainsPerLWS(t *testing.T) {
+func TestSerializePlannedActionsPerLWS(t *testing.T) {
 	t.Parallel()
-	test := newReplicas(t, r.Reserve, 3)
+	test := newReplicas(t, growth, 3)
 	cm := &corev1.ConfigMap{}
 	if err := test.store.Get(t.Context(), client.ObjectKey{Namespace: test.key.Namespace, Name: r.ConfigName}, cm); err != nil {
 		t.Fatal(err)
@@ -418,14 +434,14 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	test.tick(t)
 	st := test.tick(t)
 	if st.Replicas[0].GrowthClaim != api.GrowthAdmitted || st.Replicas[1].GrowthClaim != "" ||
-		st.Replicas[1].Pending != nil || st.Replicas[1].RouteID != "route1" ||
-		st.Replicas[2].GrowthClaim != "" || st.Replicas[2].Pending != nil || st.Replicas[2].RouteID != "route2" {
-		t.Fatal("per-set limit allowed concurrent drains on a single LWS")
+		st.Replicas[1].Pending != nil || st.Replicas[1].VerifiedAt == nil ||
+		st.Replicas[2].GrowthClaim != "" || st.Replicas[2].Pending != nil || st.Replicas[2].VerifiedAt == nil {
+		t.Fatal("per-set limit allowed concurrent actions on a single LWS")
 	}
 	st = test.tick(t)
-	if !st.Replicas[0].Pending.Issued || test.closes[0].Load() != 1 ||
-		test.closes[1].Load() != 0 || test.closes[2].Load() != 0 {
-		t.Fatal("first close must follow its authorization in the same pass")
+	if !st.Replicas[0].Pending.Issued || test.calls[0].Load() != 1 ||
+		test.calls[1].Load() != 0 || test.calls[2].Load() != 0 {
+		t.Fatal("first command must follow its authorization in the same pass")
 	}
 	// Model a verified rejoin and ensure its released slot goes to one sibling.
 	group, _, err := test.Load(t.Context(), test.key)
@@ -434,12 +450,12 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	}
 	full := &group.Status.Replicas[0]
 	joined := full.Pending.Joining[0]
-	joined.Instance = "launched"
+	joined.Port = 8000
 	full.Admitted = append(full.Admitted, joined)
-	full.Pending, full.Excluded, full.GrowthClaim, full.RouteID = nil, nil, "", "restored"
+	full.Pending, full.Excluded, full.GrowthClaim = nil, nil, ""
 	test.targets[0].Endpoints[1].Member = joined
-	test.samples[0].Samples[1] = r.Sample{Member: joined, State: r.Serving, LayoutVerified: true}
-	attest(full, &test.samples[0])
+	test.samples[0].Samples[1] = r.Sample{Member: joined, State: r.Serving}
+	test.targets[0].Endpoints[1].Ports = "8000"
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
@@ -450,30 +466,30 @@ func TestSerializePlannedDrainsPerLWS(t *testing.T) {
 	}
 }
 
-func TestPlannedDrainRefreshesHealthyPeer(t *testing.T) {
+func TestPlannedActionRefreshesHealthyPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		test := newPair(t, r.Reserve)
+		test := newPair(t, growth)
 		test.admitPeerWorker(t, r.Serving)
 		test.tick(t)
 		if test.tick(t).Replicas[0].GrowthClaim != api.GrowthAdmitted {
-			t.Fatal("expected an admitted drain")
+			t.Fatal("expected an admitted action")
 		}
 		test.samples[1].Samples[0].State = r.Unknown
 		next := test.tick(t)
-		if next.Replicas[0].Pending != nil || next.Replicas[0].GrowthClaim != "" || next.Replicas[0].RouteID != "route0" {
-			t.Fatal("authorized a planned drain from a cached healthy peer")
+		if next.Replicas[0].Pending != nil || next.Replicas[0].GrowthClaim != "" || next.Replicas[0].VerifiedAt == nil {
+			t.Fatal("authorized a planned action from a cached healthy peer")
 		}
 	})
 }
 
-func TestPlannedDrainRequiresCurrentInventory(t *testing.T) {
+func TestPlannedActionRequiresCurrentInventory(t *testing.T) {
 	t.Parallel()
-	test := newPair(t, r.Reserve)
+	test := newPair(t, growth)
 	test.tick(t)
 	status := test.tick(t)
 	if status.Replicas[0].GrowthClaim != api.GrowthAdmitted ||
 		!meta.IsStatusConditionTrue(status.Replicas[1].Conditions, "Available") {
-		t.Fatal("expected an admitted drain and a serving peer")
+		t.Fatal("expected an admitted action and a serving peer")
 	}
 	test.fail = "peer"
 	status = test.tick(t)
@@ -483,78 +499,9 @@ func TestPlannedDrainRequiresCurrentInventory(t *testing.T) {
 	}
 }
 
-func TestIssuedDrainNeedsPeerBeforeFirstPatch(t *testing.T) {
+func TestFaultActionCannotCoverPlannedGrowth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		test := newPair(t, r.Reserve)
-		test.tick(t)
-		test.tick(t)
-		group, _, err := test.Load(t.Context(), test.key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// The prior manager lost its acknowledgement before it could patch.
-		action := group.Status.Replicas[0].Pending
-		action.Issued = true
-		if err := test.store.Status().Update(t.Context(), group); err != nil {
-			t.Fatal(err)
-		}
-		test.samples[1].Samples[0].State = r.Unknown
-		for pass := range 3 {
-			if pass == 1 {
-				time.Sleep(4 * time.Minute)
-			}
-			st := test.tick(t).Replicas[0]
-			if test.closes[0].Load() != 0 || st.Pending == nil || !st.Pending.Issued || st.Pending.ID != action.ID ||
-				st.GrowthClaim != api.GrowthAdmitted || st.RouteID != "route0" {
-				t.Fatal("patched or abandoned an issued drain with no serving peer")
-			}
-			if pass != 1 && (!meta.IsStatusConditionTrue(st.Conditions, "Blocked") ||
-				meta.FindStatusCondition(st.Conditions, "Blocked").Reason != "WaitingForServingPeer") {
-				t.Fatal("missing peer hold")
-			}
-		}
-		test.samples[1].Samples[0].State = r.Serving
-		test.tick(t)
-		if test.closes[0].Load() != 1 {
-			t.Fatal("did not resume the same drain after peer recovery")
-		}
-	})
-}
-
-func TestInterruptedDrainRequiresItsOwnGateStamp(t *testing.T) {
-	t.Parallel()
-	test := newPair(t, r.Reserve)
-	test.tick(t)
-	test.tick(t)
-	group, _, err := test.Load(t.Context(), test.key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	action := group.Status.Replicas[0].Pending
-	action.Issued = true
-	if err := test.store.Status().Update(t.Context(), group); err != nil {
-		t.Fatal(err)
-	}
-	test.samples[1].Samples[0].State = r.Unknown
-	endpoints := test.targets[0].Endpoints
-	endpoints[1].Ports = "8200"
-	test.tick(t)
-	endpoints[1].Ports = ""
-	endpoints[0].Stamp = gate.Stamp(group.UID, "other", endpoints[0].Member.Pod.UID, false)
-	test.tick(t)
-	if test.closes[0].Load() != 0 {
-		t.Fatal("foreign routing state bypassed the serving peer check")
-	}
-	endpoints[0].Stamp = gate.Stamp(group.UID, action.ID, endpoints[0].Member.Pod.UID, false)
-	test.tick(t)
-	if test.closes[0].Load() != 1 {
-		t.Fatal("a partially closed drain must finish even during peer loss")
-	}
-}
-
-func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		test := newPair(t, r.Reserve)
+		test := newPair(t, growth)
 		test.admitPeerWorker(t, r.Terminal)
 		test.tick(t)
 		time.Sleep(2 * time.Second)
@@ -562,13 +509,13 @@ func TestFaultDrainCannotCoverPlannedGrowth(t *testing.T) {
 		planned, emergency := status.Replicas[0], status.Replicas[1]
 		hold := meta.FindStatusCondition(planned.Conditions, "Blocked")
 		if hold == nil || hold.Reason != "WaitingForServingPeer" ||
-			planned.GrowthClaim != "" || planned.Pending != nil || planned.RouteID != "route0" ||
-			emergency.Pending == nil || emergency.Pending.Kind != r.Drain || emergency.Pending.Removing != 1 {
-			t.Fatal("counted an emergency drain as a serving peer")
+			planned.GrowthClaim != "" || planned.Pending != nil || planned.VerifiedAt == nil ||
+			emergency.Pending == nil || emergency.Pending.Kind != r.Command || emergency.Pending.Removing != 1 {
+			t.Fatal("counted an emergency action as a serving peer")
 		}
 		test.tick(t)
-		if test.closes[0].Load() != 0 || test.closes[1].Load() != 1 {
-			t.Fatal("expected only the emergency drain to proceed")
+		if test.calls[0].Load() != 0 || test.calls[1].Load() != 1 {
+			t.Fatal("expected only the emergency action to proceed")
 		}
 	})
 }
@@ -585,7 +532,7 @@ func TestGrowthChoiceByIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			test := newPair(t, r.Reserve)
+			test := newPair(t, growth)
 			group, _, err := test.Load(t.Context(), test.key)
 			if err != nil {
 				t.Fatal(err)
@@ -630,7 +577,7 @@ func TestContendingReservations(t *testing.T) {
 	for _, uid := range []types.UID{"earlier", "later"} {
 		t.Run(string(uid), func(t *testing.T) {
 			t.Parallel()
-			test := newReplicas(t, r.Reserve, 1)
+			test := newReplicas(t, growth, 1)
 			test.allowSingle = true
 			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthPending {
 				t.Fatal("missing initial reservation")
@@ -651,7 +598,7 @@ func TestContendingReservations(t *testing.T) {
 			}
 			for range 2 {
 				st := test.tick(t).Replicas[0]
-				if st.GrowthClaim != want || st.Pending != nil || st.RouteID == "" {
+				if st.GrowthClaim != want || st.Pending != nil || st.VerifiedAt == nil {
 					t.Fatalf("claim %q while contending with %s, want %q and continued service", st.GrowthClaim, uid, want)
 				}
 			}
@@ -693,23 +640,122 @@ func TestConflictDoesNotHideAnInterruptedLoss(t *testing.T) {
 			}
 		}
 		time.Sleep(500 * time.Millisecond)
-		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Drain {
+		if pending := test.tick(t).Replicas[0].Pending; pending == nil || pending.Kind != r.Command {
 			t.Fatal("did not confirm the new loss")
 		}
 	})
 }
 
-func TestDrainProofExpiresDuringStatusWrite(t *testing.T) {
-	t.Parallel()
-	test := newReplicas(t, r.Pause, 1)
-	test.fail = "busy"
-	before := test.tick(t).Replicas[0].Pending
-	if before == nil || before.Issued || test.calls[0].Load() != 0 {
-		t.Fatal("sent a command after drain proof was lost")
+func (test *pair) restart() {
+	test.rec = &eg.Reconciler{
+		Source: test, Reader: test.store, Client: test.store,
+		Namespace: test.key.Namespace, Timeout: time.Second, Engines: map[string]r.Plugin{"test": test}, Ops: test, Enabled: true,
 	}
-	test.fail = ""
-	after := test.tick(t).Replicas[0].Pending
-	if after == nil || !after.Issued || after.ID != before.ID || test.calls[0].Load() != 1 {
-		t.Fatal("did not resume the unsent command after fresh proof")
+}
+
+func TestAmbiguousCommandSurvivesRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newReplicas(t, r.Command, 1)
+		test.fail = "uncertain"
+		before := test.tick(t).Replicas[0]
+		if before.Pending == nil || !before.Pending.Issued || before.AttemptsRemaining != 7 {
+			t.Fatal("missing durable write-ahead record")
+		}
+		test.fail = ""
+		test.restart()
+		for _, delay := range []time.Duration{time.Second, 4 * time.Minute} {
+			time.Sleep(delay)
+			row := test.tick(t).Replicas[0]
+			if row.Pending == nil || row.Pending.ID != before.Pending.ID || row.AttemptsRemaining != 7 || test.calls[0].Load() != 1 {
+				t.Fatal("replayed or discarded ambiguous command")
+			}
+		}
+	})
+}
+
+func TestRejectIdentityChangeAfterIntent(t *testing.T) {
+	t.Parallel()
+	test := newReplicas(t, r.Command, 1)
+	test.fail = "reused"
+	row := test.tick(t).Replicas[0]
+	if test.calls[0].Load() != 0 || row.Pending != nil || row.AttemptsRemaining != 7 {
+		t.Fatal("sent a command to a replacement or lost the attempt charge")
+	}
+}
+
+func TestRevokedRouteEvidence(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"absent", "empty", "unknown", "timeout", "disabled", "restart"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			test := newReplicas(t, r.Ready, 1)
+			test.samples[0].Samples[1].State = r.Serving
+			healthy := test.tick(t)
+			if healthy.AvailableReplicas != 1 || healthy.Replicas[0].VerifiedAt == nil {
+				t.Fatal("missing initial health")
+			}
+			endpoint := &test.targets[0].Endpoints[0]
+			switch scenario {
+			case "absent":
+				endpoint.Ports, endpoint.PortsSet = "", false
+			case "empty":
+				endpoint.Ports = ""
+			case "unknown":
+				test.targets[0].Engine = "unknown"
+			case "timeout":
+				test.samples[0].Samples[1].State = r.Unknown
+			case "disabled":
+				test.rec.Enabled = false
+			case "restart":
+				test.restart()
+				test.samples[0].Samples[0].State = r.Unknown
+			}
+			status := test.tick(t)
+			if status.AvailableReplicas != 0 || status.Replicas[0].VerifiedAt != nil || test.calls[0].Load() != 0 {
+				t.Fatal("stale health or unproven loss authorized recovery")
+			}
+			if (test.routes[0].Load() == 1) != (scenario == "empty") {
+				t.Fatal("unexpected route repair")
+			}
+		})
+	}
+}
+
+func TestInvalidCheckpointAndIncidentLimits(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"unknown-version", "engine", "model", "payload", "no-attempts", "expired"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			test := newReplicas(t, r.Command, 1)
+			group, _, err := test.Load(t.Context(), test.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := &group.Status.Replicas[0]
+			switch scenario {
+			case "unknown-version":
+				row.Version++
+			case "engine":
+				row.Engine = "other"
+			case "model":
+				row.Model = "other"
+			case "payload":
+				row.EngineState = "broken"
+			case "no-attempts":
+				deadline := metav1.NewMicroTime(time.Now().Add(time.Minute))
+				row.IncidentDeadline = &deadline
+			case "expired":
+				deadline := metav1.NewMicroTime(time.Now().Add(-time.Minute))
+				row.IncidentDeadline = &deadline
+				row.AttemptsRemaining = 6
+			}
+			if err := test.store.Status().Update(t.Context(), group); err != nil {
+				t.Fatal(err)
+			}
+			result := test.tick(t)
+			if test.calls[0].Load() != 0 || !meta.IsStatusConditionTrue(result.Conditions, "Blocked") {
+				t.Fatal("invalid checkpoint allowed dispatch")
+			}
+		})
 	}
 }

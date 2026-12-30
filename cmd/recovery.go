@@ -6,9 +6,6 @@ package main
 import (
 	"errors"
 	"flag"
-	"os"
-	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -26,53 +23,37 @@ import (
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/sglang"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/engine/vllm"
-
 	"github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
 type recoveryOptions struct {
-	lease       *recoveryLease
-	namespace   string
-	container   string
-	resize      bool
-	bootstrap   bool
-	launcherKey string
-	gateway     string
-	gatewayKey  string
-	port        int
-	launcher    int
-	rpc         int
+	lease     *recoveryLease
+	namespace string
+	container string
+	resize    bool
+	sglang    sglang.Options
 }
 
 func (opts *recoveryOptions) flags(flags *flag.FlagSet) {
 	flags.StringVar(&opts.namespace, "recovery-namespace", "", "Watch enrolled LWS replicas in this namespace.")
 	flags.StringVar(&opts.container, "recovery-container", "engine", "Name of the container running each engine.")
-	flags.BoolVar(&opts.resize, "enable-live-resize", false, "Allow gated live recovery of opted-in decode groups.")
-	flags.BoolVar(&opts.bootstrap, "enable-replica-bootstrap", false, "Start pristine replicas using the gated launcher.")
-	flags.StringVar(&opts.launcherKey, "recovery-launcher-key-file", "", "File containing the independent launcher key.")
-	flags.StringVar(&opts.gateway, "recovery-router", "", "Base URL of the pinned inference route.")
-	flags.StringVar(&opts.gatewayKey, "recovery-router-key-file", "", "File containing a separate inference gateway token.")
-	flags.IntVar(&opts.port, "recovery-gate-port", 8200, "Gate port exposed to the picker.")
-	flags.IntVar(&opts.launcher, "recovery-launcher-port", 9256, "Per-Pod standby launcher port.")
-	flags.IntVar(&opts.rpc, "recovery-rpc-port", 13345, "Engine RPC port used by the joining member.")
+	flags.BoolVar(&opts.resize, "enable-live-resize", false, "Allow native recovery of enrolled replicas.")
+	opts.sglang.BindFlags(flags)
 }
 
 func (opts *recoveryOptions) configure(options *ctrl.Options, legacy bool) error {
-	if opts.namespace == "" && !opts.resize && !opts.bootstrap && opts.launcherKey == "" &&
-		opts.gateway == "" && opts.gatewayKey == "" {
+	if opts.namespace == "" && !opts.resize {
 		return nil
 	}
 	if len(validation.IsDNS1123Label(opts.namespace)) != 0 || legacy || !options.LeaderElection ||
 		len(validation.IsDNS1123Subdomain(options.LeaderElectionID)) != 0 {
 		return errors.New("recovery requires one namespace, --leader-elect and disabled --enable-engine-ft")
 	}
-	if len(validation.IsDNS1123Label(opts.container)) != 0 || opts.port < 1 || opts.port > 65535 ||
-		opts.port == opts.launcher || opts.resize && (opts.gateway == "" || opts.gatewayKey == "" || opts.launcherKey == "") ||
-		!opts.resize && (opts.gateway != "" || opts.gatewayKey != "" || opts.launcherKey != "" || opts.bootstrap) {
-		return errors.New("invalid recovery container, gate port or router options")
+	if len(validation.IsDNS1123Label(opts.container)) != 0 {
+		return errors.New("invalid recovery container")
 	}
 	options.Cache.DefaultNamespaces = map[string]cache.Config{opts.namespace: {}}
 	options.Cache.ByObject = map[client.Object]cache.ByObject{
@@ -80,17 +61,6 @@ func (opts *recoveryOptions) configure(options *ctrl.Options, legacy bool) error
 	}
 	options.LeaderElectionNamespace = opts.namespace
 	return api.AddToScheme(options.Scheme)
-}
-
-func (opts *recoveryOptions) traffic(timeout time.Duration) (*routing.Verifier, error) {
-	if !opts.resize {
-		return routing.NewGateReader(opts.port, timeout, opts.lease.wrap)
-	}
-	data, err := os.ReadFile(opts.gatewayKey)
-	if err != nil {
-		return nil, err
-	}
-	return routing.New(opts.gateway, strings.TrimSpace(string(data)), opts.port, timeout, opts.lease.wrap)
 }
 
 func parentsAvailable(mapper meta.RESTMapper) (bool, error) {
@@ -115,19 +85,11 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	if err != nil {
 		return err
 	}
-	if opts.resize && (engineOptions.APIPort == opts.port || opts.rpc == opts.port ||
-		opts.rpc == engineOptions.APIPort || opts.rpc == opts.launcher) {
-		return errors.New("recovery ports must be distinct")
-	}
-	live := vllm.LiveOptions{
-		Enabled: opts.resize, Bootstrap: opts.bootstrap, LauncherKeyFile: opts.launcherKey,
-		LauncherPort: opts.launcher, RPCPort: opts.rpc,
-	}
-	driver, err := vllm.NewRuntime(engineOptions, live, opts.lease.wrap)
+	vllmDriver, err := vllm.NewRuntime(engineOptions, opts.resize, opts.lease.wrap)
 	if err != nil {
 		return err
 	}
-	traffic, err := opts.traffic(engineOptions.Timeout)
+	sglangDriver, err := sglang.NewRuntime(&opts.sglang, opts.resize, opts.lease.wrap)
 	if err != nil {
 		return err
 	}
@@ -137,9 +99,10 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 		StandaloneOnly: !parents,
 	}
 	rec := &enginegroup.Reconciler{
-		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src, Engine: driver, Timeout: 2 * engineOptions.Timeout,
-		Traffic: traffic, Enabled: opts.resize,
-		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace, Port: opts.port, Gates: traffic},
+		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src,
+		Engines: map[string]recovery.Plugin{"vllm": vllmDriver, "sglang": sglangDriver},
+		Timeout: 2 * max(engineOptions.Timeout, opts.sglang.Timeout), Enabled: opts.resize,
+		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace},
 		Recorder: mgr.GetEventRecorder("iro-engine-group"),
 	}
 	affected := handler.EnqueueRequestsFromMapFunc(src.Affected)

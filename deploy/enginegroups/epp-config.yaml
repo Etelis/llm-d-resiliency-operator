@@ -1,0 +1,37 @@
+# EndpointPickerConfig for a pool of enrolled decode Pods.
+#
+# - The router is v1.1.0 or later and runs with --allow-experimental-plugins=true.
+# - The InferencePool target ports include the inference port of the engine.
+# - Label SGLang Pods with llm-d.ai/engine-type: sglang for the metrics extractor.
+# - Pod templates start with llm-d.ai/active-ports: "". IRO writes the admitted port.
+#
+# The health filter skips an endpoint after repeated failed scrapes or repeated
+# 502 and 503 responses. It keeps every candidate when all of them fail, so the
+# engine must refuse requests that it cannot serve.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: metrics-data-source
+  parameters:
+    interval: 200ms
+- type: core-metrics-extractor
+- type: endpoint-health-filter
+- type: queue-scorer
+- type: kv-cache-utilization-scorer
+- type: max-score-picker
+- type: single-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: metrics-data-source
+    extractors:
+    - pluginRef: core-metrics-extractor
+schedulingProfiles:
+- name: default
+  plugins:
+  # Filters that narrow the candidates belong after this one.
+  - pluginRef: endpoint-health-filter
+  - pluginRef: queue-scorer
+    weight: 1
+  - pluginRef: kv-cache-utilization-scorer
+    weight: 1
+  - pluginRef: max-score-picker

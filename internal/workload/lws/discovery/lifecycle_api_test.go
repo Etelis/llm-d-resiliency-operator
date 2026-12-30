@@ -29,7 +29,6 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	eg "github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginegroup"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
@@ -77,7 +76,7 @@ func checkEviction(t *testing.T, store client.Client) {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Image: "example.org/test"}}},
 	}
 	must(t, store.Create(ctx, pod))
-	pod.Annotations = map[string]string{d.Ports: "", d.GateID: gate.Stamp(group.UID, "drain", pod.UID, false)}
+	pod.Annotations = map[string]string{d.Ports: ""}
 	must(t, store.Update(ctx, pod))
 	pod.Status.Phase = corev1.PodRunning
 	pod.Status.PodIP = "10.0.0.2"
@@ -94,12 +93,13 @@ func checkEviction(t *testing.T, store client.Client) {
 	// The local API has no disruption controller. Supply its observed status explicitly.
 	pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DesiredHealthy: 1, ExpectedPods: 1}
 	must(t, store.Status().Update(ctx, pdb))
+	lead := api.Member{Pod: api.Ref{Name: "leader", UID: "leader"}, ContainerID: "leader"}
 	lost := api.Member{Slot: 1, Pod: d.Ref(pod), ContainerID: "original", Address: pod.Status.PodIP}
 	row := api.ReplicaStatus{
 		ReplicaBinding: api.ReplicaBinding{Size: 2, GroupKey: "a", Revision: "v1", LeaderPodName: "leader", LeaderPodUID: "leader"},
-		RouteID:        "reduced", Admitted: []api.Member{{Pod: api.Ref{Name: "leader", UID: "leader"}, ContainerID: "leader"}},
+		Admitted:       []api.Member{lead},
 		Pending: &api.Action{
-			Kind: r.Replace, ID: "replace", StartedAt: metav1.NowMicro(),
+			Kind: r.Replace, ID: "replace", Issued: true, StartedAt: metav1.NowMicro(),
 			Deadline: metav1.NewMicroTime(time.Now().Add(time.Minute)),
 		},
 		Excluded: &lost,
@@ -107,10 +107,10 @@ func checkEviction(t *testing.T, store client.Client) {
 	group.Status.Replicas = []api.ReplicaStatus{row}
 	must(t, store.Status().Update(ctx, group))
 	replica := &r.Replica{EngineGroup: group, State: row}
-	view := &r.Topology{Stable: true, Gated: true, Isolated: true, Target: r.Target{Recover: true, Endpoints: []r.Endpoint{
-		{}, {Member: lost, IP: pod.Status.PodIP, Stamp: pod.Annotations[d.GateID], ResourceVersion: pod.ResourceVersion},
+	view := &r.Topology{Stable: true, Isolated: true, Target: r.Target{Recover: true, Endpoints: []r.Endpoint{
+		{Member: lead, IP: "10.0.0.1", PortsSet: true}, {Member: lost, PortsSet: true, ResourceVersion: pod.ResourceVersion},
 	}}}
-	ops := &d.Operations{Client: store, Reader: store, Namespace: group.Namespace, Port: 8200}
+	ops := &d.Operations{Client: store, Reader: store, Namespace: group.Namespace}
 	err := ops.Replace(ctx, replica, view)
 	if !apierrors.IsTooManyRequests(err) || !apierrors.HasStatusCause(err, policyv1.DisruptionBudgetCause) {
 		t.Fatalf("unhealthy Pod escaped the budget: %v", err)
@@ -131,13 +131,11 @@ func checkEviction(t *testing.T, store client.Client) {
 	view.Target.Endpoints[1].ResourceVersion = pod.ResourceVersion
 	lost.Pod.UID = "different-uid"
 	view.Target.Endpoints[1].Member = lost
-	view.Target.Endpoints[1].Stamp = gate.Stamp(group.UID, "drain", lost.Pod.UID, false)
 	if err := ops.Replace(ctx, replica, view); !apierrors.IsConflict(err) {
 		t.Fatalf("stale UID: %v", err)
 	}
 	lost.Pod.UID = pod.UID
 	view.Target.Endpoints[1].Member = lost
-	view.Target.Endpoints[1].Stamp = pod.Annotations[d.GateID]
 	must(t, ops.Replace(ctx, replica, view))
 	if err := store.Get(ctx, key, pod); !apierrors.IsNotFound(err) && (err != nil || pod.DeletionTimestamp == nil) {
 		t.Fatalf("permitted eviction failed: %v", err)
@@ -150,9 +148,11 @@ type capacitySource struct {
 	eg.Operations
 	client.Reader
 	inventory r.Inventory
+	withdrawn bool
 }
 
-func (*capacitySource) Withdraw(context.Context, *r.Replica) (bool, error) {
+func (src *capacitySource) Withdraw(context.Context, *r.Replica) (bool, error) {
+	src.withdrawn = true
 	return true, nil
 }
 
@@ -175,7 +175,7 @@ func checkCapacity(t *testing.T, store client.Client) {
 			LeaderPodUID: types.UID(name), GroupIndex: intstr.FromInt(index), Size: 32, Revision: "r1",
 		})
 	}
-	rec := &eg.Reconciler{Source: src, Ops: src, Client: store, Reader: store, Namespace: group.Namespace}
+	rec := &eg.Reconciler{Source: src, Ops: src, Client: store, Reader: store, Namespace: group.Namespace, Enabled: true}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)}
 	_, err := rec.Reconcile(ctx, req)
 	must(t, err)
@@ -186,15 +186,10 @@ func checkCapacity(t *testing.T, store client.Client) {
 		!meta.IsStatusConditionTrue(status.Conditions, "Blocked") || src.inventory.Unmanaged != leaders-count {
 		t.Fatalf("absent or incorrect enrollment limit: %d rows, %+v", count, status.Conditions)
 	}
-	// An existing repair can still advance with a new, lexically earlier leader.
+	// An existing retirement still advances with a new, lexically earlier leader.
 	row := &status.Replicas[0]
 	fillCheckpoint(row)
-	row.Retirement = nil
-	row.GrowthClaim = ""
-	row.Pending = &api.Action{
-		Kind: r.Withdraw, ID: "withdraw", OfferID: row.RouteID,
-		StartedAt: metav1.NowMicro(), Deadline: metav1.NewMicroTime(time.Now().Add(time.Minute)),
-	}
+	row.Retirement.IsolatedPodUIDs = nil
 	must(t, store.Status().Update(ctx, group))
 	first := src.inventory.Leaders[0]
 	src.inventory.Leaders = append([]api.ReplicaBinding{{
@@ -204,10 +199,10 @@ func checkCapacity(t *testing.T, store client.Client) {
 	must(t, err)
 	must(t, store.Get(ctx, req.NamespacedName, group))
 	if len(status.Replicas) != count || status.Replicas[0].LeaderPodUID != first.LeaderPodUID ||
-		status.Replicas[0].DrainID != "withdraw" || !meta.IsStatusConditionTrue(status.Conditions, "EnrollmentLimited") {
-		t.Fatal("overflow displaced or blocked an existing repair")
+		!src.withdrawn || !meta.IsStatusConditionTrue(status.Conditions, "EnrollmentLimited") {
+		t.Fatal("overflow displaced or blocked an existing retirement")
 	}
-	t.Log("existing withdrawal completed under overflow")
+	t.Log("existing retirement advanced under overflow")
 	for i := range status.Replicas {
 		status.Replicas[i] = api.ReplicaStatus{
 			ReplicaBinding: status.Replicas[i].ReplicaBinding, Conditions: status.Replicas[i].Conditions,
@@ -232,25 +227,23 @@ func checkCapacity(t *testing.T, store client.Client) {
 func fillCheckpoint(row *api.ReplicaStatus) {
 	uid := func(slot int32) types.UID { return types.UID(fmt.Sprintf("%064d", slot)) }
 	actionID := strings.Repeat("x", 36)
+	opaque := `"` + strings.Repeat("s", 8190) + `"`
 	row.Retirement = &api.Retirement{ID: actionID}
 	row.GrowthClaim = api.GrowthAdmitted
-	row.RouteID = actionID
-	row.MembershipEpoch = strings.Repeat("e", 128)
-	row.RosterDigest = strings.Repeat("d", 64)
+	row.Engine, row.Version, row.EngineState = "sglang", r.Version, opaque
 	now := metav1.NowMicro()
 	row.IncidentDeadline = &now
 	row.AttemptsRemaining = 6
-	row.RouteProof = &api.RouteProof{StartedAt: now, ExpiresAt: metav1.NewMicroTime(now.Add(time.Minute))}
-	row.LastCommandID = strings.Repeat("y", 36)
+	row.VerifiedAt = &now
 	row.Pending = &api.Action{
-		Kind: r.Drain, ID: strings.Repeat("z", 36), Issued: true,
+		Kind: r.Command, ID: strings.Repeat("z", 36), Issued: true, Payload: opaque, Disruptive: true,
 		StartedAt: metav1.NowMicro(), Deadline: metav1.NewMicroTime(time.Now().Add(time.Minute)),
 	}
 	for slot := int32(0); slot <= row.Size; slot++ {
 		member := api.Member{
 			Slot: slot, Pod: api.Ref{Name: strings.Repeat("n", 253), UID: uid(slot)},
 			Address: strings.Repeat("a", 45), ContainerID: strings.Repeat("c", 256),
-			Instance: strings.Repeat("i", 128), LauncherID: strings.Repeat("l", 128), RestartCount: 2147483647,
+			Port: 65535, RestartCount: 2147483647,
 		}
 		if slot == 0 {
 			member.Pod = api.Ref{Name: row.LeaderPodName, UID: row.LeaderPodUID}

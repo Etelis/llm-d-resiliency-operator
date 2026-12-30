@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,24 +18,23 @@ import (
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
-	"github.com/llm-d/llm-d-resiliency-operator/internal/routing/gate"
 )
 
+// Operations changes the membership metadata of individual Pods. A closed
+// port stops new picks once the picker sees it. It cannot show that the
+// engine is idle or that the picker has observed the change.
 type Operations struct {
 	client.Client
 	Reader    client.Reader
 	Namespace string
-	Port      int
-	Gates     interface {
-		Withdrawn(context.Context, *r.Replica) error
-	}
 }
 
 var ErrUnsafe = errors.New("unverified Pod operation")
 
-func (ops *Operations) guard(ctx context.Context, group *r.Replica) error {
-	if group.UID == "" || group.ResourceVersion == "" || group.Namespace != ops.Namespace || ops.Port <= 0 || ops.Port > 65535 ||
-		group.State.Pending == nil || group.State.Pending.ID == "" {
+func (ops *Operations) guard(ctx context.Context, group *r.Replica, inherited *api.Member) error {
+	action := group.State.Pending
+	if group.UID == "" || group.ResourceVersion == "" || group.Namespace != ops.Namespace ||
+		inherited == nil && (action == nil || action.ID == "" || !action.Issued) {
 		return ErrUnsafe
 	}
 	current := &api.EngineGroup{}
@@ -46,11 +44,27 @@ func (ops *Operations) guard(ctx context.Context, group *r.Replica) error {
 	if current.UID != group.UID || current.ResourceVersion != group.ResourceVersion {
 		return ErrChanging
 	}
+	if inherited != nil {
+		// The recorded publication itself authorizes its conditional close.
+		// Never replace an unrelated in-flight action with a synthetic one.
+		for i := range current.Status.Replicas {
+			st := &current.Status.Replicas[i]
+			if st.ReplicaBinding == group.State.ReplicaBinding && st.Retirement == nil &&
+				current.DeletionTimestamp == nil && st.Engine == group.State.Engine && st.Model == group.State.Model {
+				if member := recorded(st, inherited.Slot); member != nil && *member == *inherited {
+					return nil
+				}
+			}
+		}
+		return ErrChanging
+	}
 	return nil
 }
 
-func (ops *Operations) patch(ctx context.Context, group *r.Replica, ep *r.Endpoint, stamp, ports string) error {
-	if ep.ResourceVersion == "" || ep.Member.Pod.UID == "" || stamp == "" {
+func (ops *Operations) patch(ctx context.Context, group *r.Replica, ep *r.Endpoint, ports string,
+	inherited *api.Member,
+) error {
+	if ep.ResourceVersion == "" || ep.Member.Pod.UID == "" || ep.Member.Pod.Name == "" || !ep.PortsSet {
 		return ErrUnsafe
 	}
 	data, err := json.Marshal([]map[string]string{
@@ -58,143 +72,178 @@ func (ops *Operations) patch(ctx context.Context, group *r.Replica, ep *r.Endpoi
 		{"op": "test", "path": "/metadata/resourceVersion", "value": ep.ResourceVersion},
 		{"op": "test", "path": "/metadata/annotations/llm-d.ai~1active-ports", "value": ep.Ports},
 		{"op": "replace", "path": "/metadata/annotations/llm-d.ai~1active-ports", "value": ports},
-		{"op": "add", "path": "/metadata/annotations/iro.llm-d.ai~1route-id", "value": stamp},
 	})
 	if err != nil {
 		return err
 	}
-	if err := ops.guard(ctx, group); err != nil {
+	if err := ops.guard(ctx, group, inherited); err != nil {
 		return err
 	}
 	obj := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: ep.Member.Pod.Name, Namespace: ops.Namespace}}
 	return ops.Patch(ctx, obj, client.RawPatch(types.JSONPatchType, data))
 }
 
-func matches(member *api.Member, ep *r.Endpoint) bool {
-	expected := *member
-	expected.Instance, expected.LauncherID = "", ""
-	return expected == ep.Member && ep.IP != ""
+// portValue is explicit for a closed Pod. An absent annotation serves every port.
+func portValue(member *api.Member) string {
+	if member.Port == 0 {
+		return ""
+	}
+	return strconv.Itoa(int(member.Port))
 }
 
-// Route changes one Pod per fresh read. It reports done only after observing
-// every change, including the inactive gates needed to fence old writers.
-func (ops *Operations) Route(ctx context.Context, group *r.Replica, topology *r.Topology, advertise bool) (bool, error) {
-	status := &group.State
-	action := status.Pending
-	if advertise && (action == nil || action.Kind != r.Resume || !action.Issued) ||
-		!topology.Isolated || !topology.Stable || !topology.Gated || !topology.Target.Recover || group.DeletionTimestamp != nil ||
-		action == nil || action.ID == "" || action.Kind != r.Resume && action.Kind != r.Drain &&
-		action.Kind != r.Verify && action.Kind != r.Bootstrap {
-		return false, ErrUnsafe
-	}
-	if action.Kind == r.Drain && status.Excluded != nil && (!action.Issued || status.GrowthClaim != api.GrowthAdmitted) {
-		return false, ErrUnsafe
-	}
-	bootstrap := action.Kind == r.Verify || action.Kind == r.Bootstrap
-	if bootstrap && (action.ID != status.DrainID || status.RouteID != "" || status.GrowthClaim != "") {
-		return false, ErrUnsafe
-	}
-	open := action.Kind == r.Resume
-	target := &topology.Target
-	members := status.Admitted
-	if action.Kind == r.Bootstrap {
-		members = action.Joining
-	}
-	if open && (len(status.Admitted) == 0 || status.DrainID == "" || status.RouteID != "") {
-		return false, ErrUnsafe
-	}
-	for i := range target.Endpoints {
-		ep := &target.Endpoints[i]
-		if ep.Absent && ep.IP == "" && ep.Stamp == "" && ep.Ports == "" && (open || action.Kind == r.Drain) &&
-			status.Excluded != nil && int(status.Excluded.Slot) == i {
-			continue
+func matches(member *api.Member, ep *r.Endpoint) bool {
+	expected := *member
+	expected.Port = 0
+	return expected == ep.Member && member.ContainerID != ""
+}
+
+// roster indexes the admitted members by slot and rejects any overlap.
+func roster(status *api.ReplicaStatus, endpoints []r.Endpoint) ([]*api.Member, error) {
+	slots := make([]*api.Member, len(endpoints))
+	for i := range status.Admitted {
+		m := &status.Admitted[i]
+		if m.Slot < 0 || int(m.Slot) >= len(slots) || slots[m.Slot] != nil || m.Pod.UID == "" || m.Port < 0 || m.Port > 65535 {
+			return nil, ErrUnsafe
 		}
-		admitted := slices.ContainsFunc(members, func(member api.Member) bool { return matches(&member, ep) })
-		lost := r.UnavailableMember(status)
-		if !admitted && status.Excluded == nil && action.Kind == r.Drain && lost != nil && int(lost.Slot) == i {
-			// Close the original Pod even while it terminates. A successor
-			// stays untouched. Gate proof is still required before shrinking.
-			if ep.Member.Pod.UID != lost.Pod.UID && (ep.Absent || ep.Member.Pod.UID != "") && ep.Stamp == "" && ep.Ports == "" {
-				continue
-			}
-			admitted = ep.Member.Pod == lost.Pod && ep.IP == ""
+		slots[m.Slot] = m
+	}
+	if lost := status.Excluded; lost != nil &&
+		(lost.Slot < 1 || int(lost.Slot) >= len(slots) || slots[lost.Slot] != nil || lost.Pod.UID == "") {
+		return nil, ErrUnsafe
+	}
+	if len(status.Admitted) == 0 || slots[0] == nil {
+		return nil, ErrUnsafe
+	}
+	for i := range endpoints {
+		if int(endpoints[i].Member.Slot) != i {
+			return nil, ErrUnsafe
 		}
-		if !admitted && (status.Excluded == nil || int(status.Excluded.Slot) != i || ep.Ports != "") {
+	}
+	return slots, nil
+}
+
+func authorized(group *r.Replica, view *r.Topology, kind string) bool {
+	action := group.State.Pending
+	return action != nil && action.Kind == kind && action.ID != "" && action.Issued && group.DeletionTimestamp == nil &&
+		view.Isolated && view.Stable && view.Target.Recover
+}
+
+// Route advertises the admitted members on their recorded ports. It changes
+// at most one Pod per fresh topology and closes ports before opening any.
+// Success means that topology already carried the whole membership.
+// With advertise=false it can only close one inherited offer after a restart.
+func (ops *Operations) Route(ctx context.Context, group *r.Replica, view *r.Topology, advertise bool) (bool, error) {
+	if !advertise {
+		member := r.InheritedOffer(&group.State, &view.Target)
+		if member == nil || view.Mode != api.Recover || !view.Target.Recover || !view.Isolated ||
+			view.Owner.UID != group.Spec.Set.UID || group.Spec.Set.UID == "" || group.DeletionTimestamp != nil {
 			return false, ErrUnsafe
 		}
-		if open && !admitted {
+		return false, ops.patch(ctx, group, &view.Target.Endpoints[member.Slot], "", member)
+	}
+	if !authorized(group, view, r.Publish) {
+		return false, ErrUnsafe
+	}
+	endpoints := view.Target.Endpoints
+	members, err := roster(&group.State, endpoints)
+	if err != nil {
+		return false, err
+	}
+	changed := false
+	for i := range endpoints {
+		ep, member := &endpoints[i], members[i]
+		if member != nil && matches(member, ep) && ep.IP != "" {
 			continue
 		}
-		if !admitted && action.Kind == r.Drain && ep.Stamp == "" &&
-			(len(action.Joining) != 1 || !matches(&action.Joining[0], ep)) {
+		changed = changed || member != nil
+		if ep.Absent || ep.PortsSet && ep.Ports == "" {
 			continue
 		}
-		desired := gate.Stamp(group.UID, action.ID, ep.Member.Pod.UID, open)
-		if open && !action.Issued {
-			desired = gate.ProbeStamp(group.UID, action.ID, ep.Member.Pod.UID)
+		if member == nil {
+			member = group.State.Excluded
 		}
-		port := strconv.Itoa(ops.Port)
-		if ep.Stamp == desired {
-			switch {
-			case open && action.Issued && ep.Ports == port, ep.Ports == "" && !advertise:
-				continue
-			case advertise && ep.Ports == "":
-				return false, ops.patch(ctx, group, ep, desired, port)
-			default:
-				return false, ErrUnsafe
-			}
+		// A restart keeps the Pod and its annotation, so the port recorded for
+		// the old process is closed. Another UID or value is a different offer.
+		if member == nil || member.Slot != ep.Member.Slot || member.Pod != ep.Member.Pod ||
+			!ep.PortsSet || ep.Ports != portValue(member) {
+			return false, r.ErrOfferChanged
 		}
-		if advertise {
-			return false, ErrUnsafe
+		return false, ops.patch(ctx, group, ep, "", nil)
+	}
+	if changed {
+		return false, ErrChanging
+	}
+	for i := range endpoints {
+		ep, member := &endpoints[i], members[i]
+		if member == nil {
+			continue
 		}
-		if bootstrap {
-			if ep.Ports != "" || ep.Stamp != "" || !admitted {
-				return false, ErrUnsafe
-			}
-			return false, ops.patch(ctx, group, ep, desired, "")
+		desired := portValue(member)
+		switch {
+		case !ep.PortsSet || ep.Ports != desired && ep.Ports != "":
+			return false, r.ErrOfferChanged
+		case ep.Ports != desired:
+			return false, ops.patch(ctx, group, ep, desired, nil)
 		}
-		expected := ""
-		if open {
-			expected = gate.Stamp(group.UID, status.DrainID, ep.Member.Pod.UID, false)
-			if action.Issued {
-				expected = gate.ProbeStamp(group.UID, action.ID, ep.Member.Pod.UID)
-			}
-		}
-		if !open && admitted {
-			expected = gate.Stamp(group.UID, status.RouteID, ep.Member.Pod.UID, true)
-		}
-		if !open && !admitted && gate.ClosedFor(ep.Stamp, group.UID, ep.Member.Pod.UID) {
-			expected = ep.Stamp
-		}
-		if ep.Stamp != expected || open && ep.Ports != "" || !open && admitted && ep.Ports != strconv.Itoa(ops.Port) {
-			return false, ErrUnsafe
-		}
-		return false, ops.patch(ctx, group, ep, desired, "")
+	}
+	if err := ops.confirmPorts(ctx, group, endpoints); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
+// A supplied view may already be stale even when it needs no patch. Success
+// covers only the metadata re-read here, never the picker's observation.
+func (ops *Operations) confirmPorts(ctx context.Context, group *r.Replica, endpoints []r.Endpoint) error {
+	for i := range endpoints {
+		ep := &endpoints[i]
+		old := recorded(&group.State, ep.Member.Slot)
+		if old == nil || old.Pod.Name == "" {
+			return ErrUnsafe
+		}
+		pod := &corev1.Pod{}
+		err := ops.Reader.Get(ctx, client.ObjectKey{Namespace: ops.Namespace, Name: old.Pod.Name}, pod)
+		if ep.Absent && apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		ports, set := pod.Annotations[Ports]
+		if pod.UID != ep.Member.Pod.UID || pod.ResourceVersion != ep.ResourceVersion || !set || ports != ep.Ports {
+			return ErrChanging
+		}
+	}
+	return ops.guard(ctx, group, nil)
+}
+
+// Replace requests eviction of the exact excluded Pod while its peers serve.
 func (ops *Operations) Replace(ctx context.Context, group *r.Replica, view *r.Topology) error {
 	status := &group.State
-	lost, action := status.Excluded, status.Pending
-	endpoints := view.Target.Endpoints
-	if !view.Isolated || !view.Stable || !view.Gated || !view.Target.Recover || group.DeletionTimestamp != nil ||
-		status.RouteID == "" || status.GrowthClaim != "" || action == nil || action.Kind != r.Replace || lost == nil ||
-		lost.Slot < 1 || int(lost.Slot) >= len(endpoints) ||
-		len(status.Admitted)+1 != len(endpoints) || lost.Pod.UID == group.State.LeaderPodUID {
+	lost, endpoints := status.Excluded, view.Target.Endpoints
+	if !authorized(group, view, r.Replace) || status.GrowthClaim != "" || lost == nil {
 		return ErrUnsafe
 	}
-	ep := &endpoints[lost.Slot]
-	if !matches(lost, ep) || ep.Ports != "" || ep.ResourceVersion == "" || lost.Pod.UID == "" ||
-		!gate.ClosedFor(ep.Stamp, group.UID, ep.Member.Pod.UID) {
+	members, err := roster(status, endpoints)
+	if err != nil || len(status.Admitted)+1 != len(endpoints) {
 		return ErrUnsafe
 	}
-	for _, member := range status.Admitted {
-		if member.Pod.UID == lost.Pod.UID || member.Slot == lost.Slot {
+	for i, member := range members {
+		ep := &endpoints[i]
+		if member == nil {
+			continue
+		}
+		if member.Pod.UID == lost.Pod.UID || !matches(member, ep) || ep.IP == "" || !ep.PortsSet || ep.Ports != portValue(member) {
 			return ErrUnsafe
 		}
 	}
-	if err := ops.guard(ctx, group); err != nil {
+	ep := &endpoints[lost.Slot]
+	// The Pod was removed from the group, whichever process runs in it now.
+	if ep.Absent || ep.Member.Pod != lost.Pod || !ep.PortsSet || ep.Ports != "" || ep.ResourceVersion == "" ||
+		lost.Pod.UID == status.LeaderPodUID {
+		return ErrUnsafe
+	}
+	if err := ops.guard(ctx, group, nil); err != nil {
 		return err
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: lost.Pod.Name, Namespace: ops.Namespace}}
@@ -206,55 +255,60 @@ func (ops *Operations) Replace(ctx context.Context, group *r.Replica, view *r.To
 	})
 }
 
-// Withdraw closes only the recorded offer, including after a partial drain.
+// Withdraw closes the recorded ports of every participant it can still name,
+// even when another one is missing or was changed by a different writer.
+// Success is a fresh read of closed metadata on every remaining Pod.
 func (ops *Operations) Withdraw(ctx context.Context, group *r.Replica) (bool, error) {
-	action := group.State.Pending
-	if action == nil || action.Kind != r.Withdraw || action.OfferID == "" || action.ID == "" ||
-		group.State.RouteID != "" && group.State.RouteID != action.OfferID ||
-		len(group.State.Admitted) == 0 {
+	action, status := group.State.Pending, &group.State
+	if action == nil || action.Kind != r.Withdraw || action.ID == "" || !action.Issued {
+		return false, ErrUnsafe
+	}
+	if len(status.Admitted) == 0 && status.Excluded == nil {
 		return false, ErrUnsafe
 	}
 	var blocked error
 	changed := false
-	for _, member := range group.State.Admitted {
-		if member.Pod.UID == "" || member.Pod.Name == "" {
-			blocked = ErrUnsafe
-			continue
-		}
-		pod := &corev1.Pod{}
-		err := ops.Reader.Get(ctx, client.ObjectKey{Namespace: ops.Namespace, Name: member.Pod.Name}, pod)
-		if apierrors.IsNotFound(err) || err == nil && pod.UID != member.Pod.UID {
-			continue
-		}
+	withdraw := func(member *api.Member) {
+		wrote, err := ops.withdraw(ctx, group, member)
+		changed = changed || wrote
 		if err != nil {
 			blocked = err
-			continue
 		}
-		ports, has := pod.Annotations[Ports]
-		stamp := pod.Annotations[GateID]
-		desired := gate.Stamp(group.UID, action.ID, pod.UID, false)
-		if stamp == desired && has && ports == "" {
-			continue
-		}
-		offered := gate.Stamp(group.UID, action.OfferID, pod.UID, true)
-		candidate := group.State.RouteID == "" && stamp == gate.ProbeStamp(group.UID, action.OfferID, pod.UID) && ports == ""
-		previous := group.State.DrainID
-		closed := previous != "" && stamp == gate.Stamp(group.UID, previous, pod.UID, false) && ports == ""
-		if !has || pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.State.GroupKey ||
-			stamp != offered && !closed && !candidate {
-			blocked = r.ErrOfferChanged
-			continue
-		}
-		ep := &r.Endpoint{Member: member, Ports: ports, ResourceVersion: pod.ResourceVersion}
-		if err := ops.patch(ctx, group, ep, desired, ""); err != nil {
-			blocked = err
-			continue
-		}
-		changed = true
 	}
-	if changed || blocked != nil || ops.Gates == nil {
-		return false, blocked
+	for i := range status.Admitted {
+		withdraw(&status.Admitted[i])
 	}
-	// A missing Pod or successor UID cannot acknowledge the original gate.
-	return ops.Gates.Withdrawn(ctx, group) == nil, nil
+	// Retirement can interrupt the publish that would have closed this Pod.
+	if status.Excluded != nil {
+		withdraw(status.Excluded)
+	}
+	return !changed && blocked == nil, blocked
+}
+
+func (ops *Operations) withdraw(ctx context.Context, group *r.Replica, member *api.Member) (bool, error) {
+	if member.Pod.UID == "" || member.Pod.Name == "" {
+		return false, ErrUnsafe
+	}
+	pod := &corev1.Pod{}
+	err := ops.Reader.Get(ctx, client.ObjectKey{Namespace: ops.Namespace, Name: member.Pod.Name}, pod)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ports, set := pod.Annotations[Ports]
+	if set && ports == "" {
+		return false, nil
+	}
+	// The recorded offer gives no authority over a successor of this Pod.
+	if !set || pod.UID != member.Pod.UID || ports != portValue(member) ||
+		pod.Labels[SetLabel] != group.Spec.LWS.Name || pod.Labels[KeyLabel] != group.State.GroupKey {
+		return false, r.ErrOfferChanged
+	}
+	ep := &r.Endpoint{Member: *member, Ports: ports, PortsSet: set, ResourceVersion: pod.ResourceVersion}
+	if err := ops.patch(ctx, group, ep, "", nil); err != nil {
+		return false, err
+	}
+	return true, nil
 }

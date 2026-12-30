@@ -28,6 +28,13 @@ import (
 	d "github.com/llm-d/llm-d-resiliency-operator/internal/workload/lws/discovery"
 )
 
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func owner(obj client.Object, kind, version string) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{
 		Kind: kind, APIVersion: version, Name: obj.GetName(), UID: obj.GetUID(),
@@ -90,7 +97,7 @@ func leader(index int) *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, UID: types.UID(name), Namespace: "serving",
 			Labels: map[string]string{
-				d.SetLabel: "deepseek-decode", d.RuntimeLabel: "gated",
+				d.SetLabel:   "deepseek-decode",
 				d.IndexLabel: "0", d.KeyLabel: "k-" + name, d.GroupLabel: strconv.Itoa(index),
 				d.RevisionLabel: "v2",
 			}, Annotations: map[string]string{d.Ports: ""},
@@ -201,7 +208,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 		t.Fatal("one leader expected")
 	}
 	topology, err := rec.Inspect(ctx, &groups[0])
-	if err != nil || !topology.Isolated || !topology.Gated || !topology.Stable ||
+	if err != nil || !topology.Isolated || !topology.Target.Recover || !topology.Stable ||
 		topology.Target.Endpoints[1].Member.Pod.UID != "worker" {
 		t.Fatalf("%+v %v", topology, err)
 	}

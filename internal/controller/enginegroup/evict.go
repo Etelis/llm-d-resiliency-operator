@@ -17,10 +17,6 @@ import (
 // Persist backoff because another replica's watch event can wake this key immediately.
 func (rec *Reconciler) evict(ctx context.Context, job *work, view *r.Topology, cfg *r.Config) error {
 	action := job.State.Pending
-	if next := action.EvictionRetryAt; next != nil && time.Now().Before(next.Time) {
-		job.delay = min(cfg.ObservationInterval, time.Until(next.Time))
-		return nil
-	}
 	err := rec.Ops.Replace(ctx, &job.Replica, view)
 	reason := "EvictionDeferred"
 	switch {
@@ -35,7 +31,7 @@ func (rec *Reconciler) evict(ctx context.Context, job *work, view *r.Topology, c
 	case apierrors.IsConflict(err):
 		reason = "EvictionConflict"
 	case !apierrors.IsTooManyRequests(err):
-		return retry(err)
+		return err
 	}
 	seconds, _ := apierrors.SuggestsClientDelay(err)
 	wait := max(cfg.ObservationInterval, 5*time.Second, time.Duration(seconds)*time.Second)

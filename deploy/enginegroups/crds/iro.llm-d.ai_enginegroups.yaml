@@ -196,10 +196,6 @@ spec:
                               type: string
                             containerID:
                               type: string
-                            instance:
-                              type: string
-                            launcherID:
-                              type: string
                             pod:
                               properties:
                                 name:
@@ -216,6 +212,10 @@ spec:
                                 - name
                                 - uid
                               type: object
+                            port:
+                              description: Port is zero for participants that do not serve traffic.
+                              format: int32
+                              type: integer
                             restartCount:
                               format: int32
                               type: integer
@@ -290,17 +290,16 @@ spec:
                         x-kubernetes-list-map-keys:
                           - type
                         x-kubernetes-list-type: map
-                      drainID:
+                      engine:
+                        type: string
+                      engineState:
+                        maxLength: 8192
                         type: string
                       excluded:
                         properties:
                           address:
                             type: string
                           containerID:
-                            type: string
-                          instance:
-                            type: string
-                          launcherID:
                             type: string
                           pod:
                             properties:
@@ -318,6 +317,10 @@ spec:
                               - name
                               - uid
                             type: object
+                          port:
+                            description: Port is zero for participants that do not serve traffic.
+                            format: int32
+                            type: integer
                           restartCount:
                             format: int32
                             type: integer
@@ -344,15 +347,12 @@ spec:
                         minLength: 1
                         type: string
                       growthClaim:
-                        description: GrowthClaim counts planned disruptions only. A pending claim never closes gates.
                         enum:
                           - Pending
                           - Admitted
                         type: string
                       incidentDeadline:
                         format: date-time
-                        type: string
-                      lastCommandID:
                         type: string
                       leaderPodName:
                         minLength: 1
@@ -364,41 +364,28 @@ spec:
                           intent and helps make sure that UIDs and names do not get conflated.
                         minLength: 1
                         type: string
-                      membershipEpoch:
+                      model:
                         type: string
                       pendingAction:
                         properties:
-                          completed:
-                            items:
-                              format: int32
-                              type: integer
-                            type: array
                           deadline:
                             format: date-time
                             type: string
+                          disruptive:
+                            type: boolean
                           evictionRetryAt:
                             format: date-time
-                            type: string
-                          expectedEpoch:
                             type: string
                           id:
                             type: string
                           issued:
-                            description: |-
-                              Issued precedes command dispatch or the first gate write for planned growth.
-                              Gate patches can be retried. An ambiguous command requires evidence.
                             type: boolean
                           joining:
-                            description: Joining holds only unadmitted identities. Bootstrap pins all slots and growth pins one.
                             items:
                               properties:
                                 address:
                                   type: string
                                 containerID:
-                                  type: string
-                                instance:
-                                  type: string
-                                launcherID:
                                   type: string
                                 pod:
                                   properties:
@@ -416,6 +403,10 @@ spec:
                                     - name
                                     - uid
                                   type: object
+                                port:
+                                  description: Port is zero for participants that do not serve traffic.
+                                  format: int32
+                                  type: integer
                                 restartCount:
                                   format: int32
                                   type: integer
@@ -430,39 +421,20 @@ spec:
                             type: array
                           kind:
                             enum:
-                              - Bootstrap
-                              - Drain
-                              - Pause
-                              - ScaleDown
-                              - Verify
-                              - Resume
+                              - Command
+                              - Publish
                               - Replace
-                              - ScaleUp
                               - Withdraw
                             type: string
-                          launchAuthorized:
-                            type: boolean
-                          offerID:
+                          payload:
+                            description: Payload is the selected engine's immutable JSON command.
+                            maxLength: 8192
                             type: string
-                          participants:
-                            items:
-                              format: int32
-                              type: integer
-                            type: array
                           removing:
-                            description: Removing is a worker slot in the pinned admitted roster. Zero means no removal.
                             format: int32
-                            minimum: 1
                             type: integer
-                          retrySlots:
-                            items:
-                              format: int32
-                              type: integer
-                            type: array
                           startedAt:
                             format: date-time
-                            type: string
-                          targetDigest:
                             type: string
                         required:
                           - deadline
@@ -473,7 +445,7 @@ spec:
                       retirement:
                         properties:
                           id:
-                            description: ID authorizes only the compensating close of this replica's recorded offer.
+                            description: ID authorizes only the compensating close of the recorded route.
                             type: string
                           isolatedPodUIDs:
                             description: IsolatedPodUIDs records independently verified exits or isolation of original participants.
@@ -492,24 +464,6 @@ spec:
                       revision:
                         minLength: 1
                         type: string
-                      rosterDigest:
-                        type: string
-                      routeID:
-                        description: RouteID identifies the last verified admission of the current members.
-                        type: string
-                      routeProof:
-                        description: RouteProof is the last successful public probe of this route and roster.
-                        properties:
-                          expiresAt:
-                            format: date-time
-                            type: string
-                          startedAt:
-                            format: date-time
-                            type: string
-                        required:
-                          - expiresAt
-                          - startedAt
-                        type: object
                       size:
                         format: int32
                         maximum: 256
@@ -520,6 +474,12 @@ spec:
                           format: int32
                           type: integer
                         type: array
+                      verifiedAt:
+                        format: date-time
+                        type: string
+                      version:
+                        format: int32
+                        type: integer
                     required:
                       - groupIndex
                       - groupKey

@@ -5,7 +5,9 @@ package recovery
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strconv"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,18 +16,31 @@ import (
 )
 
 const (
+	EngineAnnotation = "iro.llm-d.ai/engine"
+	Version          = 1
+
 	Serving    = "Serving"
 	Waiting    = "Waiting"
 	Diagnosing = "Diagnosing"
 	Paused     = "Paused"
-	Succeeded  = "Succeeded"
-	Running    = "Running"
-	Failed     = "Failed"
 	Missing    = "Missing"
 	Terminal   = "Terminal"
 	Unknown    = "Unknown"
-	Standby    = "Standby"
 	Starting   = "Starting"
+
+	Wait     = "Wait"
+	Block    = "Block"
+	Ready    = "Ready"
+	Commit   = "Commit"
+	Command  = "Command"
+	Replace  = "Replace"
+	Publish  = "Publish"
+	Withdraw = "Withdraw"
+)
+
+var (
+	ErrCheckpoint   = errors.New("invalid recovery checkpoint")
+	ErrOfferChanged = errors.New("routing changed")
 )
 
 // DrainPolicy describes a settled workload's allowance for planned interruptions.
@@ -53,8 +68,7 @@ type Replica struct {
 
 // Checkpointed reports whether a former participant can still affect recovery.
 func Checkpointed(st *api.ReplicaStatus) bool {
-	return st.Pending != nil || len(st.Admitted) > 0 || st.DrainID != "" || st.RouteID != "" ||
-		st.GrowthClaim != "" || st.Excluded != nil
+	return st.Pending != nil || len(st.Admitted) > 0 || st.GrowthClaim != "" || st.Excluded != nil || st.EngineState != ""
 }
 
 type Endpoint struct {
@@ -62,11 +76,9 @@ type Endpoint struct {
 	IP              string
 	ResourceVersion string
 	Ports           string
-	Stamp           string
-	// Absent means no Pod exists or its fresh, closed replacement has never been assigned a node.
-	Absent bool
-	// ReadInstance permits authenticated reads of an admitted rank in Observe mode.
-	ReadInstance string
+	PortsSet        bool
+	Absent          bool
+	Terminal        bool
 }
 
 type Topology struct {
@@ -76,66 +88,134 @@ type Topology struct {
 	Owner    metav1.OwnerReference
 	Stable   bool
 	Isolated bool
-	Gated    bool
 }
 
 type Target struct {
+	Engine    string
 	LookupID  string
 	Endpoints []Endpoint
 	Model     string
-	// Reject unsupported layouts for recovery while retaining status observation.
-	Recover bool
+	Recover   bool
 }
 
+// Same compares workload identity. LookupID is derived from the pending action.
 func (target *Target) Same(other *Target) bool {
-	if other == nil || target.Model != other.Model || target.Recover != other.Recover {
+	if other == nil || target.Model != other.Model || target.Engine != other.Engine ||
+		target.Recover != other.Recover {
 		return false
 	}
 	return slices.EqualFunc(target.Endpoints, other.Endpoints, func(a, b Endpoint) bool {
-		return a.IP == b.IP && a.Member == b.Member && a.ReadInstance == b.ReadInstance
+		return a.IP == b.IP && a.Member == b.Member && a.Absent == b.Absent && a.Terminal == b.Terminal
 	})
 }
 
 type Sample struct {
-	ActiveID        string
-	MembershipEpoch string
-	RosterDigest    string
-	TargetDigest    string
-	PauseID         string
-	AbsentID        string
-	Prepared        bool
-	Pristine        bool
-	Member          api.Member
-	State           string
-	CommandID       string
-	CommandState    string
-	LayoutVerified  bool
-	CanBootstrap    bool
-	// SuspectWorker is a reported worker slot, zero for no report and
-	// negative for an inconsistent report. Only Terminal proves a loss.
-	SuspectWorker int
+	Member api.Member
+	State  string
 }
 
 type Snapshot struct {
 	Expected int
 	Samples  []Sample
+	Engine   any
 }
 
 type Observation struct {
-	// Unstable means the workload is still scaling or rolling out.
-	Unstable bool
-	// Published is checked from live route metadata before each decision.
-	Published bool
-	Snapshot  *Snapshot
-	Started   time.Time
-	// Since begins the uninterrupted run of the same terminal identities.
-	Since time.Time
+	Snapshot *Snapshot
+	Started  time.Time
+	Since    time.Time
 }
 
-type Driver interface {
+// Input contains a fresh observation and the last durable plugin checkpoint.
+type Input struct {
+	Target    *Target
+	Snapshot  *Snapshot
+	State     *api.ReplicaStatus
+	Confirmed bool
+}
+
+// Decision proposes one effect or a checkpoint of verified native progress.
+type Decision struct {
+	Kind       string
+	Reason     string
+	State      string
+	Payload    string
+	Removing   int32
+	Joining    []api.Member
+	Disruptive bool
+	Admitted   []api.Member
+	Excluded   *api.Member
+}
+
+// Plugin keeps engine-specific state in versioned JSON. Plan must be pure.
+type Plugin interface {
 	Observe(context.Context, *Target) *Snapshot
-	Idle(context.Context, *Target, []api.Member) error
-	Dispatch(context.Context, *Target, *api.ReplicaStatus) error
-	Launch(context.Context, *Target, *api.ReplicaStatus) error
-	Verify(context.Context, *Target, []api.Member) error
+	Plan(Input) Decision
+	Dispatch(context.Context, Input) error
+	Verify(context.Context, Input, []api.Member) error
+}
+
+// SameMember compares a live identity with the checkpoint, ignoring its routing assignment.
+func SameMember(a, b *api.Member) bool {
+	left, right := *a, *b
+	left.Port, right.Port = 0, 0
+	return left == right
+}
+
+// InheritedOffer identifies a serving annotation that survived a container
+// restart. A missing Pod, an unresponsive engine or a new Pod is insufficient.
+func InheritedOffer(st *api.ReplicaStatus, target *Target) *api.Member {
+	inherited := func(old *api.Member) bool {
+		if old == nil || old.Slot < 0 || int(old.Slot) >= len(target.Endpoints) || old.Port <= 0 || old.Port > 65535 {
+			return false
+		}
+		ep := &target.Endpoints[old.Slot]
+		live := &ep.Member
+		return !ep.Absent && !ep.Terminal && ep.PortsSet && ep.Ports == strconv.Itoa(int(old.Port)) &&
+			old.Pod.UID != "" && old.Pod == live.Pod && old.Slot == live.Slot &&
+			old.ContainerID != "" && live.ContainerID != "" && old.ContainerID != live.ContainerID &&
+			live.RestartCount > old.RestartCount
+	}
+	for i := range st.Admitted {
+		if inherited(&st.Admitted[i]) {
+			return &st.Admitted[i]
+		}
+	}
+	if inherited(st.Excluded) {
+		return st.Excluded
+	}
+	return nil
+}
+
+// Published metadata is a membership check. It cannot prove a drained or healthy router.
+func Published(target *Target, members []api.Member) bool {
+	if len(members) == 0 {
+		return false
+	}
+	for i := range members {
+		m := &members[i]
+		if m.Slot < 0 || int(m.Slot) >= len(target.Endpoints) || target.Endpoints[m.Slot].Absent ||
+			!SameMember(&target.Endpoints[m.Slot].Member, m) {
+			return false
+		}
+	}
+	for i := range target.Endpoints {
+		ep := &target.Endpoints[i]
+		desired := ""
+		for _, member := range members {
+			if int(member.Slot) == i {
+				if member.Port > 0 {
+					desired = strconv.Itoa(int(member.Port))
+				}
+				break
+			}
+		}
+		if ep.Absent && ep.Member.Pod.UID == "" && desired == "" {
+			continue
+		}
+		if !ep.PortsSet || ep.Ports != desired {
+			return false
+		}
+	}
+	return true
 }

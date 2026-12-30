@@ -1,5 +1,5 @@
 # This profile assumes a NetworkPolicy-capable CNI with TCP endPort support.
-# Adapt the gateway selector and API/DNS ports to the namespace.
+# Adapt the gateway selector, the engine port and API/DNS ports to the namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -18,49 +18,35 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              iro.llm-d.ai/runtime: gated
+              iro.llm-d.ai/network: engine
       ports:
         - {protocol: TCP, port: 8000}
-        - {protocol: TCP, port: 8200}
-        - {protocol: TCP, port: 9256}
-    - to:
-        - podSelector:
-            matchLabels:
-              iro.llm-d.ai/gateway: "true"
-      ports:
-        - {protocol: TCP, port: 8080}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: iro-rank-ingress
+  name: iro-engine-ingress
 spec:
   podSelector:
     matchLabels:
-      iro.llm-d.ai/runtime: gated
+      iro.llm-d.ai/network: engine
   policyTypes: [Ingress]
   ingress:
+    # The gateway forwards requests and the picker scrapes metrics.
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: iro
-      ports:
-        - {protocol: TCP, port: 8000}
-        - {protocol: TCP, port: 8200}
-        - {protocol: TCP, port: 9256}
-    - from:
         - podSelector:
             matchLabels:
               iro.llm-d.ai/gateway: "true"
       ports:
-        - {protocol: TCP, port: 8200}
+        - {protocol: TCP, port: 8000}
     # Rank rendezvous and distributed transports use dynamic peer ports.
     - from:
         - podSelector:
             matchLabels:
-              iro.llm-d.ai/runtime: gated
+              iro.llm-d.ai/network: engine
       ports:
         - {protocol: TCP, port: 1, endPort: 7999}
-        - {protocol: TCP, port: 8001, endPort: 8199}
-        - {protocol: TCP, port: 8201, endPort: 9255}
-        - {protocol: TCP, port: 9257, endPort: 65535}
+        - {protocol: TCP, port: 8001, endPort: 65535}

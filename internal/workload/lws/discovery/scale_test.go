@@ -5,16 +5,12 @@ package discovery_test
 
 import (
 	"testing"
-	"testing/synctest"
-	"time"
 
 	autoscaling "k8s.io/api/autoscaling/v2"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
@@ -71,68 +67,4 @@ func TestScaleInProtectsBothOrdinals(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestSingleDrainRequiresSettledOwner(t *testing.T) {
-	for _, changed := range []string{"unset", "invalid", "rollout", "revision", "scale"} {
-		t.Run(changed, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				run := newGrowth(t)
-				run.until(r.Drain)
-				parent := d.Parent()
-				ctx := t.Context()
-				must(t, run.rec.Reader.Get(ctx, client.ObjectKey{Namespace: run.key.Namespace, Name: "deepseek"}, parent))
-				switch changed {
-				case "unset", "invalid":
-					annotations := parent.GetAnnotations()
-					delete(annotations, d.SingleDrainKey)
-					if changed == "invalid" {
-						annotations[d.SingleDrainKey] = "yes"
-					}
-					parent.SetAnnotations(annotations)
-				case "rollout":
-					must(t, unstructured.SetNestedField(parent.Object, int64(1), "status", "updatingSlices"))
-				case "revision":
-					must(t, unstructured.SetNestedField(parent.Object, "other", "status", "targetRevision"))
-				case "scale":
-					must(t, unstructured.SetNestedSlice(parent.Object, []any{map[string]any{
-						"name": "decode", "desiredReplicas": int64(2), "replicas": int64(1), "updatedReplicas": int64(1),
-					}}, "status", "roleStatuses"))
-				}
-				must(t, run.rec.Client.Update(ctx, parent))
-				for range 3 {
-					g := run.tick()
-					if g.State.Pending != nil || g.State.GrowthClaim != "" || g.State.RouteID == "" ||
-						why(g, "Blocked") != "WaitingForServingPeer" || !meta.IsStatusConditionTrue(g.State.Conditions, "Available") {
-						t.Fatalf("interrupted reduced service: %+v", g.State)
-					}
-				}
-			})
-		})
-	}
-}
-
-func TestPeriodicProofTracksGatewayLoss(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		run := newFlow(t)
-		g := run.until("AllMembersServing")
-		proof := g.State.RouteProof
-		if proof == nil || proof.ExpiresAt.Sub(proof.StartedAt.Time) != time.Minute {
-			t.Fatal("missing proof window")
-		}
-		run.badRoute = true
-		time.Sleep(time.Minute)
-		lost := run.tick()
-		if lost.State.RouteProof != nil || lost.Status.AvailableReplicas != 0 ||
-			!meta.IsStatusConditionPresentAndEqual(lost.Status.Conditions, "FullCapacity", metav1.ConditionUnknown) ||
-			lost.State.Pending != nil || lost.State.RouteID != g.State.RouteID {
-			t.Fatal("unknown gateway left stale service or closed an admitted route")
-		}
-		run.badRoute = false
-		restored := run.tick()
-		if restored.Status.AvailableReplicas != 1 || restored.State.RouteProof == nil ||
-			!restored.State.RouteProof.StartedAt.After(proof.ExpiresAt.Time) {
-			t.Fatal("fresh proof did not restore service")
-		}
-	})
 }
