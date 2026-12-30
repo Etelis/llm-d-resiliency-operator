@@ -1,7 +1,9 @@
 # Routing
 
 How IRO keeps a rank out of traffic without calling the router. The traffic router is the llm-d
-EndpointPicker (EPP); its configuration ships in `deploy/kubernetes/epp-config.yaml`.
+EndpointPicker (EPP). This page describes the single-group configuration in
+`deploy/kubernetes/epp-config.yaml`. The [namespace recovery proposal](../proposals/enginegroup-per-lws.md#routing-and-admission)
+uses a separate profile with the router's endpoint health filter.
 
 ## What it does
 
@@ -68,8 +70,9 @@ value changes. A Pod whose UID no longer matches the call is left alone.
 
 The deployment must satisfy three prerequisites:
 
-1. The vLLM image exposes `vllm:engine_healthy` on every per-rank API server. The pinned e2e image
-   (`913fccd`) does not; the metric comes from vLLM PR #55915.
+1. The image must expose `vllm:engine_healthy` on every per-rank API server. The pinned e2e image
+   (`913fccd`) and stock vLLM v0.36.0 lack the [proposed metric](https://github.com/vllm-project/vllm/pull/55915).
+   Without a sample this profile rejects every endpoint.
 2. The InferencePool target ports include every per-rank API port. An endpoint is a Pod IP plus a port, and a
    missing port hides that rank from the EPP.
 3. The EPP runs with experimental plugins enabled, and the Pod template sets `llm-d.ai/active-ports: ""`.
@@ -83,6 +86,10 @@ fails; a missing metric records an extraction error but does not clear the attri
 reported `1` and then stops reporting the metric, or whose scrape fails, therefore stays eligible. The filter
 fails closed only when the attribute was never sampled or is an explicit `0`; it cannot detect a stale cached
 value.
+
+Router v1.1.0 also offers an endpoint health filter. Running it first can remove an endpoint after
+repeated failed scrapes when a healthy alternative exists. It keeps all candidates when all appear
+unhealthy. A successful scrape that omits the metric can still leave a stale value.
 
 The extractor records the time of the last valid sample in `ScalarSample`, and `ScalarSample.FreshWithin` can
 check it. Closing the gap needs a filter that reads the sample instead of the cached attribute value, or an
@@ -98,8 +105,14 @@ llm-d.ai/active-ports: "8000,8001,8003"
 llm-d.ai/active-ports: ""
 ```
 
-The value is a sorted, comma-separated list of serving ports. An empty string closes the Pod; an absent
-annotation means every port. IRO always writes the annotation explicitly.
+The value is a sorted, comma-separated list of serving ports. An explicit empty string advertises no
+ports. Removing the annotation makes all configured target ports eligible for discovery. IRO writes
+the value explicitly. Treat a malformed value as unknown.
+
+The picker observes changes asynchronously. A successful patch cannot establish when every picker
+stopped selecting an endpoint, whether a client still has an open stream or whether the engine has
+stopped accepting work. See the [EngineGroup proposal](../proposals/enginegroup-per-lws.md#routing-and-admission)
+for how these limits affect recovery.
 
 ### Metric
 

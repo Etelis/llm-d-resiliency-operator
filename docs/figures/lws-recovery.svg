@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="455" viewBox="0 0 1000 455" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="100%" height="100%" rx="8" fill="#ffffff"/>
+<text x="32.0" y="42.0" font-size="20" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Who can change a replica?</text>
+<text x="32.0" y="66.0" font-size="13" fill="#5f6368" text-anchor="start" xml:space="preserve">The manager saves intent before an effect. The picker learns about membership and health independently.</text>
+<rect x="32.0" y="96.0" width="235.0" height="84.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<text x="46.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">EngineGroup status</text>
+<text x="46.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">One row per leader UID</text>
+<text x="46.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Roster, action and plugin state</text>
+<rect x="382.0" y="96.0" width="236.0" height="84.0" rx="6" fill="#e8f0fe" stroke="#1a73e8" stroke-width="2"/>
+<text x="396.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Controller</text>
+<text x="396.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Confirm and authorize</text>
+<text x="396.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Enforce disruption limits</text>
+<rect x="732.0" y="96.0" width="236.0" height="84.0" rx="6" fill="#e6f4ea" stroke="#1e8e3e" stroke-width="2"/>
+<text x="746.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Engine plugin</text>
+<text x="746.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Read observations and plan</text>
+<text x="746.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Issue and verify native actions</text>
+<path d="M 382.0 138.0 L 267.0 138.0" fill="none" stroke="#1a73e8" stroke-width="1.8"/>
+<polygon points="267.0,138.0 276.2,134.1 276.2,141.9" fill="#1a73e8"/>
+<text x="324.0" y="127.0" font-size="12" fill="#1a73e8" text-anchor="middle" xml:space="preserve">save</text>
+<path d="M 618.0 138.0 L 732.0 138.0" fill="none" stroke="#1e8e3e" stroke-width="1.8"/>
+<polygon points="732.0,138.0 722.8,141.9 722.8,134.1" fill="#1e8e3e"/>
+<text x="675.0" y="127.0" font-size="12" fill="#1e8e3e" text-anchor="middle" xml:space="preserve">invoke</text>
+<rect x="382.0" y="240.0" width="236.0" height="76.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<text x="396.0" y="264.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Workload adapter</text>
+<text x="396.0" y="284.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Check live Pod identity</text>
+<text x="396.0" y="302.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Patch ports or request eviction</text>
+<path d="M 500.0 180.0 L 500.0 240.0" fill="none" stroke="#1a73e8" stroke-width="1.8"/>
+<polygon points="500.0,240.0 496.1,230.8 503.9,230.8" fill="#1a73e8"/>
+<text x="512.0" y="214.0" font-size="12" fill="#1a73e8" text-anchor="start" xml:space="preserve">authorized effect</text>
+<rect x="32.0" y="240.0" width="235.0" height="76.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
+<text x="46.0" y="264.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Kubernetes</text>
+<text x="46.0" y="284.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">LWS owns Pod lifecycle</text>
+<text x="46.0" y="302.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Pod carries active-ports</text>
+<path d="M 382.0 278.0 L 267.0 278.0" fill="none" stroke="#5f6368" stroke-width="1.8"/>
+<polygon points="267.0,278.0 276.2,274.1 276.2,281.9" fill="#5f6368"/>
+<text x="324.0" y="267.0" font-size="12" fill="#5f6368" text-anchor="middle" xml:space="preserve">API</text>
+<rect x="732.0" y="240.0" width="236.0" height="76.0" rx="6" fill="#e6f4ea" stroke="#1e8e3e" stroke-width="2"/>
+<text x="746.0" y="264.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Inference engine</text>
+<text x="746.0" y="284.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Admit requests</text>
+<text x="746.0" y="302.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Recover distributed state</text>
+<path d="M 850.0 180.0 L 850.0 240.0" fill="none" stroke="#1e8e3e" stroke-width="1.8"/>
+<polygon points="850.0,240.0 846.1,230.8 853.9,230.8" fill="#1e8e3e"/>
+<text x="862.0" y="214.0" font-size="12" fill="#1e8e3e" text-anchor="start" xml:space="preserve">native API</text>
+<rect x="382.0" y="354.0" width="236.0" height="72.0" rx="6" fill="#f3e8fd" stroke="#8430ce" stroke-width="2"/>
+<text x="500.0" y="386.0" font-size="14" fill="#8430ce" text-anchor="middle" font-weight="700" xml:space="preserve">Endpoint picker</text>
+<text x="500.0" y="406.0" font-size="12.5" fill="#5f6368" text-anchor="middle" xml:space="preserve">Select eligible endpoints</text>
+<path d="M 150.0 316.0 L 150.0 390.0 L 382.0 390.0" fill="none" stroke="#8430ce" stroke-width="1.8"/>
+<polygon points="382.0,390.0 372.8,393.9 372.8,386.1" fill="#8430ce"/>
+<text x="266.0" y="380.0" font-size="12" fill="#8430ce" text-anchor="middle" xml:space="preserve">advertised ports</text>
+<path d="M 850.0 316.0 L 850.0 390.0 L 618.0 390.0" fill="none" stroke="#8430ce" stroke-width="1.8"/>
+<polygon points="618.0,390.0 627.2,386.1 627.2,393.9" fill="#8430ce"/>
+<text x="734.0" y="380.0" font-size="12" fill="#8430ce" text-anchor="middle" xml:space="preserve">native health</text>
+</svg>

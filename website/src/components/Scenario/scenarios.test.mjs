@@ -3,8 +3,35 @@ import {readFileSync, readdirSync} from 'node:fs';
 import test from 'node:test';
 import {frames} from './frames.mjs';
 
-const scenario = (name) => JSON.parse(readFileSync(new URL(`../../../../docs/scenarios/${name}.json`, import.meta.url))).engines.vllm;
+const example = (name) => JSON.parse(readFileSync(new URL(`../../../../docs/scenarios/${name}.json`, import.meta.url)));
+const scenario = (name) => example(name).engines.vllm;
 const state = (member) => typeof member === 'string' ? member : member.state;
+
+test('the EngineGroup example separates timeout, terminal loss, exclusion and replacement', () => {
+  const steps = frames(example('lws-worker-loss'));
+  const worker = steps.map((step) => step.pods[3]);
+  assert.deepEqual(worker.map((pod) => pod.members['rank 3']),
+    ['serving', 'unknown', 'dead', 'dead', 'excluded', 'starting']);
+  assert.equal(worker[1].uid, worker[4].uid);
+  assert.notEqual(worker[4].uid, worker[5].uid);
+  for (const pod of steps[4].pods.slice(0, 3)) assert.equal(Object.values(pod.members)[0], 'serving');
+});
+
+test('settled Elastic EP size leaves the new worker unverified', () => {
+  const steps = frames(example('lws-elastic-ep'));
+  const worker = steps.map((step) => step.pods[1]);
+  assert.notEqual(worker[0].uid, worker[1].uid);
+  assert.equal(worker[1].uid, worker[2].uid);
+  assert.deepEqual(worker.map((pod) => pod.members.worker), ['unknown', 'starting', 'unknown']);
+});
+
+test('the Elastic EP restart keeps the Pod UIDs and needs full verification', () => {
+  const steps = frames(example('lws-worker-restart'));
+  for (const step of steps) assert.deepEqual(step.pods.map((pod) => pod.uid), ['leader-a', 'worker-b']);
+  assert.deepEqual(steps.map((step) => step.pods[1].members['ranks 4-7']),
+    ['unknown', 'starting', 'unknown', 'serving']);
+  assert.equal(steps.at(-1).pods[0].members['ranks 0-3'], 'serving');
+});
 
 test('recovered survivors are displayed as serving', () => {
   const step = frames(scenario('member-dies')).find((s) => s.title === 'The group serves with 3 ranks');

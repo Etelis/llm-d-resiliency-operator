@@ -90,7 +90,8 @@ Every file the design needs, and the PR that brings it.
 ## Open decisions
 
 1. **Disaggregated sets.** A prefill/decode set has several engine groups with different roles.
-   Proposal: one recovery unit per engine group, each with its own Group, journal and controller loop.
+   The [namespace recovery proposal](../proposals/enginegroup-per-lws.md) tracks each replica by its
+   leader UID and shares disruption limits across revisions of the same set.
 2. **Pods with some members excluded.** With several members per Pod, losing one member does not let IRO
    reset the Pod (C8), so that capacity stays lost until `ResetAll`. Should the policy be allowed to remove
    the healthy rest of the Pod so the Pod can be reset?

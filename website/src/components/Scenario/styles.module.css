@@ -98,6 +98,7 @@
 }
 
 .dotActive {
+  background: var(--grey);
   color: #ffffff;
 }
 .dotActive.phase_serving {
@@ -106,9 +107,6 @@
 .dotActive.phase_recovering {
   background: var(--amber);
   border-color: var(--amber);
-}
-.dotActive.phase_starting {
-  background: var(--grey);
 }
 
 .header {

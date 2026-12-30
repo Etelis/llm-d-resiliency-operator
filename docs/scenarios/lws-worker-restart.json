@@ -1,0 +1,35 @@
+{
+  "title": "SGLang verifies a worker restart in place",
+  "pods": [
+    {"name": "decode-0", "uid": "leader-a", "members": {"ranks 0-3": "unknown"}},
+    {"name": "decode-0-1", "uid": "worker-b", "members": {"ranks 4-7": "unknown"}}
+  ],
+  "steps": [
+    {
+      "title": "The worker stops answering",
+      "note": "A worker health check fails. The driver skips server_info because it could stall waiting for the missing ranks.",
+      "decision": "Keep the original roster and mark service unverified. Send no recovery command."
+    },
+    {
+      "title": "The worker container restarts",
+      "note": "Its ID changed and its restart count increased. The Pod UID and address stayed the same. Its active ports are still explicitly empty.",
+      "pods": {"decode-0-1": {"ranks 4-7": "starting"}},
+      "decision": "Confirm the same restart across the window. Require all workers healthy, the same ready leader and no unresolved action."
+    },
+    {
+      "title": "A directed generation times out",
+      "note": "The current resize check is clear. All eight scheduler replies for these containers show full width and no mask. Rank 5 has no generation result.",
+      "pods": {"decode-0-1": {"ranks 4-7": "unknown"}},
+      "decision": "Hold the existing checkpoint. A partial set of completions cannot establish recovery."
+    },
+    {
+      "title": "Every rank answers on a fresh check",
+      "note": "All scheduler entries are clear. Each directed generation returns the requested rank and the expected eight tokens. Live identities still match.",
+      "pods": {
+        "decode-0": {"ranks 0-3": "serving"},
+        "decode-0-1": {"ranks 4-7": "serving"}
+      },
+      "decision": "Record the new container for worker-b. The leader remains the only advertised endpoint."
+    }
+  ]
+}

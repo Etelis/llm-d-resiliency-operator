@@ -274,14 +274,14 @@ def architecture():
 def lws_enginegroups():
     s = Svg(1000, 440, "Namespace serving", "One elected manager watches every enrolled workload in this namespace.")
     s.box(32, 94, 224, 78, "ConfigMap iro-config", ["Confirmation and growth limits"], tone="grey")
-    s.box(368, 94, 234, 78, "IRO Deployment", ["Queue by LWS name", "Decide for each replica"], tone="blue")
+    s.box(368, 94, 234, 78, "IRO Deployment", ["Queue by LWS name", "Checkpoint by leader UID"], tone="blue")
     s.box(
         718,
         94,
         250,
         78,
-        "Engine and routing gates",
-        ["Health and resize receipts", "Admission and traffic probes"],
+        "Engine plugin",
+        ["Observe and plan per replica", "Dispatch and verify native work"],
         tone="green",
     )
     s.arrow([(256, 133), (368, 133)], C["grey"], "settings", (312, 124))
@@ -306,36 +306,36 @@ def lws_enginegroups():
     s.save("lws-enginegroups.svg")
 
 
-def lws_drains():
+def lws_recovery():
     s = Svg(
         1000,
-        384,
-        "Two interruptions during worker recovery",
-        "Each column shows which ranks can take new requests. The stages have different durations.",
+        455,
+        "Who can change a replica?",
+        "The manager saves intent before an effect. The picker learns about membership and health independently.",
     )
-    phases = [
-        ("Serving", "4 ranks", "green"),
-        ("Shrink", "Closed", "grey"),
-        ("Replace", "3 ranks", "blue"),
-        ("Grow", "Closed", "grey"),
-        ("Restored", "4 ranks", "green"),
-    ]
-    for i, (stage, label, tone) in enumerate(phases):
-        x = 132 + 169 * i
-        s.text(x + 78, 105, stage, 14, bold=True, anchor="middle")
-        if i:
-            s.arrow([(x - 30, 100), (x + 16, 100)], C["lane"])
-        s.box(x, 122, 156, 56, label, tone=tone, center=True)
-    s.text(32, 155, "D0", 16, bold=True)
-    s.text(32, 226, "D1", 16, bold=True)
-    s.box(132, 193, 832, 56, "4 ranks throughout", tone="green", center=True)
-    s.rect(32, 272, 932, 86, C["rule"], C["grey_bg"], sw=1)
-    s.text(50, 302, "Before the second drain", 15, bold=True)
-    s.text(50, 331, "Check the standby, reserve a slot and verify D1 again.")
-    s.line(500, 289, 500, 341, C["rule"])
-    s.text(524, 302, "If D1 cannot serve", 15, bold=True)
-    s.text(524, 331, "Keep D0 open on three ranks and defer growth.")
-    s.save("lws-drains.svg")
+    s.box(32, 96, 235, 84, "EngineGroup status", ["One row per leader UID", "Roster, action and plugin state"])
+    s.box(382, 96, 236, 84, "Controller", ["Confirm and authorize", "Enforce disruption limits"], tone="blue")
+    s.box(
+        732,
+        96,
+        236,
+        84,
+        "Engine plugin",
+        ["Read observations and plan", "Issue and verify native actions"],
+        tone="green",
+    )
+    s.arrow([(382, 138), (267, 138)], C["blue"], "save", (324, 127))
+    s.arrow([(618, 138), (732, 138)], C["green"], "invoke", (675, 127))
+    s.box(382, 240, 236, 76, "Workload adapter", ["Check live Pod identity", "Patch ports or request eviction"])
+    s.arrow([(500, 180), (500, 240)], C["blue"], "authorized effect", (512, 214), anchor="start")
+    s.box(32, 240, 235, 76, "Kubernetes", ["LWS owns Pod lifecycle", "Pod carries active-ports"])
+    s.arrow([(382, 278), (267, 278)], C["grey"], "API", (324, 267))
+    s.box(732, 240, 236, 76, "Inference engine", ["Admit requests", "Recover distributed state"], tone="green")
+    s.arrow([(850, 180), (850, 240)], C["green"], "native API", (862, 214), anchor="start")
+    s.box(382, 354, 236, 72, "Endpoint picker", ["Select eligible endpoints"], tone="purple", center=True)
+    s.arrow([(150, 316), (150, 390), (382, 390)], C["purple"], "advertised ports", (266, 380))
+    s.arrow([(850, 316), (850, 390), (618, 390)], C["purple"], "native health", (734, 380))
+    s.save("lws-recovery.svg")
 
 
 def step():
@@ -703,7 +703,7 @@ if __name__ == "__main__":
     for draw in (
         architecture,
         lws_enginegroups,
-        lws_drains,
+        lws_recovery,
         step,
         recovery_sequence,
         recovery_timeline,

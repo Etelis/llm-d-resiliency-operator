@@ -1,0 +1,26 @@
+{
+  "title": "SGLang cannot verify a return after worker turnover",
+  "pods": [
+    {"name": "decode-0", "uid": "leader-a", "members": {"HTTP frontend": "unknown"}},
+    {"name": "decode-0-1", "uid": "worker-b", "members": {"worker": "unknown"}}
+  ],
+  "steps": [
+    {
+      "title": "A status read stalls during node loss",
+      "note": "A worker fails during a server_info read. The primary waits for every DP rank, and later reads can also stall.",
+      "decision": "Report uncertainty. Allow the engine to handle its distributed fault."
+    },
+    {
+      "title": "LWS supplies a new Pod at the same ordinal",
+      "note": "The worker UID changed. A new Pod cannot establish that the original container exited.",
+      "pods": {"decode-0-1": {"uid": "worker-c", "worker": "starting"}},
+      "decision": "Keep the replacement unadvertised. Do not start a competing scale operation."
+    },
+    {
+      "title": "The resize endpoint still shows full width",
+      "note": "The API server reports no resize. That result cannot identify active ranks or establish membership for worker-c.",
+      "pods": {"decode-0-1": {"worker": "unknown"}},
+      "decision": "Keep the original roster unverified. A new UID cannot use the same-Pod restart path."
+    }
+  ]
+}

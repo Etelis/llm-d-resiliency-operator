@@ -1,7 +1,8 @@
 # LWS workload
 
 How LeaderWorkerSet implements the [workload](index.md) and [journal](../journal.md)
-contracts. Code: `internal/workload/lws` and `internal/journal/configmap`.
+contracts for one replica. See the [EngineGroup proposal](../../proposals/enginegroup-per-lws.md)
+for namespace recovery with multiple replicas. Code lives in `internal/workload/lws` and `internal/journal/configmap`.
 
 ## Workload
 
@@ -39,8 +40,8 @@ contracts. Code: `internal/workload/lws` and `internal/journal/configmap`.
 `llm-d.ai/active-ports` tells the [EPP](../routing.md) which serving ports on the Pod may take traffic. `Discover`
 reports the parsed value, and the controller calls `SetActivePorts` only for a Pod whose value differs. LWS
 writes the value the controller computes; it does not derive ports. The value is a sorted, comma-separated port
-list, and an empty string closes the Pod. The Pod template sets the empty value, so a replacement Pod has no
-endpoints until IRO admits its members. The patch uses the Pod's `resourceVersion`, so it never overwrites a
+list. The Pod template sets the [explicit empty value](../routing.md#annotation) so a new Pod initially
+advertises no ports. The patch uses the Pod's `resourceVersion`, so it never overwrites a
 concurrent change, and a Pod whose UID no longer matches the call is left alone.
 
 ## RBAC

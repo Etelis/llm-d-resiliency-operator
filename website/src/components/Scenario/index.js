@@ -22,7 +22,7 @@ const TARGETS = {
 
 const ENGINES = [
   {id: 'vllm', label: 'vLLM'},
-  {id: 'sglang', label: 'SGLang', disabledReason: 'No SGLang engine yet'},
+  {id: 'sglang', label: 'SGLang', disabledReason: 'No SGLang example for this scenario'},
 ];
 
 function memberState(member) {
@@ -187,7 +187,7 @@ export default function Scenario({data}) {
           <button
             key={i}
             type="button"
-            className={`${styles.dot} ${i === index ? styles.dotActive : ''} ${styles[`phase_${s.phase}`]}`}
+            className={`${styles.dot} ${i === index ? styles.dotActive : ''} ${s.phase ? styles[`phase_${s.phase}`] : ''}`}
             onClick={() => go(i)}
             title={s.title}>
             {s.t || `t${i}`}

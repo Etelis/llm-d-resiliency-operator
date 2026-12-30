@@ -1,5 +1,5 @@
 {
-  "title": "Decode replica D0 loses a worker",
+  "title": "vLLM recovers D0 on three ranks",
   "pods": [
     {"name": "ds-decode-0", "uid": "pod-a7", "members": {"rank 0": "serving"}},
     {"name": "ds-decode-0-1", "uid": "pod-b1", "members": {"rank 1": "serving"}},
@@ -8,78 +8,48 @@
   ],
   "steps": [
     {
-      "title": "Both decode replicas serve",
-      "phase": "serving",
-      "note": "The four Pods below belong to D0. D1 has a separate entry in the same EngineGroup.",
-      "decision": "Keep both routes open. The LWS has two available replicas at full capacity."
+      "title": "D0 serves on four ranks",
+      "note": "The four Pods below belong to D0. D1 has a separate checkpoint under its own leader UID.",
+      "decision": "Keep the verified serving port advertised on each admitted Pod."
     },
     {
-      "title": "Rank 3 stops",
-      "phase": "recovering",
-      "note": "Wait a full confirmation window after the first terminal reply. A second read confirms the same worker.",
-      "pods": {"ds-decode-0-3": {"rank 3": "dead"}},
-      "decision": "Save a drain for D0. Close its gates and wait for in-flight work to finish. D1 can take new requests."
+      "title": "Rank 3 stops answering",
+      "note": "An API timeout starts diagnosis. A picker can still select a failing endpoint before its failure threshold or when every candidate fails.",
+      "pods": {"ds-decode-0-3": {"rank 3": "unknown"}},
+      "decision": "Preserve membership. Ask the plugin for another observation."
     },
     {
-      "title": "Pause the survivors",
-      "phase": "recovering",
-      "note": "D0 is drained. Ranks 0 through 2 are parked. Every issued Pause is settled.",
+      "title": "The same worker is confirmed terminal",
+      "note": "Two terminal observations of pod-d3 span the confirmation window. All survivors are already waiting for recovery.",
       "pods": {
         "ds-decode-0": {"rank 0": "paused"},
         "ds-decode-0-1": {"rank 1": "paused"},
-        "ds-decode-0-2": {"rank 2": "paused"}
+        "ds-decode-0-2": {"rank 2": "paused"},
+        "ds-decode-0-3": {"rank 3": "dead"}
       },
-      "decision": "Record the ScaleDown ID and failed slot. After saving dispatch authorization, send that ID to the survivors."
+      "decision": "Save a command for slot 3. Recheck the plan and live authority before authorizing dispatch."
     },
     {
-      "title": "D0 serves on three ranks",
-      "phase": "serving",
-      "note": "Survivors agree on the new roster. Direct and private pinned checks pass before D0 reopens.",
+      "title": "Survivors accept scale_down",
+      "note": "The driver sends one request ID with removed_dp_ranks [3] to ranks 0 through 2. HTTP 202 leaves the outcome open.",
+      "decision": "Keep the issued command across elections. Missing request fields do not authorize a resend."
+    },
+    {
+      "title": "D0 passes verification at reduced capacity",
+      "note": "Under one FT writer, every original survivor moves from waiting to healthy and passes generation. The healthy status can clear the request ID.",
       "pods": {
         "ds-decode-0": {"rank 0": "serving"},
         "ds-decode-0-1": {"rank 1": "serving"},
         "ds-decode-0-2": {"rank 2": "serving"},
         "ds-decode-0-3": {"rank 3": "excluded"}
       },
-      "decision": "Record verified service at reduced capacity. Verify the public route again before requesting eviction."
+      "decision": "Record reduced membership. Set the excluded Pod's active-ports to the empty string and check the survivors' ports."
     },
     {
-      "title": "LWS replaces only the excluded Pod",
-      "phase": "serving",
-      "note": "The eviction targets pod-d3 at its observed resource version. A disruption budget can defer it.",
-      "pods": {"ds-decode-0-3": {"gone": true}},
-      "decision": "Keep the three admitted ranks in service while waiting for a replacement in slot 3."
-    },
-    {
-      "title": "A standby arrives with a new UID",
-      "phase": "serving",
-      "note": "The new Pod keeps its gate closed. Its model, device layout and transport checks pass.",
+      "title": "LWS supplies a different Pod in slot 3",
+      "note": "The workload owner replaces the Pod. The new process has no verified join with this group.",
       "pods": {"ds-decode-0-3": {"uid": "pod-e4", "rank 3": "starting"}},
-      "decision": "Reserve growth and check D1 again before closing D0. If D1 cannot serve, keep D0 open on three ranks."
-    },
-    {
-      "title": "Drain D0 for the planned scale-up",
-      "phase": "recovering",
-      "note": "D1 is still serving. D0 closes its gates for a second time. The three survivors wait for rank 3 to join.",
-      "pods": {
-        "ds-decode-0": {"rank 0": "paused"},
-        "ds-decode-0-1": {"rank 1": "paused"},
-        "ds-decode-0-2": {"rank 2": "paused"},
-        "ds-decode-0-3": {"rank 3": "joining"}
-      },
-      "decision": "Use one ScaleUp ID for the survivors. Launch the pinned standby once every survivor has prepared the join."
-    },
-    {
-      "title": "Both replicas serve at full capacity",
-      "phase": "serving",
-      "note": "All four ranks agree on the roster, including pod-e4. Direct, private and public checks pass.",
-      "pods": {
-        "ds-decode-0": {"rank 0": "serving"},
-        "ds-decode-0-1": {"rank 1": "serving"},
-        "ds-decode-0-2": {"rank 2": "serving"},
-        "ds-decode-0-3": {"rank 3": "serving"}
-      },
-      "decision": "Release the growth claim. The EngineGroup reports two available replicas and FullCapacity=True."
+      "decision": "Leave the new Pod unadvertised. The required survivor command must precede replacement startup."
     }
   ]
 }
