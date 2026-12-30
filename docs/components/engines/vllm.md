@@ -1,7 +1,7 @@
 # vLLM engine
 
 This page covers the single-group controller. For the namespace manager, see
-[vLLM worker loss](../../proposals/enginegroup-per-lws.md#vllm-worker-loss) in the EngineGroup proposal.
+[vLLM worker loss](../../proposals/enginegroup-scenarios.md#vllm-worker-loss) in the recovery scenarios.
 
 How vLLM implements the [engine contract](index.md), on top of the vLLM fault tolerance API
 from [vllm-project/vllm#46370](https://github.com/vllm-project/vllm/pull/46370). The driver also uses the

@@ -1,6 +1,6 @@
 # SGLang Elastic EP
 
-The [EngineGroup proposal](../../proposals/enginegroup-per-lws.md#sglang-elastic-ep) uses a
+The [EngineGroup reference](../../proposals/enginegroup-scenarios.md#sglang-elastic-ep) uses a
 namespace recovery plugin for SGLang v1.0.1. The single-group controller has a separate engine
 contract. SGLang owns expert rank recovery. IRO observes the runtime, checks membership and
 reports what it can verify. The plugin cannot issue a scale command or request a Pod replacement.
@@ -41,7 +41,7 @@ The driver checks leader readiness and worker health before requesting status. I
 `/server_info` response for the exact same set of containers. A container change requires a
 new read. After an unanswered read, the driver backs off for a minute for that set of containers.
 
-The [scheduler's mask signal](../../proposals/enginegroup-per-lws.md#sglang-elastic-ep) describes
+The [scheduler's mask signal](../../proposals/enginegroup-scenarios.md#sglang-elastic-ep) describes
 a group. It cannot identify the failed worker. A worker's health endpoint reports startup progress.
 An inactive-rank response can also reflect a planned drain. Never infer a worker exit from these
 signals alone. Detection and recovery can depend on forward passes, so an idle group can lag the fault.

@@ -2,7 +2,7 @@
 
 How IRO keeps a rank out of traffic without calling the router. The traffic router is the llm-d
 EndpointPicker (EPP). This page describes the single-group configuration in
-`deploy/kubernetes/epp-config.yaml`. The [namespace recovery proposal](../proposals/enginegroup-per-lws.md#routing-and-admission)
+`deploy/kubernetes/epp-config.yaml`. The [namespace recovery proposal](../proposals/enginegroup-operations.md#routing-and-admission)
 uses a separate profile with the router's endpoint health filter.
 
 ## What it does
@@ -111,7 +111,7 @@ the value explicitly. Treat a malformed value as unknown.
 
 The picker observes changes asynchronously. A successful patch cannot establish when every picker
 stopped selecting an endpoint, whether a client still has an open stream or whether the engine has
-stopped accepting work. See the [EngineGroup proposal](../proposals/enginegroup-per-lws.md#routing-and-admission)
+stopped accepting work. See the [EngineGroup reference](../proposals/enginegroup-operations.md#routing-and-admission)
 for how these limits affect recovery.
 
 ### Metric
