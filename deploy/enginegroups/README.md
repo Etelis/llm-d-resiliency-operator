@@ -2,7 +2,14 @@
 
 This draft runs one IRO Deployment per namespace. Its elected manager watches every enrolled
 DisaggregatedSet and standalone LeaderWorkerSet (LWS) there. It creates one namespaced
-[EngineGroup](crds/iro.llm-d.ai_enginegroups.yaml) for each enrolled LWS. The LWS owns the object and gives it its name.
+[LWSRecovery](crds/iro.llm-d.ai_lwsrecoveries.yaml) for each enrolled LWS. The LWS owns the object and gives it its name.
+
+### Upgrading from the EngineGroup draft
+
+The new CRD does not convert existing checkpoints. Let pending actions settle, remove enrollment
+and let the previous controller finish withdrawing ports and finalizing its EngineGroups. Confirm
+they are gone before stopping that controller. Install the new CRD and RBAC, then re-enroll in
+`Observe` and verify membership before enabling recovery. Never run both writers on the same LWS.
 
 ## Choose a profile
 
@@ -29,7 +36,7 @@ Make the image available on the target nodes or override `iro:local` in your man
 ```sh
 kubectl apply -f deploy/enginegroups/crds/
 kubectl -n serving apply -k deploy/enginegroups/base
-kubectl -n serving get enginegroups -w
+kubectl -n serving get lwsrecoveries -w
 ```
 
 ### Enroll a model
@@ -48,8 +55,13 @@ The LWS itself names its engine with `iro.llm-d.ai/engine: vllm` or `iro.llm-d.a
 There is no default, and any other value reports `UnknownEngine`. In a DisaggregatedSet, set the
 annotation under `spec.roles[].metadata.annotations` so that the controller copies it to the child LWS.
 
-One controller reconciles the LWS namespace and name. It watches the LWS, its EngineGroup,
+One controller reconciles the LWS namespace and name. It watches the LWS, its LWSRecovery,
 member Pods, the optional parent and `iro-config`. Pod readiness changes come from the kubelet.
+Discovery reads enrollment, desired replicas and verified leaders for the LWS. It resolves
+worker topology separately for each due replica. The reconciler owns the LWSRecovery lifecycle.
+An unavailable parent pauses decisions without treating the LWS as scaled to zero. Disruption
+policy checks autoscaler protection before a growth reservation and again before dispatch.
+
 The reconciler also reads the engine's status API because a running Pod can change engine state
 without a Kubernetes update. `RequeueAfter` schedules the next check.
 The defaults are 3 seconds during normal service and 500 milliseconds during recovery. Confirming
@@ -63,10 +75,10 @@ Observation sends no credentials. An engine that requires a key for its status A
 base profile and in `Observe` mode, even when a key file is configured. The manager sends a key only to a
 group that is eligible for `Recover`. Keep the engine container name `engine` or set `--recovery-container`.
 
-Manual and automatic scaling stay with the workload controllers. For example, these are the
+Manual and automatic scaling stay with the LWS and parent controllers. For example, these are the
 settled counts for one enrolled LWS with four Pods per replica.
 
-| LWS replicas | Pods | EngineGroups | Entries in `status.replicas` |
+| LWS replicas | Pods | LWSRecoveries | Entries in `status.replicas` |
 | --- | --- | --- | --- |
 | 2 | 8 | 1 | 2 |
 | 4 | 16 | 1 | 4 |
@@ -75,7 +87,7 @@ settled counts for one enrolled LWS with four Pods per replica.
 
 During a scale change, unchanged published members keep their ports while the LWS and parent status
 catch up. A fresh check of the published cohort can keep availability true. Full capacity and disruptive
-actions wait for a stable workload. A standalone rolling update may publish its verified target revision
+actions wait for a stable LWS. A standalone rolling update may publish its verified target revision
 so the next replica can start.
 
 ### Protect service during planned interruptions
@@ -97,7 +109,7 @@ The live Role can list namespace HPAs and read a
 For an externally scaled role, the scaler must still target the observed count and have a matching
 HPA. For an ordinal LWS the HPA minimum must retain both the interrupted and serving ordinals.
 For hash groups it must cover the entire LWS. A failed check reports `WaitingForScaleProtection`.
-Keep these floors and workload identities stable through recovery. IRO cannot reserve capacity
+Keep these floors and LWS identities stable through recovery. IRO cannot reserve capacity
 against manual changes, new scalers or another failure. Size the surviving replicas for the load.
 
 During an in-place rolling update of a standalone LWS, a new replica may need to serve before
@@ -106,7 +118,7 @@ generations and agree on the desired count. The leader Pod must match the Statef
 revision and the LWS template revision. Use zero surge for this path. Deployment-backed
 leaders and LWS resources managed by a DisaggregatedSet wait for the full LWS revision.
 When a DisaggregatedSet creates a new LWS for a rollout, the old and new LWS each own an
-EngineGroup until the old LWS is removed.
+LWSRecovery until the old LWS is removed.
 
 If a membership change does not advance, compare the LWS replica counts and observed generation,
 then check the leader StatefulSet revision. An older replica can wait indefinitely if the new
@@ -119,7 +131,7 @@ the running group has accepted it.
 
 ### Retirement and capacity
 
-Deleting the EngineGroup or its LWS, losing a leader or scaling to zero starts retirement.
+Deleting the LWSRecovery or its LWS, losing a leader or scaling to zero starts retirement.
 The manager clears `llm-d.ai/active-ports` on each Pod it recorded, matched by UID. A successor with the
 same name is never patched. If its annotation is absent or lists a port, retirement reports
 `RoutingChanged`. Each original participant, including an excluded worker, must be isolated before the
@@ -144,7 +156,7 @@ same owner to continue from the checkpoint. Keep the live Role until cleanup fin
 
 ### Read the group
 
-`kubectl get eg` shows observed and serving replica counts. At the LWS level,
+`kubectl get lwsr` shows observed and serving replica counts. At the LWS level,
 `Available=True` means at least one replica passed its last engine check with its ports published. `FullCapacity=True`
 requires all desired replicas to serve at full size. `Blocked=True` flags a hold on any replica.
 In observation mode IRO makes no routing guarantee. Each condition carries its observed generation.
@@ -157,7 +169,7 @@ Read `status.replicas[]` for individual conditions, the admitted members, a pend
 and any growth claim. A healthy replica can keep serving while its sibling is blocked.
 
 ```sh
-kubectl -n serving get eg decode -o jsonpath='{range .status.replicas[*]}{.leaderPodName}{"\t"}{.pendingAction.kind}{"\t"}{.conditions[?(@.type=="Blocked")].reason}{"\n"}{end}'
+kubectl -n serving get lwsr decode -o jsonpath='{range .status.replicas[*]}{.leaderPodName}{"\t"}{.pendingAction.kind}{"\t"}{.conditions[?(@.type=="Blocked")].reason}{"\n"}{end}'
 ```
 
 ### Live recovery prerequisites
@@ -170,7 +182,7 @@ manager only. Provision the following before enrolling the example.
   transport to every other rank. The image must provide the selected all-to-all backend. The pinned
   model snapshot must stay readable, because survivors reload expert weights from it.
 - Create the Secret `iro-engine-key` with a `token` key. The engine requires it for `/v1` requests and
-  the manager uses it for recovery requests. Administrators control enrollment, EngineGroup writes, Pod
+  the manager uses it for recovery requests. Administrators control enrollment, LWSRecovery writes, Pod
   labels and Secret mounts.
 - Restrict the gateway to inference paths such as `/v1/completions` and `/v1/chat/completions`.
   The engine serves its recovery API on the same port and accepts the same key. A route for every path
@@ -227,14 +239,14 @@ A second failure during a vLLM shrink can prevent verification of the surviving 
 proven native removal in the engine checkpoint without changing the admitted roster. If the removed Pod
 then disappears before verification, IRO cannot confirm that membership change. It keeps service
 unverified, leaves the roster unchanged and never replays the removal. Replace the replica through the
-workload controller if it cannot recover.
+LWS controller if it cannot recover.
 
 ## Inspect a recovery
 
 ```sh
-kubectl -n serving get enginegroups -o wide
-kubectl -n serving get enginegroups -o yaml
-kubectl -n serving get events --field-selector involvedObject.kind=EngineGroup
+kubectl -n serving get lwsrecoveries -o wide
+kubectl -n serving get lwsrecoveries -o yaml
+kubectl -n serving get events --field-selector involvedObject.kind=LWSRecovery
 ```
 
 The immutable spec binds the parent and LWS names and UIDs plus the role.
@@ -264,7 +276,7 @@ Verified service clears the timer. Silence alone never authorizes eviction or sh
 
 The `maxConcurrentGrowthPerSet` setting bounds planned interruptions across LWS resources with the same
 set UID. A candidate writes `growthClaim: Pending` and then reads a consistent, uncached list of
-EngineGroups in the namespace. All claims count, including those on retiring replicas. It records
+LWSRecoveries in the namespace. All claims count, including those on retiring replicas. It records
 `growthClaim: Admitted` only when that list is within the limit.
 
 | Stage for a failed worker | Evidence required to advance |

@@ -53,9 +53,12 @@ func TestCheckpointAPI(t *testing.T) {
 	row.Revision = "current"
 	row.EngineState = `{"version":1,"step":"retry"}`
 	owner := api.Ref{Name: "checkpoint", UID: "set"}
-	group := &api.EngineGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: "checkpoint", Namespace: "default", Finalizers: []string{api.Finalizer}},
-		Spec:       api.GroupSpec{Role: "decode", LWS: owner, Set: owner},
+	group := &api.LWSRecovery{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "checkpoint", Namespace: "default",
+			OwnerReferences: lwsOwner(owner.Name, owner.UID), Finalizers: []string{api.Finalizer},
+		},
+		Spec: api.GroupSpec{Role: "decode", LWS: owner, Set: owner},
 	}
 	must(store.Create(ctx, group))
 	group.Status.Replicas = []api.ReplicaStatus{row}

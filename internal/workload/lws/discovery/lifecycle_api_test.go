@@ -56,11 +56,14 @@ func TestLifecycleAPI(t *testing.T) {
 	t.Run("Capacity", func(t *testing.T) { checkCapacity(t, store) })
 }
 
-func createGroup(t *testing.T, store client.Client, name string) *api.EngineGroup {
+func createGroup(t *testing.T, store client.Client, name string) *api.LWSRecovery {
 	t.Helper()
-	group := &api.EngineGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Finalizers: []string{api.Finalizer}},
-		Spec:       api.GroupSpec{Role: "decode", LWS: api.Ref{Name: name, UID: "lws"}, Set: api.Ref{Name: "set", UID: "set"}},
+	group := &api.LWSRecovery{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default",
+			OwnerReferences: lwsOwnerRef(name), Finalizers: []string{api.Finalizer},
+		},
+		Spec: api.GroupSpec{Role: "decode", LWS: api.Ref{Name: name, UID: "lws"}, Set: api.Ref{Name: "set", UID: "set"}},
 	}
 	must(t, store.Create(t.Context(), group))
 	return group
@@ -106,7 +109,7 @@ func checkEviction(t *testing.T, store client.Client) {
 	}
 	group.Status.Replicas = []api.ReplicaStatus{row}
 	must(t, store.Status().Update(ctx, group))
-	replica := &r.Replica{EngineGroup: group, State: row}
+	replica := &r.Replica{LWSRecovery: group, State: row}
 	view := &r.Topology{Stable: true, Isolated: true, Target: r.Target{Recover: true, Endpoints: []r.Endpoint{
 		{Member: lead, IP: "10.0.0.1", PortsSet: true}, {Member: lost, PortsSet: true, ResourceVersion: pod.ResourceVersion},
 	}}}
@@ -143,23 +146,23 @@ func checkEviction(t *testing.T, store client.Client) {
 	t.Log("stale resourceVersion and UID refused, fresh conditional eviction accepted")
 }
 
-type capacitySource struct {
-	eg.Source
+type capacityFixture struct {
+	eg.LWSDiscovery
 	eg.Operations
 	client.Reader
 	inventory r.Inventory
 	withdrawn bool
 }
 
-func (src *capacitySource) Withdraw(context.Context, *r.Replica) (bool, error) {
+func (src *capacityFixture) Withdraw(context.Context, *r.Replica) (bool, error) {
 	src.withdrawn = true
 	return true, nil
 }
 
-func (src *capacitySource) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGroup, *r.Inventory, error) {
-	group := &api.EngineGroup{}
+func (src *capacityFixture) Set(ctx context.Context, key client.ObjectKey) (r.LWSObservation, error) {
+	group := &api.LWSRecovery{}
 	err := src.Get(ctx, key, group)
-	return group, &src.inventory, err
+	return r.LWSObservation{State: r.LWSReady, Spec: group.Spec, Inventory: &src.inventory}, err
 }
 
 func checkCapacity(t *testing.T, store client.Client) {
@@ -167,7 +170,7 @@ func checkCapacity(t *testing.T, store client.Client) {
 	ctx := t.Context()
 	group := createGroup(t, store, "capacity")
 	const leaders = 192
-	src := &capacitySource{Reader: store, inventory: r.Inventory{Mode: api.Recover, Desired: leaders}}
+	src := &capacityFixture{Reader: store, inventory: r.Inventory{Mode: api.Recover, Desired: leaders}}
 	for index := range leaders {
 		name := fmt.Sprintf("capacity-%03d", index)
 		src.inventory.Leaders = append(src.inventory.Leaders, api.ReplicaBinding{
@@ -175,7 +178,7 @@ func checkCapacity(t *testing.T, store client.Client) {
 			LeaderPodUID: types.UID(name), GroupIndex: intstr.FromInt(index), Size: 32, Revision: "r1",
 		})
 	}
-	rec := &eg.Reconciler{Source: src, Ops: src, Client: store, Reader: store, Namespace: group.Namespace, Enabled: true}
+	rec := &eg.Reconciler{Discovery: src, Ops: src, Client: store, Reader: store, Namespace: group.Namespace, Enabled: true}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)}
 	_, err := rec.Reconcile(ctx, req)
 	must(t, err)
@@ -259,4 +262,11 @@ func fillCheckpoint(row *api.ReplicaStatus) {
 			row.Admitted = append(row.Admitted, member)
 		}
 	}
+}
+
+func lwsOwnerRef(name string) []metav1.OwnerReference {
+	set := d.Set()
+	set.SetName(name)
+	set.SetUID("lws")
+	return owner(set, d.SetGVK.Kind, d.SetVersion)
 }

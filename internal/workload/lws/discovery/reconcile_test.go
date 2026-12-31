@@ -51,7 +51,7 @@ func managed(obj *unstructured.Unstructured, name, uid string) {
 }
 
 //nolint:gocritic // Return the controller, parent and set used by the fixture.
-func setup(t *testing.T) (*d.Source, *unstructured.Unstructured, *unstructured.Unstructured) {
+func setup(t *testing.T) (*fixture, *unstructured.Unstructured, *unstructured.Unstructured) {
 	t.Helper()
 	parent, set := d.Parent(), d.Set()
 	managed(parent, "deepseek", "model")
@@ -78,7 +78,7 @@ func setup(t *testing.T) (*d.Source, *unstructured.Unstructured, *unstructured.U
 		}
 	}
 	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, set, sts).
-		WithStatusSubresource(&api.EngineGroup{}).
+		WithStatusSubresource(&api.LWSRecovery{}).
 		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch,
 			obj client.Object, opts ...client.CreateOption,
 		) error {
@@ -87,7 +87,7 @@ func setup(t *testing.T) (*d.Source, *unstructured.Unstructured, *unstructured.U
 			}
 			return c.Create(ctx, obj, opts...)
 		}}).Build()
-	source := d.Source{Client: store, Reader: store, Namespace: "serving", Container: "engine"}
+	source := fixture{Client: store, LWS: d.LWS{Reader: store, Namespace: "serving", Container: "engine"}}
 	return &source, parent, set
 }
 
@@ -116,16 +116,17 @@ func leader(index int) *corev1.Pod {
 	}
 }
 
-func discover(t *testing.T, src *d.Source, set *unstructured.Unstructured) []r.Replica {
+func discover(t *testing.T, src *fixture, set *unstructured.Unstructured) []r.Replica {
 	t.Helper()
-	group, inv, err := src.Load(t.Context(), client.ObjectKeyFromObject(set))
+	rec := &enginegroup.Reconciler{Reader: src.Reader, Client: src.Client, Discovery: src}
+	group, inv, err := rec.Bind(t.Context(), client.ObjectKeyFromObject(set))
 	must(t, err)
 	if inv == nil {
 		return nil
 	}
 	rows := make([]r.Replica, len(inv.Leaders))
 	for i := range inv.Leaders {
-		rows[i] = r.Replica{EngineGroup: group, State: api.ReplicaStatus{ReplicaBinding: inv.Leaders[i]}}
+		rows[i] = r.Replica{LWSRecovery: group, State: api.ReplicaStatus{ReplicaBinding: inv.Leaders[i]}}
 	}
 	return rows
 }
@@ -134,7 +135,10 @@ func TestScaleOutAndIn(t *testing.T) {
 	t.Parallel()
 	src, _, set := setup(t)
 	ctx := t.Context()
-	rec := &enginegroup.Reconciler{Source: src, Client: src.Client, Reader: src.Reader, Namespace: src.Namespace}
+	rec := &enginegroup.Reconciler{
+		Discovery:  src,
+		Disruption: src.policy(), Client: src.Client, Reader: src.Reader, Namespace: src.Namespace,
+	}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)}
 	var uid types.UID
 	var count int
@@ -151,10 +155,10 @@ func TestScaleOutAndIn(t *testing.T) {
 		count = desired
 		_, err := rec.Reconcile(ctx, req)
 		must(t, err)
-		list := &api.EngineGroupList{}
+		list := &api.LWSRecoveryList{}
 		must(t, src.Reader.List(ctx, list))
 		if len(list.Items) != 1 {
-			t.Fatalf("%d replicas -> %d EngineGroups", desired, len(list.Items))
+			t.Fatalf("%d replicas -> %d LWSRecoveries", desired, len(list.Items))
 		}
 		group := &list.Items[0]
 		if uid == "" {
@@ -207,7 +211,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if len(groups) != 1 {
 		t.Fatal("one leader expected")
 	}
-	topology, err := rec.Inspect(ctx, &groups[0])
+	topology, err := rec.Replica(ctx, &groups[0])
 	if err != nil || !topology.Isolated || !topology.Target.Recover || !topology.Stable ||
 		topology.Target.Endpoints[1].Member.Pod.UID != "worker" {
 		t.Fatalf("%+v %v", topology, err)
@@ -225,7 +229,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	} {
 		parent.SetAnnotations(map[string]string{d.ModeKey: test.mode, d.ModelKey: test.model})
 		must(t, rec.Client.Update(ctx, parent))
-		view, err := rec.Inspect(ctx, &groups[0])
+		view, err := rec.Replica(ctx, &groups[0])
 		if test.mode == "recover" {
 			if err == nil {
 				t.Fatal("invalid mode accepted")
@@ -254,7 +258,7 @@ func TestAuthorityAndReplacement(t *testing.T) {
 	if err := rec.Client.Create(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rec.Inspect(ctx, &groups[0]); err == nil {
+	if _, err := rec.Replica(ctx, &groups[0]); err == nil {
 		t.Fatal("name reuse authorized")
 	}
 	groups = discover(t, rec, set)
@@ -334,14 +338,14 @@ func TestStandaloneHashAndPrefill(t *testing.T) {
 				groups[0].Spec.Set != groups[0].Spec.LWS || groups[0].Spec.Role != role {
 				t.Fatal("wrong standalone hash group")
 			}
-			view, err := rec.Inspect(ctx, &groups[0])
+			view, err := rec.Replica(ctx, &groups[0])
 			must(t, err)
 			if (view.Mode == api.Recover) != (role == "decode") {
 				t.Fatal("wrong mode for role", role)
 			}
 			must(t, unstructured.SetNestedField(set.Object, int64(1), "status", "updatedReplicas"))
 			must(t, store.Update(ctx, set))
-			partial, err := rec.Inspect(ctx, &groups[0])
+			partial, err := rec.Replica(ctx, &groups[0])
 			must(t, err)
 			if partial.Stable {
 				t.Fatal("Deployment-backed leader advanced before the full revision")
@@ -357,5 +361,76 @@ func TestNoParentWatchNeverUsesStandaloneBudget(t *testing.T) {
 	must(t, rec.Client.Create(t.Context(), leader(0)))
 	if groups := discover(t, rec, set); len(groups) != 0 {
 		t.Fatal("unexpected fallback to standalone")
+	}
+}
+
+type fixture struct {
+	d.LWS
+	Client client.Client
+}
+
+func (src *fixture) policy() *d.DisruptionPolicy {
+	return &d.DisruptionPolicy{Reader: src.Reader, Namespace: src.Namespace}
+}
+
+func TestLWSBindingLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	src, parent, set := setup(t)
+	key := client.ObjectKeyFromObject(set)
+	rec := &enginegroup.Reconciler{Reader: src.Reader, Client: src.Client, Discovery: src}
+	obs, err := src.Set(ctx, key)
+	must(t, err)
+	list := &api.LWSRecoveryList{}
+	must(t, src.Reader.List(ctx, list))
+	if obs.State != r.LWSReady || len(list.Items) != 0 {
+		t.Fatal("discovery should only report enrollment")
+	}
+	group, inv, err := rec.Bind(ctx, key)
+	must(t, err)
+	if group == nil || !r.Bound(group) || inv == nil || ptr.Deref(group.OwnerReferences[0].BlockOwnerDeletion, true) {
+		t.Fatal("expected a nonblocking LWS owner and finalizer even before leaders exist")
+	}
+	must(t, src.Client.Delete(ctx, parent))
+	held, inv, err := rec.Bind(ctx, key)
+	must(t, err)
+	if held == nil || held.UID != group.UID || inv != nil || held.DeletionTimestamp != nil {
+		t.Fatal("missing parent must hold, not retire")
+	}
+	must(t, src.Client.Delete(ctx, set))
+	set.SetUID("replacement")
+	set.SetResourceVersion("")
+	must(t, src.Client.Create(ctx, set))
+	_, _, err = rec.Bind(ctx, key)
+	must(t, err)
+	must(t, src.Reader.Get(ctx, key, group))
+	if group.DeletionTimestamp == nil || group.Spec.LWS.UID == set.GetUID() {
+		t.Fatal("old binding survived LWS name reuse")
+	}
+	rec.Discovery = nil
+	retiring, inv, err := rec.Bind(ctx, key)
+	must(t, err)
+	if retiring == nil || retiring.UID != group.UID || inv != nil {
+		t.Fatal("finalization must proceed without discovery")
+	}
+}
+
+func TestRefuseForeignRecovery(t *testing.T) {
+	t.Parallel()
+	src, _, set := setup(t)
+	key := client.ObjectKeyFromObject(set)
+	ctx := t.Context()
+	foreign := &api.LWSRecovery{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Finalizers: []string{api.Finalizer}},
+		Spec:       api.GroupSpec{LWS: d.Ref(set)},
+	}
+	must(t, src.Client.Create(ctx, foreign))
+	rec := &enginegroup.Reconciler{Reader: src.Reader, Client: src.Client, Discovery: src}
+	if _, _, err := rec.Bind(ctx, key); err == nil {
+		t.Fatal("adopted foreign recovery object")
+	}
+	must(t, src.Reader.Get(ctx, key, foreign))
+	if foreign.DeletionTimestamp != nil {
+		t.Fatal("deleted foreign recovery object")
 	}
 }

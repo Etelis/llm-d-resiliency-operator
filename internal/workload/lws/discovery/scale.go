@@ -64,9 +64,14 @@ func drainPolicy(set, owner *unstructured.Unstructured, role string) r.DrainPoli
 	return policy
 }
 
+type DisruptionPolicy struct {
+	Reader    client.Reader
+	Namespace string
+}
+
 // Retains checks the autoscaler's floor before a voluntary interruption.
 // A hash-indexed group has no stable survivor order across a scale-in.
-func (src *Source) Retains(ctx context.Context, group, peer *r.Replica, policy r.DrainPolicy) error {
+func (src *DisruptionPolicy) Retains(ctx context.Context, group, peer *r.Replica, policy r.DrainPolicy) error {
 	var list autoscaling.HorizontalPodAutoscalerList
 	if err := src.Reader.List(ctx, &list, client.InNamespace(src.Namespace)); err != nil {
 		return err

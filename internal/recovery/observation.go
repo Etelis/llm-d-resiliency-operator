@@ -11,6 +11,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
@@ -61,9 +62,9 @@ type Inventory struct {
 	Unmanaged int
 }
 
-// Replica carries one independent working copy. EngineGroup supplies the shared owner and version.
+// Replica carries one independent working copy. LWSRecovery supplies the shared owner and version.
 type Replica struct {
-	*api.EngineGroup
+	*api.LWSRecovery
 	State api.ReplicaStatus
 }
 
@@ -236,4 +237,32 @@ func Published(target *Target, members []api.Member) bool {
 		}
 	}
 	return true
+}
+
+var LWSGVK = schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
+
+type LWSState uint8
+
+const (
+	LWSUnsettled LWSState = iota
+	LWSGone
+	LWSUnmanaged
+	LWSReady
+)
+
+// LWSObservation keeps the LWS identity even while its parent is unsettled.
+// Only a ready observation carries inventory. Desired zero means retirement.
+type LWSObservation struct {
+	State     LWSState
+	Owner     metav1.OwnerReference
+	Spec      api.GroupSpec
+	Inventory *Inventory
+}
+
+func Bound(group *api.LWSRecovery) bool {
+	ref := metav1.GetControllerOf(group)
+	lws := group.Spec.LWS
+	return ref != nil && ref.Kind == LWSGVK.Kind && ref.APIVersion == LWSGVK.GroupVersion().String() &&
+		lws.UID != "" && ref.UID == lws.UID && ref.Name == lws.Name && group.Name == lws.Name &&
+		slices.Contains(group.Finalizers, api.Finalizer)
 }

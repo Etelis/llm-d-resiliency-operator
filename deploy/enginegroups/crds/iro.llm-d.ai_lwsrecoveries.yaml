@@ -3,16 +3,16 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: enginegroups.iro.llm-d.ai
+  name: lwsrecoveries.iro.llm-d.ai
 spec:
   group: iro.llm-d.ai
   names:
-    kind: EngineGroup
-    listKind: EngineGroupList
-    plural: enginegroups
+    kind: LWSRecovery
+    listKind: LWSRecoveryList
+    plural: lwsrecoveries
     shortNames:
-      - eg
-    singular: enginegroup
+      - lwsr
+    singular: lwsrecovery
   scope: Namespaced
   versions:
     - additionalPrinterColumns:

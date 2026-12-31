@@ -46,7 +46,7 @@ var (
 	ErrChanging  = errors.New("group ownership, layout or lifecycle is unsettled")
 	ErrUnmanaged = errors.New("set is not enrolled")
 	ParentGVK    = schema.GroupVersionKind{Group: "disaggregatedset.x-k8s.io", Version: "v1", Kind: "DisaggregatedSet"}
-	SetGVK       = schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
+	SetGVK       = r.LWSGVK
 )
 
 func Set() *unstructured.Unstructured {
@@ -237,8 +237,7 @@ func Parent() *unstructured.Unstructured {
 	return obj
 }
 
-type Source struct {
-	Client         client.Client
+type LWS struct {
 	Reader         client.Reader
 	Namespace      string
 	Container      string
@@ -275,7 +274,7 @@ func hasRole(parent *unstructured.Unstructured, name string) bool {
 	return false
 }
 
-func (src *Source) resolve(ctx context.Context, set *unstructured.Unstructured) (binding, error) {
+func (src *LWS) resolve(ctx context.Context, set *unstructured.Unstructured) (binding, error) {
 	if set.GetNamespace() != src.Namespace || set.GetUID() == "" || set.GetDeletionTimestamp() != nil {
 		return binding{}, ErrChanging
 	}
@@ -340,7 +339,7 @@ func indexOf(set *unstructured.Unstructured, pod *corev1.Pod) (intstr.IntOrStrin
 	return intstr.FromInt32(int32(ordinal)), nil
 }
 
-func (src *Source) identity(ctx context.Context, set *unstructured.Unstructured,
+func (src *LWS) identity(ctx context.Context, set *unstructured.Unstructured,
 	pod *corev1.Pod,
 ) (api.ReplicaBinding, *appsv1.StatefulSet, error) {
 	sts, err := leaderOwner(ctx, src.Reader, pod, set)
@@ -375,11 +374,10 @@ func closedTemplate(set *unstructured.Unstructured) bool {
 	return true
 }
 
-func (src *Source) Inspect(ctx context.Context, group *r.Replica) (*r.Topology, error) {
+func (src *LWS) Replica(ctx context.Context, group *r.Replica) (*r.Topology, error) {
 	spec := &group.State.ReplicaBinding
 	if group.Namespace != src.Namespace || group.UID == "" || group.DeletionTimestamp != nil || spec.Size < 1 || spec.Size > 256 ||
-		!owns(group, SetGVK.Kind, SetVersion, group.Spec.LWS) ||
-		group.Name != group.Spec.LWS.Name || !slices.Contains(group.Finalizers, api.Finalizer) {
+		!r.Bound(group.LWSRecovery) {
 		return nil, ErrChanging
 	}
 	set := Set()

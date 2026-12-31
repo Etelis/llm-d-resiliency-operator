@@ -9,10 +9,10 @@ metadata:
   name: iro
 rules:
   - apiGroups: ["iro.llm-d.ai"]
-    resources: ["enginegroups"]
+    resources: ["lwsrecoveries"]
     verbs: ["get", "list", "watch", "create", "update", "delete"]
   - apiGroups: ["iro.llm-d.ai"]
-    resources: ["enginegroups/status", "enginegroups/finalizers"]
+    resources: ["lwsrecoveries/status", "lwsrecoveries/finalizers"]
     verbs: ["update"]
   - apiGroups: ["leaderworkerset.x-k8s.io"]
     resources: ["leaderworkersets"]

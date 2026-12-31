@@ -65,10 +65,10 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 		t.Fatal(err)
 	}
 	test := &pair{key: client.ObjectKey{Name: "decode", Namespace: "serving"}}
-	group := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
+	group := &api.LWSRecovery{ObjectMeta: metav1.ObjectMeta{
 		Name: test.key.Name, Namespace: test.key.Namespace, UID: "group",
-		Finalizers: []string{api.Finalizer},
-	}, Spec: api.GroupSpec{Set: api.Ref{UID: "set"}}}
+		Finalizers: []string{api.Finalizer}, OwnerReferences: lwsOwner(test.key.Name, "lws"),
+	}, Spec: api.GroupSpec{LWS: api.Ref{Name: test.key.Name, UID: "lws"}, Set: api.Ref{UID: "set"}}}
 	for idx := range count {
 		suffix := strconv.Itoa(int(idx))
 		members := []api.Member{
@@ -133,7 +133,7 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 			return nil
 		}}).Build()
 	test.rec = &eg.Reconciler{
-		Source: test, Reader: test.store, Client: test.store, Namespace: test.key.Namespace,
+		Discovery: test, Disruption: test, Reader: test.store, Client: test.store, Namespace: test.key.Namespace,
 		Timeout: time.Second, Engines: map[string]r.Plugin{"test": test}, Ops: test, Enabled: true,
 	}
 	return test
@@ -141,8 +141,8 @@ func newReplicas(t *testing.T, phase string, count int32) *pair {
 
 var errRejected = errors.New("write interrupted")
 
-func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGroup, *r.Inventory, error) {
-	group := &api.EngineGroup{}
+func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.LWSRecovery, *r.Inventory, error) {
+	group := &api.LWSRecovery{}
 	if err := test.store.Get(ctx, key, group); err != nil {
 		return nil, nil, err
 	}
@@ -156,7 +156,7 @@ func (test *pair) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGr
 	return group, inv, nil
 }
 
-func (test *pair) Inspect(_ context.Context, replica *r.Replica) (*r.Topology, error) {
+func (test *pair) Replica(_ context.Context, replica *r.Replica) (*r.Topology, error) {
 	if test.fail == "peer" && replica.State.GroupIndex.IntValue() == 1 {
 		return nil, apierrors.NewServiceUnavailable("read failed")
 	}
@@ -582,9 +582,10 @@ func TestContendingReservations(t *testing.T) {
 			if test.tick(t).Replicas[0].GrowthClaim != api.GrowthPending {
 				t.Fatal("missing initial reservation")
 			}
-			other := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
+			other := &api.LWSRecovery{ObjectMeta: metav1.ObjectMeta{
 				Name: "other", Namespace: test.key.Namespace, UID: uid, Finalizers: []string{api.Finalizer},
-			}, Spec: api.GroupSpec{Set: api.Ref{UID: "set"}}}
+				OwnerReferences: lwsOwner("other", "other-lws"),
+			}, Spec: api.GroupSpec{LWS: api.Ref{Name: "other", UID: "other-lws"}, Set: api.Ref{UID: "set"}}}
 			if err := test.store.Create(t.Context(), other); err != nil {
 				t.Fatal(err)
 			}
@@ -648,7 +649,7 @@ func TestConflictDoesNotHideAnInterruptedLoss(t *testing.T) {
 
 func (test *pair) restart() {
 	test.rec = &eg.Reconciler{
-		Source: test, Reader: test.store, Client: test.store,
+		Discovery: test, Disruption: test, Reader: test.store, Client: test.store,
 		Namespace: test.key.Namespace, Timeout: time.Second, Engines: map[string]r.Plugin{"test": test}, Ops: test, Enabled: true,
 	}
 }
@@ -757,5 +758,33 @@ func TestInvalidCheckpointAndIncidentLimits(t *testing.T) {
 				t.Fatal("invalid checkpoint allowed dispatch")
 			}
 		})
+	}
+}
+
+func lwsOwner(name string, uid types.UID) []metav1.OwnerReference {
+	yes := true
+	return []metav1.OwnerReference{{
+		Name: name, UID: uid, Kind: r.LWSGVK.Kind,
+		APIVersion: r.LWSGVK.GroupVersion().String(), Controller: &yes,
+	}}
+}
+
+func (test *pair) Set(ctx context.Context, key client.ObjectKey) (r.LWSObservation, error) {
+	group, inv, err := test.Load(ctx, key)
+	if err != nil {
+		return r.LWSObservation{}, err
+	}
+	return r.LWSObservation{State: r.LWSReady, Owner: group.OwnerReferences[0], Spec: group.Spec, Inventory: inv}, nil
+}
+
+func TestGrowthWithoutDisruptionPolicy(t *testing.T) {
+	t.Parallel()
+	test := newPair(t, growth)
+	test.rec.Disruption = nil
+	for range 3 {
+		row := test.tick(t).Replicas[0]
+		if row.GrowthClaim != "" || row.Pending != nil || test.calls[0].Load() != 0 {
+			t.Fatal("growth proceeded without scale protection")
+		}
 	}
 }

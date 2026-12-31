@@ -28,7 +28,7 @@ type attempt struct {
 }
 
 func (rec *Reconciler) current(ctx context.Context, group *r.Replica, expected *r.Topology) bool {
-	live, err := rec.Source.Inspect(ctx, group)
+	live, err := rec.Discovery.Replica(ctx, group)
 	return err == nil && eligible(group, live) && live.Stable == expected.Stable && live.Policy == expected.Policy &&
 		live.Target.Same(&expected.Target) &&
 		slices.Equal(live.Target.Endpoints, expected.Target.Endpoints)
@@ -41,7 +41,7 @@ func (rec *Reconciler) fence(ctx context.Context, job *work) bool {
 	if err != nil || cfg != *run.cfg || !rec.Enabled || !rec.current(ctx, &job.Replica, run.view) {
 		return false
 	}
-	live := &api.EngineGroup{}
+	live := &api.LWSRecovery{}
 	if err := rec.Reader.Get(ctx, client.ObjectKeyFromObject(&job.Replica), live); err != nil ||
 		live.UID != job.UID || live.ResourceVersion != job.ResourceVersion || live.DeletionTimestamp != nil {
 		return false

@@ -28,7 +28,7 @@ import (
 // pool is one LWS replica with four Pods and its persisted checkpoint.
 type pool struct {
 	t      *testing.T
-	src    *d.Source
+	src    *fixture
 	set    *unstructured.Unstructured
 	ops    *d.Operations
 	group  *r.Replica
@@ -119,7 +119,7 @@ func (p *pool) ports() []string {
 
 func (p *pool) inspect() *r.Topology {
 	p.t.Helper()
-	view, err := p.src.Inspect(p.t.Context(), p.group)
+	view, err := p.src.Replica(p.t.Context(), p.group)
 	must(p.t, err)
 	return view
 }
@@ -145,7 +145,7 @@ func (p *pool) admit(excluded int) {
 func (p *pool) stage(kind string) {
 	p.t.Helper()
 	p.group.State.Pending = &api.Action{Kind: kind, ID: kind, Issued: true}
-	must(p.t, p.src.Client.Update(p.t.Context(), p.group.EngineGroup))
+	must(p.t, p.src.Client.Update(p.t.Context(), p.group.LWSRecovery))
 }
 
 func (p *pool) publish() error {
@@ -256,7 +256,7 @@ func TestPublishAuthority(t *testing.T) {
 		"overlap":      func(p *pool, _ *r.Topology) { p.group.State.Admitted[1].Slot = 0 },
 		"bad port":     func(p *pool, _ *r.Topology) { p.group.State.Admitted[1].Port = 70000 },
 		"checkpoint": func(p *pool, _ *r.Topology) {
-			current := &api.EngineGroup{}
+			current := &api.LWSRecovery{}
 			must(p.t, p.src.Reader.Get(p.t.Context(), client.ObjectKeyFromObject(p.group), current))
 			current.Labels["changed"] = "true"
 			must(p.t, p.src.Client.Update(p.t.Context(), current))

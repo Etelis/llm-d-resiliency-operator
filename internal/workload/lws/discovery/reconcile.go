@@ -11,7 +11,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,70 +20,42 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-const OwnerLabel = "iro.llm-d.ai/set"
-
 func (b *binding) spec(set *unstructured.Unstructured) api.GroupSpec {
 	return api.GroupSpec{Set: api.Ref{Name: b.owner.Name, UID: b.owner.UID}, LWS: Ref(set), Role: b.role}
 }
 
-// Load binds the LWS even when it has no leaders. A previous incarnation
-// must finish retiring before the shared name can be reused.
-func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineGroup, *r.Inventory, error) {
-	group := &api.EngineGroup{}
-	err := src.Reader.Get(ctx, key, group)
-	switch {
-	case apierrors.IsNotFound(err):
-		group = nil
-	case err != nil:
-		return nil, nil, err
-	case group.Spec.LWS.Name != key.Name || !owns(group, SetGVK.Kind, SetVersion, group.Spec.LWS) ||
-		!slices.Contains(group.Finalizers, api.Finalizer):
-		return nil, nil, ErrChanging
-	case group.DeletionTimestamp != nil:
-		return group, nil, nil
-	}
+// Set reads enrollment and leader identities without inspecting individual workers.
+func (src *LWS) Set(ctx context.Context, key client.ObjectKey) (r.LWSObservation, error) {
+	var obs r.LWSObservation
 	set := Set()
-	err = src.Reader.Get(ctx, key, set)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, nil, err
-	}
-	if err != nil || set.GetDeletionTimestamp() != nil || group != nil && group.Spec.LWS != Ref(set) {
-		return nil, nil, src.remove(ctx, group)
-	}
-	scope, err := src.resolve(ctx, set)
-	if errors.Is(err, ErrUnmanaged) {
-		return nil, nil, src.remove(ctx, group)
-	}
-	if errors.Is(err, ErrChanging) || apierrors.IsNotFound(err) {
-		return group, nil, nil
+	err := src.Reader.Get(ctx, key, set)
+	if apierrors.IsNotFound(err) || err == nil && set.GetDeletionTimestamp() != nil {
+		obs.State = r.LWSGone
+		return obs, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return obs, err
 	}
-	spec := scope.spec(set)
-	if group == nil {
-		group = &api.EngineGroup{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: key.Name, Namespace: key.Namespace, Finalizers: []string{api.Finalizer},
-				Labels:          map[string]string{OwnerLabel: scope.owner.Name},
-				OwnerReferences: []metav1.OwnerReference{owner(set)},
-			},
-			Spec: spec,
-		}
-		if err := src.Client.Create(ctx, group); err != nil {
-			return nil, nil, err
-		}
+	obs.Owner = owner(set)
+	scope, err := src.resolve(ctx, set)
+	if errors.Is(err, ErrUnmanaged) {
+		obs.State = r.LWSUnmanaged
+		return obs, nil
 	}
-	if group.Spec != spec {
-		return group, nil, nil
+	if errors.Is(err, ErrChanging) || apierrors.IsNotFound(err) {
+		return obs, nil
 	}
+	if err != nil {
+		return obs, err
+	}
+	obs.Spec = scope.spec(set)
 	inv := &r.Inventory{Policy: scope.policy, Mode: scope.mode, Desired: 1}
 	count, ok, err := unstructured.NestedInt64(set.Object, "spec", "replicas")
 	if err != nil {
-		return nil, nil, err
+		return obs, err
 	}
 	if count < 0 {
-		return group, nil, nil
+		return obs, nil
 	} else if ok {
 		inv.Desired = count
 	}
@@ -92,7 +63,7 @@ func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineG
 	if err := src.Reader.List(ctx, &pods, client.InNamespace(key.Namespace), client.MatchingLabels{
 		SetLabel: key.Name, IndexLabel: "0",
 	}); err != nil {
-		return nil, nil, err
+		return obs, err
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -103,26 +74,18 @@ func (src *Source) Load(ctx context.Context, key client.ObjectKey) (*api.EngineG
 		if err == nil {
 			inv.Leaders = append(inv.Leaders, binding)
 		} else if !errors.Is(err, ErrChanging) && !apierrors.IsNotFound(err) {
-			return nil, nil, err
+			return obs, err
 		}
 	}
 	slices.SortFunc(inv.Leaders, func(a, b api.ReplicaBinding) int {
 		return strings.Compare(a.LeaderPodName, b.LeaderPodName)
 	})
-	return group, inv, nil
+	obs.State, obs.Inventory = r.LWSReady, inv
+	return obs, nil
 }
 
-func (src *Source) remove(ctx context.Context, group *api.EngineGroup) error {
-	if group == nil {
-		return nil
-	}
-	return client.IgnoreNotFound(src.Client.Delete(ctx, group, client.Preconditions{
-		UID: &group.UID, ResourceVersion: &group.ResourceVersion,
-	}))
-}
-
-// A Pod, its LWS and its EngineGroup all enqueue the same namespaced key.
-func (src *Source) Affected(ctx context.Context, obj client.Object) []reconcile.Request {
+// A Pod, its LWS and its LWSRecovery all enqueue the same namespaced key.
+func (src *LWS) Affected(ctx context.Context, obj client.Object) []reconcile.Request {
 	if obj.GetNamespace() != src.Namespace {
 		return nil
 	}
@@ -140,7 +103,7 @@ func (src *Source) Affected(ctx context.Context, obj client.Object) []reconcile.
 		return nil
 	}
 	sets := Sets()
-	if err := src.Client.List(ctx, sets, client.InNamespace(src.Namespace), labels); err != nil {
+	if err := src.Reader.List(ctx, sets, client.InNamespace(src.Namespace), labels); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "list affected LWSs")
 		return nil
 	}

@@ -37,7 +37,7 @@ import (
 )
 
 type nativeFlow struct {
-	source  *d.Source
+	source  *fixture
 	key     client.ObjectKey
 	pods    []client.ObjectKey
 	plugins map[string]r.Plugin
@@ -91,7 +91,8 @@ func newNativeFlow(t *testing.T, engine string, plugins map[string]r.Plugin) *na
 func (run *nativeFlow) restart() {
 	src := run.source
 	run.rec = &eg.Reconciler{
-		Client: src.Client, Reader: src.Reader, Namespace: src.Namespace, Source: src, Engines: run.plugins,
+		Client: src.Client, Reader: src.Reader, Namespace: src.Namespace, Discovery: src,
+		Disruption: src.policy(), Engines: run.plugins,
 		Timeout: 5 * time.Second, Enabled: true,
 		Ops: &d.Operations{Client: src.Client, Reader: src.Reader, Namespace: src.Namespace},
 	}
@@ -102,7 +103,7 @@ func (run *nativeFlow) tick(t *testing.T) *api.ReplicaStatus {
 	ctx := t.Context()
 	_, err := run.rec.Reconcile(ctx, ctrl.Request{NamespacedName: run.key})
 	must(t, err)
-	group := &api.EngineGroup{}
+	group := &api.LWSRecovery{}
 	must(t, run.source.Reader.Get(ctx, run.key, group))
 	if len(group.Status.Replicas) != 1 {
 		t.Fatalf("expected one replica, got %+v", group.Status)

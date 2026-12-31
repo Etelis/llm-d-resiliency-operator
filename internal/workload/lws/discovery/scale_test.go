@@ -22,8 +22,8 @@ func TestScaleInProtectsBothOrdinals(t *testing.T) {
 	for _, external := range []bool{false, true} {
 		src, parent, set := setup(t)
 		ctx := t.Context()
-		group := &api.EngineGroup{Spec: api.GroupSpec{Set: d.Ref(parent), LWS: d.Ref(set), Role: "decode"}}
-		primary, peer := &r.Replica{EngineGroup: group}, &r.Replica{EngineGroup: group}
+		group := &api.LWSRecovery{Spec: api.GroupSpec{Set: d.Ref(parent), LWS: d.Ref(set), Role: "decode"}}
+		primary, peer := &r.Replica{LWSRecovery: group}, &r.Replica{LWSRecovery: group}
 		primary.State.GroupIndex, peer.State.GroupIndex = intstr.FromInt32(0), intstr.FromInt32(1)
 		policy := r.DrainPolicy{Desired: 3, External: external}
 		ref := autoscaling.CrossVersionObjectReference{APIVersion: d.SetVersion, Kind: d.SetGVK.Kind, Name: set.GetName()}
@@ -39,7 +39,7 @@ func TestScaleInProtectsBothOrdinals(t *testing.T) {
 			scaler.SetOwnerReferences(owner(parent, d.ParentGVK.Kind, ref.APIVersion))
 			must(t, unstructured.SetNestedField(scaler.Object, int64(3), "spec", "replicas"))
 			must(t, src.Client.Create(ctx, scaler))
-			if src.Retains(ctx, primary, peer, policy) == nil {
+			if src.policy().Retains(ctx, primary, peer, policy) == nil {
 				t.Fatal("unknown scaler policy allowed a drain")
 			}
 		}
@@ -48,21 +48,21 @@ func TestScaleInProtectsBothOrdinals(t *testing.T) {
 			Spec:       autoscaling.HorizontalPodAutoscalerSpec{ScaleTargetRef: ref, MinReplicas: ptr.To(int32(1)), MaxReplicas: 8},
 		}
 		must(t, src.Client.Create(ctx, hpa))
-		if src.Retains(ctx, primary, peer, policy) == nil || src.Retains(ctx, peer, primary, policy) == nil {
+		if src.policy().Retains(ctx, primary, peer, policy) == nil || src.policy().Retains(ctx, peer, primary, policy) == nil {
 			t.Fatal("scale-in can remove a required replica")
 		}
 		hpa.Spec.MinReplicas = ptr.To(int32(2))
 		must(t, src.Client.Update(ctx, hpa))
-		must(t, src.Retains(ctx, primary, peer, policy))
+		must(t, src.policy().Retains(ctx, primary, peer, policy))
 		peer.State.GroupIndex = intstr.FromString("hash")
-		if src.Retains(ctx, primary, peer, policy) == nil {
+		if src.policy().Retains(ctx, primary, peer, policy) == nil {
 			t.Fatal("assumed which hash replica survives")
 		}
 		peer.State.GroupIndex = intstr.FromInt32(1)
 		if external {
 			must(t, unstructured.SetNestedField(scaler.Object, int64(1), "spec", "replicas"))
 			must(t, src.Client.Update(ctx, scaler))
-			if src.Retains(ctx, primary, peer, policy) == nil {
+			if src.policy().Retains(ctx, primary, peer, policy) == nil {
 				t.Fatal("missed pending scale-in")
 			}
 		}

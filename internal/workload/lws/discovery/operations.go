@@ -37,7 +37,7 @@ func (ops *Operations) guard(ctx context.Context, group *r.Replica, inherited *a
 		inherited == nil && (action == nil || action.ID == "" || !action.Issued) {
 		return ErrUnsafe
 	}
-	current := &api.EngineGroup{}
+	current := &api.LWSRecovery{}
 	if err := ops.Reader.Get(ctx, client.ObjectKeyFromObject(group), current); err != nil {
 		return err
 	}

@@ -42,7 +42,7 @@ func (test *timedReplicas) reads() int32 {
 	return calls
 }
 
-func (test *timedReplicas) Inspect(_ context.Context, group *r.Replica) (*r.Topology, error) {
+func (test *timedReplicas) Replica(_ context.Context, group *r.Replica) (*r.Topology, error) {
 	members := group.State.Admitted
 	target := r.Target{
 		Engine: "test", Recover: true, Model: "test",
@@ -99,7 +99,7 @@ func timedGroup(t *testing.T, count int, latency func(int, int32) time.Duration)
 	if err := test.store.Status().Update(t.Context(), group); err != nil {
 		t.Fatal(err)
 	}
-	test.rec.Source, test.rec.Engines["test"], test.rec.Timeout = test, test, 10*time.Second
+	test.rec.Discovery, test.rec.Engines["test"], test.rec.Timeout = test, test, 10*time.Second
 	return test
 }
 

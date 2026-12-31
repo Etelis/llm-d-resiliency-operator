@@ -64,7 +64,7 @@ func (rec *Reconciler) read(ctx context.Context, prior *observation, uid types.U
 	return obs
 }
 
-func (job *work) fail(group *api.EngineGroup, reason string) {
+func (job *work) fail(group *api.LWSRecovery, reason string) {
 	st := api.ReplicaStatus{ReplicaBinding: job.State.ReplicaBinding}
 	for i := range group.Status.Replicas {
 		if before := &group.Status.Replicas[i]; before.LeaderPodUID == st.LeaderPodUID {

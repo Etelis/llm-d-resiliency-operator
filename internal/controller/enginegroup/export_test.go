@@ -9,7 +9,7 @@ import (
 	api "github.com/llm-d/llm-d-resiliency-operator/api/v1alpha1"
 )
 
-func Claims(rec *Reconciler, ctx context.Context, group *api.EngineGroup) (int, error) {
+func Claims(rec *Reconciler, ctx context.Context, group *api.LWSRecovery) (int, error) {
 	b, err := rec.claims(ctx, group)
 	return b.used, err
 }

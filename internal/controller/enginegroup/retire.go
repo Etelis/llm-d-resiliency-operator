@@ -21,11 +21,11 @@ import (
 
 // A replacement can reuse the ordinal or name, never a checkpoint. Keep
 // retiring participants in the inventory until they can no longer run.
-func replicas(group *api.EngineGroup, inv *r.Inventory) []work {
+func replicas(group *api.LWSRecovery, inv *r.Inventory) []work {
 	var jobs []work
 	for i := range group.Status.Replicas {
 		state := group.Status.Replicas[i].DeepCopy()
-		jobs = append(jobs, work{Replica: r.Replica{EngineGroup: group, State: *state}})
+		jobs = append(jobs, work{Replica: r.Replica{LWSRecovery: group, State: *state}})
 	}
 	if inv == nil || group.DeletionTimestamp != nil || inv.Desired == 0 {
 		return jobs
@@ -47,7 +47,7 @@ func replicas(group *api.EngineGroup, inv *r.Inventory) []work {
 			continue
 		}
 		remaining -= reservation(b.Size)
-		jobs = append(jobs, work{active: true, Replica: r.Replica{EngineGroup: group, State: api.ReplicaStatus{ReplicaBinding: b}}})
+		jobs = append(jobs, work{active: true, Replica: r.Replica{LWSRecovery: group, State: api.ReplicaStatus{ReplicaBinding: b}}})
 	}
 	return jobs
 }

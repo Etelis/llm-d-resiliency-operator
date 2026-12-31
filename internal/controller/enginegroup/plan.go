@@ -35,7 +35,7 @@ func (rec *Reconciler) step(ctx context.Context, job *work, cfg *r.Config, inv *
 		job.hold("InvalidConfiguration")
 		return nil
 	}
-	view, err := rec.Source.Inspect(ctx, &job.Replica)
+	view, err := rec.Discovery.Replica(ctx, &job.Replica)
 	if err != nil {
 		if retryRead(err) {
 			return err

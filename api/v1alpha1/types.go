@@ -17,7 +17,7 @@ import (
 var GroupVersion = schema.GroupVersion{Group: "iro.llm-d.ai", Version: "v1alpha1"}
 
 func AddToScheme(scheme *runtime.Scheme) error {
-	scheme.AddKnownTypes(GroupVersion, &EngineGroup{}, &EngineGroupList{})
+	scheme.AddKnownTypes(GroupVersion, &LWSRecovery{}, &LWSRecoveryList{})
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil
 }
@@ -31,7 +31,7 @@ const (
 )
 
 // +kubebuilder:object:root=true
-// +kubebuilder:resource:shortName=eg,scope=Namespaced
+// +kubebuilder:resource:path=lwsrecoveries,shortName=lwsr,scope=Namespaced
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Set",type=string,priority=1,JSONPath=`.spec.setRef.name`
 // +kubebuilder:printcolumn:name="Role",type=string,priority=1,JSONPath=`.spec.role`
@@ -42,7 +42,7 @@ const (
 // +kubebuilder:printcolumn:name="FullCapacity",type=string,JSONPath=`.status.conditions[?(@.type=="FullCapacity")].status`
 // +kubebuilder:printcolumn:name="Blocked",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].status`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].reason`
-type EngineGroup struct {
+type LWSRecovery struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              GroupSpec   `json:"spec"`
@@ -50,10 +50,10 @@ type EngineGroup struct {
 }
 
 // +kubebuilder:object:root=true
-type EngineGroupList struct {
+type LWSRecoveryList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []EngineGroup `json:"items"`
+	Items           []LWSRecovery `json:"items"`
 }
 
 type Ref struct {

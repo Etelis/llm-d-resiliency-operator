@@ -110,8 +110,8 @@ func newLifecycle(t *testing.T) *lifecycle {
 		}
 	})
 	// The fixture enrolled this LWS through its parent.
-	must(t, run.src.Client.Delete(t.Context(), run.group.EngineGroup))
-	group := &api.EngineGroup{}
+	must(t, run.src.Client.Delete(t.Context(), run.group.LWSRecovery))
+	group := &api.LWSRecovery{}
 	run.req = ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run.set)}
 	if err := run.src.Client.Get(t.Context(), run.req.NamespacedName, group); err == nil {
 		group.Finalizers = nil
@@ -121,7 +121,8 @@ func newLifecycle(t *testing.T) *lifecycle {
 		ObjectMeta: metav1.ObjectMeta{Name: r.ConfigName, Namespace: "serving"},
 	}))
 	run.rec = &eg.Reconciler{
-		Client: run.src.Client, Reader: run.src.Reader, Namespace: "serving", Source: run.src, Ops: run.ops,
+		Client: run.src.Client, Reader: run.src.Reader, Namespace: "serving", Discovery: run.src,
+		Disruption: run.src.policy(), Ops: run.ops,
 		Engines: map[string]r.Plugin{"vllm": run.engine}, Timeout: 5 * time.Second, Enabled: true,
 	}
 	return run
@@ -134,14 +135,14 @@ func (run *lifecycle) changeSet(change func(*unstructured.Unstructured)) {
 	must(run.t, run.src.Client.Update(run.t.Context(), run.set))
 }
 
-func (run *lifecycle) read() *api.EngineGroup {
+func (run *lifecycle) read() *api.LWSRecovery {
 	run.t.Helper()
-	group := &api.EngineGroup{}
+	group := &api.LWSRecovery{}
 	must(run.t, run.src.Reader.Get(run.t.Context(), run.req.NamespacedName, group))
 	return group
 }
 
-func (run *lifecycle) tick(count int) *api.EngineGroup {
+func (run *lifecycle) tick(count int) *api.LWSRecovery {
 	run.t.Helper()
 	for range count {
 		time.Sleep(5 * time.Second)
@@ -158,7 +159,7 @@ func (run *lifecycle) expect(ports ...string) {
 	}
 }
 
-func (run *lifecycle) serve() *api.EngineGroup {
+func (run *lifecycle) serve() *api.LWSRecovery {
 	run.t.Helper()
 	group := run.tick(8)
 	run.expect("8000", "8000", "8000", "8000")
@@ -176,7 +177,7 @@ func (run *lifecycle) lose(slot int) {
 	})
 }
 
-func blocked(group *api.EngineGroup) string {
+func blocked(group *api.LWSRecovery) string {
 	if len(group.Status.Replicas) == 0 {
 		return ""
 	}
@@ -276,7 +277,7 @@ func TestLeaderReplacementFencesOldWorkers(t *testing.T) {
 	})
 }
 
-func (run *lifecycle) attest(group *api.EngineGroup) {
+func (run *lifecycle) attest(group *api.LWSRecovery) {
 	run.t.Helper()
 	row := &group.Status.Replicas[0]
 	for i := range row.Admitted {
@@ -594,9 +595,9 @@ func TestInheritedOfferNeedsLiveCheckpointAndPod(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				run := newLifecycle(t)
 				group := run.serve()
-				replica := &r.Replica{EngineGroup: group, State: group.Status.Replicas[0]}
+				replica := &r.Replica{LWSRecovery: group, State: group.Status.Replicas[0]}
 				run.edit(3, func(pod *corev1.Pod) { restartProcess(pod, false) })
-				view, err := run.src.Inspect(t.Context(), replica)
+				view, err := run.src.Replica(t.Context(), replica)
 				must(t, err)
 				before := len(run.writes)
 				switch scenario {

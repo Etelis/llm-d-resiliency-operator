@@ -26,10 +26,13 @@ import (
 	r "github.com/llm-d/llm-d-resiliency-operator/internal/recovery"
 )
 
-type Source interface {
+type LWSDiscovery interface {
+	Set(context.Context, client.ObjectKey) (r.LWSObservation, error)
+	Replica(context.Context, *r.Replica) (*r.Topology, error)
+}
+
+type DisruptionPolicy interface {
 	Retains(context.Context, *r.Replica, *r.Replica, r.DrainPolicy) error
-	Load(context.Context, client.ObjectKey) (*api.EngineGroup, *r.Inventory, error)
-	Inspect(context.Context, *r.Replica) (*r.Topology, error)
 }
 
 type Operations interface {
@@ -39,16 +42,17 @@ type Operations interface {
 }
 
 type Reconciler struct {
-	Client    client.Client
-	Reader    client.Reader
-	Namespace string
-	Source    Source
-	Engines   map[string]r.Plugin
-	Ops       Operations
-	Recorder  events.EventRecorder
-	Enabled   bool
-	Timeout   time.Duration
-	recent    sync.Map // namespaced LWS key to schedule
+	Client     client.Client
+	Reader     client.Reader
+	Namespace  string
+	Discovery  LWSDiscovery
+	Disruption DisruptionPolicy
+	Engines    map[string]r.Plugin
+	Ops        Operations
+	Recorder   events.EventRecorder
+	Enabled    bool
+	Timeout    time.Duration
+	recent     sync.Map // namespaced LWS key to schedule
 }
 
 const backstop = 30 * time.Second
@@ -101,7 +105,7 @@ func (rec *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 	key := req.NamespacedName
 	start := time.Now()
 	prior, _ := rec.recent.LoadAndDelete(key)
-	group, inv, err := rec.Source.Load(ctx, key)
+	group, inv, err := rec.Bind(ctx, key)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

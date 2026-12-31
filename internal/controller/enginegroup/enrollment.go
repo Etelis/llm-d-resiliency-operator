@@ -24,7 +24,7 @@ func reservation(size int32) int {
 	return 4096 + 2*payloadLimit + (int(size)+1)*1408
 }
 
-func enrollmentRoom(group *api.EngineGroup) int {
+func enrollmentRoom(group *api.LWSRecovery) int {
 	envelope := *group
 	envelope.Status.Replicas = nil
 	raw, err := json.Marshal(&envelope)

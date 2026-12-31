@@ -24,12 +24,12 @@ type budget struct {
 // Reserve first, then recheck the live set before admitting a planned
 // interruption. The last claimant to write must see all earlier claims, including
 // retiring replicas. A failed resourceVersion check invalidates the pass.
-func (rec *Reconciler) claims(ctx context.Context, group *api.EngineGroup) (budget, error) {
+func (rec *Reconciler) claims(ctx context.Context, group *api.LWSRecovery) (budget, error) {
 	if group.Spec.Set.UID == "" || group.UID == "" || group.ResourceVersion == "" || group.DeletionTimestamp != nil ||
 		!slices.Contains(group.Finalizers, api.Finalizer) {
 		return budget{}, r.ErrCheckpoint
 	}
-	var groups api.EngineGroupList
+	var groups api.LWSRecoveryList
 	if err := rec.Reader.List(ctx, &groups, client.InNamespace(group.Namespace)); err != nil {
 		return budget{}, err
 	}
@@ -81,7 +81,7 @@ func candidate(jobs []work) *work {
 	return first
 }
 
-func (rec *Reconciler) admit(ctx context.Context, group *api.EngineGroup, jobs []work, cfg *r.Config) {
+func (rec *Reconciler) admit(ctx context.Context, group *api.LWSRecovery, jobs []work, cfg *r.Config) {
 	first := candidate(jobs)
 	if first == nil {
 		return
@@ -144,12 +144,16 @@ func (rec *Reconciler) keepServing(ctx context.Context, jobs []work, cfg *r.Conf
 			job.deferGrowth(cfg, "WaitingForServingPeer")
 			continue
 		}
+		if rec.Disruption == nil {
+			job.deferGrowth(cfg, "WaitingForScaleProtection")
+			continue
+		}
 		if job.disruptive() {
 			job.dispatch.peer = peer
 			continue
 		}
 		check, cancel := context.WithTimeout(ctx, rec.timeout())
-		err := rec.Source.Retains(check, &job.Replica, peer.replica(), policy)
+		err := rec.Disruption.Retains(check, &job.Replica, peer.replica(), policy)
 		cancel()
 		if err != nil {
 			job.deferGrowth(cfg, "WaitingForScaleProtection")
@@ -194,7 +198,7 @@ func (rec *Reconciler) peerReady(ctx context.Context, run *attempt) bool {
 	if peer == nil {
 		return run.view.Policy.AllowSingle && run.view.Policy.Desired == 1
 	}
-	view, err := rec.Source.Inspect(ctx, peer)
+	view, err := rec.Discovery.Replica(ctx, peer)
 	if err != nil || !validView(peer, view) || view.Policy != run.view.Policy ||
 		view.Target.Model != run.view.Target.Model || view.Target.Engine != run.view.Target.Engine ||
 		!r.Published(&view.Target, peer.State.Admitted) {
@@ -216,7 +220,7 @@ func (rec *Reconciler) peerReady(ctx context.Context, run *attempt) bool {
 
 func (rec *Reconciler) permit(ctx context.Context, job *work) bool {
 	run := job.dispatch
-	claims, err := rec.claims(ctx, job.EngineGroup)
+	claims, err := rec.claims(ctx, job.LWSRecovery)
 	if err != nil || claims.used > run.cfg.MaxConcurrentGrowthPerSet || !claims.busy ||
 		job.State.GrowthClaim != api.GrowthAdmitted || run.view.Policy.Unsettled || run.view.Policy.Invalid {
 		return false
@@ -225,5 +229,5 @@ func (rec *Reconciler) permit(ctx context.Context, job *work) bool {
 		run.peerLost = run.peer != nil
 		return false
 	}
-	return rec.Source.Retains(ctx, &job.Replica, run.peer.replica(), run.view.Policy) == nil
+	return rec.Disruption != nil && rec.Disruption.Retains(ctx, &job.Replica, run.peer.replica(), run.view.Policy) == nil
 }

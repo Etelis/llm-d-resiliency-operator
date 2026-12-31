@@ -56,7 +56,7 @@ func TestNamespaceSetup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(options.Cache.DefaultNamespaces) != 1 || options.LeaderElectionNamespace != "serving" ||
-				!options.Scheme.Recognizes(api.GroupVersion.WithKind("EngineGroup")) || conf.resize != (tc == "enabled") {
+				!options.Scheme.Recognizes(api.GroupVersion.WithKind("LWSRecovery")) || conf.resize != (tc == "enabled") {
 				t.Fatal("unexpected namespace, scheme or defaults")
 			}
 			if _, ok := options.Cache.DefaultNamespaces["serving"]; !ok {
@@ -79,7 +79,7 @@ func TestNamespaceSetup(t *testing.T) {
 func TestOptionalParentAPI(t *testing.T) {
 	t.Parallel()
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{d.SetGVK.GroupVersion(), api.GroupVersion, d.ParentGVK.GroupVersion()})
-	mapper.Add(api.GroupVersion.WithKind("EngineGroup"), meta.RESTScopeNamespace)
+	mapper.Add(api.GroupVersion.WithKind("LWSRecovery"), meta.RESTScopeNamespace)
 	if _, err := parentsAvailable(mapper); err == nil {
 		t.Fatal("started without LWS")
 	}

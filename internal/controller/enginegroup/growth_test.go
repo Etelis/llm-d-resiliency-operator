@@ -30,22 +30,22 @@ func TestGrowthAdmissionAcrossManagers(t *testing.T) {
 		}
 	}
 	must(api.AddToScheme(scheme))
-	store := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.EngineGroup{}).Build()
+	store := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.LWSRecovery{}).Build()
 	old, current := enginegroup.Reconciler{Reader: store}, enginegroup.Reconciler{Reader: store}
-	group := func(name, set string) *api.EngineGroup {
+	group := func(name, set string) *api.LWSRecovery {
 		t.Helper()
-		g := &api.EngineGroup{ObjectMeta: metav1.ObjectMeta{
+		g := &api.LWSRecovery{ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "serving", UID: types.UID(name), Finalizers: []string{api.Finalizer},
 		}, Spec: api.GroupSpec{Set: api.Ref{Name: "shared", UID: types.UID(set)}, Role: name}}
 		must(store.Create(ctx, g))
 		return g
 	}
-	claim := func(g *api.EngineGroup, value string) {
+	claim := func(g *api.LWSRecovery, value string) {
 		t.Helper()
 		g.Status.Replicas = []api.ReplicaStatus{{GrowthClaim: value}}
 		must(store.Status().Update(ctx, g))
 	}
-	check := func(rec *enginegroup.Reconciler, g *api.EngineGroup, limit int, want bool) {
+	check := func(rec *enginegroup.Reconciler, g *api.LWSRecovery, limit int, want bool) {
 		t.Helper()
 		used, err := enginegroup.Claims(rec, ctx, g)
 		if len(g.Status.Replicas) > 0 && g.Status.Replicas[0].GrowthClaim == api.GrowthPending {
@@ -59,7 +59,7 @@ func TestGrowthAdmissionAcrossManagers(t *testing.T) {
 	}
 	first, second, third, last := group("first", "u"), group("second", "u"), group("third", "u"), group("last", "u")
 	claim(group("other", "different"), api.GrowthAdmitted)
-	for _, g := range []*api.EngineGroup{first, second, third, last} {
+	for _, g := range []*api.LWSRecovery{first, second, third, last} {
 		check(&old, g, 1, true)
 	}
 	// An old manager's admit for the first group is in flight after a successful scan.

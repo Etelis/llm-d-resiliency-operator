@@ -64,7 +64,7 @@ func (opts *recoveryOptions) configure(options *ctrl.Options, legacy bool) error
 }
 
 func parentsAvailable(mapper meta.RESTMapper) (bool, error) {
-	for _, kind := range []schema.GroupVersionKind{api.GroupVersion.WithKind("EngineGroup"), discovery.SetGVK} {
+	for _, kind := range []schema.GroupVersionKind{api.GroupVersion.WithKind("LWSRecovery"), discovery.SetGVK} {
 		if _, err := mapper.RESTMapping(kind.GroupKind(), kind.Version); err != nil {
 			return false, err
 		}
@@ -94,14 +94,15 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 		return err
 	}
 	reader, writer := mgr.GetAPIReader(), mgr.GetClient()
-	src := discovery.Source{
-		Namespace: opts.namespace, Reader: reader, Client: writer, Container: opts.container,
+	src := discovery.LWS{
+		Namespace: opts.namespace, Reader: reader, Container: opts.container,
 		StandaloneOnly: !parents,
 	}
 	rec := &enginegroup.Reconciler{
-		Namespace: opts.namespace, Reader: reader, Client: writer, Source: &src,
-		Engines: map[string]recovery.Plugin{"vllm": vllmDriver, "sglang": sglangDriver},
-		Timeout: 2 * max(engineOptions.Timeout, opts.sglang.Timeout), Enabled: opts.resize,
+		Namespace: opts.namespace, Reader: reader, Client: writer, Discovery: &src,
+		Disruption: &discovery.DisruptionPolicy{Reader: reader, Namespace: opts.namespace},
+		Engines:    map[string]recovery.Plugin{"vllm": vllmDriver, "sglang": sglangDriver},
+		Timeout:    2 * max(engineOptions.Timeout, opts.sglang.Timeout), Enabled: opts.resize,
 		Ops:      &discovery.Operations{Client: writer, Reader: reader, Namespace: opts.namespace},
 		Recorder: mgr.GetEventRecorder("iro-engine-group"),
 	}
@@ -114,7 +115,7 @@ func (opts *recoveryOptions) setup(mgr ctrl.Manager, engineOptions *vllm.Options
 	}}
 	b := ctrl.NewControllerManagedBy(mgr).Named("iro-engine-group").
 		For(discovery.Set()).
-		Owns(&api.EngineGroup{}, builder.WithPredicates(updates)).
+		Owns(&api.LWSRecovery{}, builder.WithPredicates(updates)).
 		Watches(&corev1.ConfigMap{}, affected).Watches(&corev1.Pod{}, affected).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4})
 	if parents {

@@ -40,7 +40,7 @@ type schedule struct {
 
 // A watch and a timer enqueue the same key. Wake early for a watch and
 // invalidate every timer and proof on a changed owner, checkpoint or policy.
-func (q *schedule) selectJobs(group *api.EngineGroup, inv *r.Inventory, jobs []work,
+func (q *schedule) selectJobs(group *api.LWSRecovery, inv *r.Inventory, jobs []work,
 	cfg r.Config, enabled bool, start time.Time,
 ) []*work {
 	mode, desired := "", int64(0)
@@ -161,7 +161,7 @@ func (q *schedule) reserve(due []*work, now time.Time) []*work {
 	return due[:batchSize]
 }
 
-func (q *schedule) update(ctx context.Context, group *api.EngineGroup, jobs []work) time.Duration {
+func (q *schedule) update(ctx context.Context, group *api.LWSRecovery, jobs []work) time.Duration {
 	q.version = group.ResourceVersion
 	now := time.Now()
 	q.wakeup = now.Add(backstop)

@@ -88,7 +88,7 @@ func (job *work) report(blocked bool, reason string) {
 	condition(&job.Replica, "Blocked", state, reason)
 }
 
-func aggregate(group *api.EngineGroup, inv *r.Inventory, jobs []work) api.GroupStatus {
+func aggregate(group *api.LWSRecovery, inv *r.Inventory, jobs []work) api.GroupStatus {
 	result := api.GroupStatus{Conditions: slices.Clone(group.Status.Conditions)}
 	if inv != nil {
 		result.Mode = inv.Mode
@@ -159,7 +159,7 @@ func aggregate(group *api.EngineGroup, inv *r.Inventory, jobs []work) api.GroupS
 
 // A single resourceVersion protects every new intent. Leave the shared
 // object untouched on conflict or a lost API response.
-func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *r.Inventory, jobs []work) error {
+func (rec *Reconciler) commit(ctx context.Context, group *api.LWSRecovery, inv *r.Inventory, jobs []work) error {
 	previous := make(map[types.UID]*api.ReplicaStatus, len(group.Status.Replicas))
 	for i := range group.Status.Replicas {
 		st := &group.Status.Replicas[i]
@@ -200,7 +200,7 @@ func (rec *Reconciler) commit(ctx context.Context, group *api.EngineGroup, inv *
 	return nil
 }
 
-func (rec *Reconciler) record(group *api.EngineGroup, before, status *api.ReplicaStatus) {
+func (rec *Reconciler) record(group *api.LWSRecovery, before, status *api.ReplicaStatus) {
 	if owner := metav1.GetControllerOf(group); before.Retirement == nil && status.Retirement != nil &&
 		owner != nil && owner.UID == group.Spec.LWS.UID {
 		ref := &corev1.ObjectReference{
