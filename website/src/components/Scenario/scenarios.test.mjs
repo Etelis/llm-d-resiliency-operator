@@ -7,7 +7,7 @@ const example = (name) => JSON.parse(readFileSync(new URL(`../../../../docs/scen
 const scenario = (name) => example(name).engines.vllm;
 const state = (member) => typeof member === 'string' ? member : member.state;
 
-test('the EngineGroup example separates timeout, terminal loss, exclusion and replacement', () => {
+test('the LWSRecovery example separates timeout, terminal loss, exclusion and replacement', () => {
   const steps = frames(example('lws-worker-loss'));
   const worker = steps.map((step) => step.pods[3]);
   assert.deepEqual(worker.map((pod) => pod.members['rank 3']),

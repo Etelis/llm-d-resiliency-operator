@@ -272,7 +272,7 @@ def architecture():
 
 
 def lws_enginegroups():
-    s = Svg(1000, 440, "Namespace serving", "One elected manager watches every enrolled workload in this namespace.")
+    s = Svg(1000, 440, "Namespace serving", "One elected manager watches every enrolled LWS in this namespace.")
     s.box(32, 94, 224, 78, "ConfigMap iro-config", ["Confirmation and growth limits"], tone="grey")
     s.box(368, 94, 234, 78, "IRO Deployment", ["Queue by LWS name", "Checkpoint by leader UID"], tone="blue")
     s.box(
@@ -293,7 +293,7 @@ def lws_enginegroups():
     s.rect(368, 222, 234, 194, C["grey"], C["grey_bg"])
     s.rect(718, 222, 250, 194, C["blue"], C["blue_bg"])
     s.text(382, 248, "LeaderWorkerSets", 15, bold=True)
-    s.text(732, 248, "EngineGroups", 15, C["blue"], bold=True)
+    s.text(732, 248, "LWSRecoveries", 15, C["blue"], bold=True)
     for y, role, mode, entries in (
         (262, "prefill", "Observe", "P0"),
         (338, "decode", "Recover", "D0 and D1"),
@@ -313,7 +313,7 @@ def lws_recovery():
         "Who can change a replica?",
         "The manager saves intent before an effect. The picker learns about membership and health independently.",
     )
-    s.box(32, 96, 235, 84, "EngineGroup status", ["One row per leader UID", "Roster, action and plugin state"])
+    s.box(32, 96, 235, 84, "LWSRecovery status", ["One row per leader UID", "Roster, action and plugin state"])
     s.box(382, 96, 236, 84, "Controller", ["Confirm and authorize", "Enforce disruption limits"], tone="blue")
     s.box(
         732,
@@ -326,7 +326,7 @@ def lws_recovery():
     )
     s.arrow([(382, 138), (267, 138)], C["blue"], "save", (324, 127))
     s.arrow([(618, 138), (732, 138)], C["green"], "invoke", (675, 127))
-    s.box(382, 240, 236, 76, "Workload adapter", ["Check live Pod identity", "Patch ports or request eviction"])
+    s.box(382, 240, 236, 76, "LWS operations", ["Check live Pod identity", "Patch ports or request eviction"])
     s.arrow([(500, 180), (500, 240)], C["blue"], "authorized effect", (512, 214), anchor="start")
     s.box(32, 240, 235, 76, "Kubernetes", ["LWS owns Pod lifecycle", "Pod carries active-ports"])
     s.arrow([(382, 278), (267, 278)], C["grey"], "API", (324, 267))

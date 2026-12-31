@@ -111,7 +111,7 @@ the value explicitly. Treat a malformed value as unknown.
 
 The picker observes changes asynchronously. A successful patch cannot establish when every picker
 stopped selecting an endpoint, whether a client still has an open stream or whether the engine has
-stopped accepting work. See the [EngineGroup reference](../proposals/enginegroup-operations.md#routing-and-admission)
+stopped accepting work. See the [LWSRecovery reference](../proposals/enginegroup-operations.md#routing-and-admission)
 for how these limits affect recovery.
 
 ### Metric

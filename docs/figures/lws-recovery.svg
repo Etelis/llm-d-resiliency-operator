@@ -3,7 +3,7 @@
 <text x="32.0" y="42.0" font-size="20" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Who can change a replica?</text>
 <text x="32.0" y="66.0" font-size="13" fill="#5f6368" text-anchor="start" xml:space="preserve">The manager saves intent before an effect. The picker learns about membership and health independently.</text>
 <rect x="32.0" y="96.0" width="235.0" height="84.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
-<text x="46.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">EngineGroup status</text>
+<text x="46.0" y="120.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">LWSRecovery status</text>
 <text x="46.0" y="140.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">One row per leader UID</text>
 <text x="46.0" y="158.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Roster, action and plugin state</text>
 <rect x="382.0" y="96.0" width="236.0" height="84.0" rx="6" fill="#e8f0fe" stroke="#1a73e8" stroke-width="2"/>
@@ -21,7 +21,7 @@
 <polygon points="732.0,138.0 722.8,141.9 722.8,134.1" fill="#1e8e3e"/>
 <text x="675.0" y="127.0" font-size="12" fill="#1e8e3e" text-anchor="middle" xml:space="preserve">invoke</text>
 <rect x="382.0" y="240.0" width="236.0" height="76.0" rx="6" fill="#f1f3f4" stroke="#5f6368" stroke-width="2"/>
-<text x="396.0" y="264.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">Workload adapter</text>
+<text x="396.0" y="264.0" font-size="14" fill="#202124" text-anchor="start" font-weight="700" xml:space="preserve">LWS operations</text>
 <text x="396.0" y="284.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Check live Pod identity</text>
 <text x="396.0" y="302.0" font-size="12.5" fill="#5f6368" text-anchor="start" xml:space="preserve">Patch ports or request eviction</text>
 <path d="M 500.0 180.0 L 500.0 240.0" fill="none" stroke="#1a73e8" stroke-width="1.8"/>

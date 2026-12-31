@@ -1,6 +1,6 @@
 # SGLang Elastic EP
 
-The [EngineGroup reference](../../proposals/enginegroup-scenarios.md#sglang-elastic-ep) uses a
+The [LWSRecovery reference](../../proposals/enginegroup-scenarios.md#sglang-elastic-ep) uses a
 namespace recovery plugin for SGLang v1.0.1. The single-group controller has a separate engine
 contract. SGLang owns expert rank recovery. IRO observes the runtime, checks membership and
 reports what it can verify. The plugin cannot issue a scale command or request a Pod replacement.

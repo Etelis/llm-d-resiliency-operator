@@ -1,7 +1,7 @@
 # LWS workload
 
 How LeaderWorkerSet implements the [workload](index.md) and [journal](../journal.md)
-contracts for one replica. See the [EngineGroup proposal](../../proposals/enginegroup-per-lws.md)
+contracts for one replica. See the [LWSRecovery proposal](../../proposals/enginegroup-per-lws.md)
 for namespace recovery with multiple replicas. Code lives in `internal/workload/lws` and `internal/journal/configmap`.
 
 ## Workload

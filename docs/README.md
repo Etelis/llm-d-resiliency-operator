@@ -12,7 +12,7 @@ The controller knows no engine and no workload type. It talks to them through tw
 [workload](components/workloads/index.md) and the [engine](components/engines/index.md). Its state lives in a versioned [journal](components/journal.md), so a new leader picks up a
 recovery where the old one stopped.
 
-For several replicas in one namespace, see the [EngineGroup proposal](proposals/enginegroup-per-lws.md).
+For several replicas in one namespace, see the [LWSRecovery proposal](proposals/enginegroup-per-lws.md).
 It keeps a separate checkpoint for each replica under one elected manager. The failure catalog describes
 the single-group controller.
 

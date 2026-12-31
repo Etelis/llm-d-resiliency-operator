@@ -14,7 +14,7 @@ manager restarts preserve the original deadline. A confirmed terminal loss still
 normal recovery path. Verified service clears the timer.
 
 If diagnosis persists at expiry, IRO reports `Blocked=True` with reason `DiagnosisTimedOut`,
-requests reconstruction from the workload owner and withdraws the replica's recorded ports.
+requests reconstruction from the LWS owner and withdraws the replica's recorded ports.
 The controller keeps observing. A verified recovery can restore the ports. A timeout alone
 authorizes neither eviction nor shrink.
 
@@ -69,9 +69,9 @@ linking that epoch to the survivors' request ID. A healthy joiner cannot prove i
 intended recovery round. The protocol provides no rollback after a partial commit.
 
 Ordinary LWS replacement can start too early and with the initial launch settings. A Pod annotation
-cannot enforce process startup order. Without a supported workload and engine contract for that
+cannot enforce process startup order. Without a supported LWS and engine contract for that
 sequence, the plugin never sends `scale_up` or proposes eviction. The replica stays reduced until
-the workload owner arranges reconstruction.
+the LWS owner arranges reconstruction.
 
 ## SGLang Elastic EP
 
@@ -104,7 +104,7 @@ a missing status reply nor an aborted directed request proves a loss.
 IRO can accept [one verified container restart in the same worker Pod](../components/engines/sglang.md#verification)
 directly. After confirming the identity change, the driver repeats both status reads and runs the
 planner again. Require the same roster, full scheduler evidence and successful directed generation
-on every rank. Re-read the live workload after verification.
+on every rank. Re-read the LWS and Pods after verification.
 An earlier mask observation is unnecessary for this path. A changed Pod UID, leader restart or
 second changed worker blocks it.
 

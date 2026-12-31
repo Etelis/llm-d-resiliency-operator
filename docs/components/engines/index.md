@@ -1,6 +1,6 @@
 # Engine
 
-The namespace manager uses the [EngineGroup plugin contract](../../proposals/enginegroup-per-lws.md#engine-plugin-contract).
+The namespace manager uses the [LWSRecovery plugin contract](../../proposals/enginegroup-per-lws.md#engine-plugin-contract).
 The driver and policy below describe the single-group controller.
 
 ## What it does

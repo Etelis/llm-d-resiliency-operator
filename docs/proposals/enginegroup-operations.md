@@ -1,10 +1,10 @@
-# EngineGroup operations
+# LWSRecovery operations
 
-A cluster administrator installs the namespaced `EngineGroup` CRD once. Each namespace has a ServiceAccount,
-a Role and a leader-election Lease. The manager reads workload objects and Pods, maintains EngineGroups
+A cluster administrator installs the namespaced `LWSRecovery` CRD once. Each namespace has a ServiceAccount,
+a Role and a leader-election Lease. The manager reads LWSs, their parents and Pods, maintains LWSRecoveries
 and emits Events. The observation Role has read-only Pod access. The live Role adds Pod patch and
 `create` on `pods/eviction`. Restrict enrollment and checkpoint writes to trusted principals. A namespaced
-Role alone cannot restrict Pod patches to the members of an enrolled workload.
+Role alone cannot restrict Pod patches to the members of an enrolled LWS.
 
 ## Enrollment and settings
 
@@ -49,7 +49,7 @@ data:
   maxConcurrentGrowthPerSet: "1"
 ```
 
-## The EngineGroup API
+## The LWSRecovery API
 
 IRO creates the object with the name and namespace of the LWS and sets the LWS as its controller owner.
 The immutable spec binds both UIDs and the role. For standalone LWS resources, both references name
@@ -60,7 +60,7 @@ separate row. The example abbreviates IDs and omits the rosters, plugin data, ot
 
 ```yaml
 apiVersion: iro.llm-d.ai/v1alpha1
-kind: EngineGroup
+kind: LWSRecovery
 metadata:
   name: ds-decode
   namespace: serving
@@ -93,7 +93,7 @@ and claims but contribute zero to active replica counts.
 | Condition | Meaning |
 | --- | --- |
 | `Available` | At least one active replica has current verification of service and the expected advertised ports. |
-| `FullCapacity` | All desired replicas have verified full membership on a settled workload. This says nothing about throughput. |
+| `FullCapacity` | All desired replicas have verified full membership on a settled LWS. This says nothing about throughput. |
 | `Blocked` | A replica reports an obstacle to recovery. Read its reason alongside service status. |
 
 A verified reduced replica can serve while capacity restoration is blocked. At settled zero, both
@@ -102,27 +102,29 @@ service conditions are false with reason `ScaledToZero`. In Observe, service is 
 ## Manual and automatic scaling
 
 A user or HorizontalPodAutoscaler changes `DisaggregatedSetRoleScaler/scale` for an externally scaled
-role. Its workload controllers reconcile the LWS and Pods. For a standalone LWS, the LWS is the scale target.
+role. The DisaggregatedSet and LWS controllers reconcile the LWS and Pods. For a standalone LWS, the LWS is the scale target.
 IRO never changes the desired replica count or the number of Pods per replica.
 
-| Settled state of ds-decode | LWS replicas | Pods | EngineGroups | Active status entries |
+| Settled state of ds-decode | LWS replicas | Pods | LWSRecoveries | Active status entries |
 | --- | ---: | ---: | ---: | ---: |
 | Initial | 2 | 8 | 1 | 2 |
 | Manual scale-up | 4 | 16 | 1 | 4 |
 | Autoscaler scale-down | 1 | 4 | 1 | 1 |
 | Manual stop | 0 | 0 | 1 | 0 |
 
-Scaling to zero preserves the EngineGroup UID. When a rollout creates a second LWS, each revision
-owns its own EngineGroup. The set UID scopes the disruption limit across both revisions.
+Scaling to zero preserves the LWSRecovery UID. When a rollout creates a second LWS, each revision
+owns its own LWSRecovery. The set UID scopes the disruption limit across both revisions.
 
 ## One reconciliation
 
-![The controller saves status and authorizes engine and workload operations. EPP watches the Pods and reads engine health.](../figures/lws-recovery.svg)
+![The controller saves status and authorizes engine and LWS operations. EPP watches the Pods and reads engine health.](../figures/lws-recovery.svg)
 
-1. **Discover.** Watches and a timer enqueue the LWS name. The workload adapter checks the parent
-   UID and role, leader ownership, worker controller chain and revision. Labels locate candidates.
-   Each endpoint binds a slot to its Pod UID, container ID, restart count and address. Include gaps
-   in slot order. Keep engine-specific interpretation out of discovery.
+1. **Discover and bind.** Watches and a timer enqueue the LWS name. Read-only discovery checks
+   enrollment, parent identity and role, then lists verified leaders. The reconciler creates or
+   retires the LWSRecovery. A missing parent pauses decisions. Only an explicit scale to zero
+   retires all replicas of an enrolled, live LWS. For each due replica, discovery reads the worker
+   ownership chain and revision. It records each slot's Pod UID, container ID, restart count and
+   address, preserving gaps. Labels only locate candidates.
 2. **Observe.** The selected plugin reads the engine. A snapshot carries one sample per slot and
    typed native observations for the plugin. A timeout starts diagnosis. A missing Pod, failed
    completion, stale metric or lost connection alone cannot justify removing a worker.
@@ -135,7 +137,8 @@ owns its own EngineGroup. The set UID scopes the disruption limit across both re
 5. **Authorize.** Check the proposed change against live ownership, enrollment, settings,
    identities and disruption policy. Save intent before an effect. Combine changed rows in a
    `resourceVersion`-conditional status update. Discard proposed dispatches on conflict.
-   Recheck authority after saving and stop dispatch on loss of leadership.
+   A separate disruption policy checks autoscaler protection before reserving growth and again
+   before dispatch. Re-read live identities after saving and stop dispatch on loss of leadership.
 
 | Plugin decision | Shared controller response |
 | --- | --- |
@@ -184,7 +187,7 @@ further. It can skip a failing endpoint without discarding its prefix-cache inde
 | --- | --- |
 | Admitted member temporarily unavailable | Keep its port. The v1.1.0 defaults use three failed scrapes spanning at least ten seconds or five consecutive 502/503 responses. |
 | All candidates unhealthy | The filter keeps every candidate. An engine must reject work it cannot serve. |
-| Verified membership change | The workload adapter publishes serving ports for admitted identities. Clear excluded ports first. A non-serving participant advertises none. |
+| Verified membership change | The LWS adapter publishes serving ports for admitted identities. Clear excluded ports first. A non-serving participant advertises none. |
 | Explicit withdrawal | Write `llm-d.ai/active-ports: ""` on the recorded Pod. An absent annotation can expose every configured port. A malformed value can still select a port. |
 
 The [all-unhealthy fallback][fallback] also applies to a single candidate. The filter can miss
@@ -242,11 +245,11 @@ protects evictions only. Kubernetes decides when a replacement Pod starts.
 | --- | --- |
 | Scale or roll out | Defer new mutations on unstable bindings. Check observed generations and revision before acting. |
 | Observe or missing settings | Stop forward work. Preserve outstanding commands. Changing mode cannot undo an issued operation. |
-| Leader loss or ambiguous membership | Keep the original identities and disputed actions separate from any new leader. Escalate unresolved recovery to the workload owner. |
+| Leader loss or ambiguous membership | Keep the original identities and disputed actions separate from any new leader. Escalate unresolved recovery to the LWS owner. |
 | Unenroll or delete | Stop new work, withdraw the original advertised ports and retire each checkpoint. Keep cleanup permissions until retirement completes. |
 
-Create the EngineGroup with its retirement finalizer and a nonblocking LWS controller reference.
-[Garbage collection][gc] can start before workers disappear. Direct EngineGroup deletion while the LWS
+Create the LWSRecovery with its retirement finalizer and a nonblocking LWS controller reference.
+[Garbage collection][gc] can start before workers disappear. Direct LWSRecovery deletion while the LWS
 is live must enter the same cleanup path. Never clear a finalizer merely to admit a same-name
 replacement. Resolve the original operations and participants. After [force deletion][force], a
 missing Pod cannot prove exit. A trusted status writer may record independently verified isolation
@@ -259,7 +262,7 @@ after a pass and provides no latency guarantee.
 
 ## Qualification and rollout
 
-Use one recovery writer per workload. Before moving from the [journal-based controller](../components/journal.md),
+Use one recovery writer per LWS. Before moving from the [journal-based controller](../components/journal.md),
 settle outstanding actions and stop its writer. Keep unqualified combinations in Observe.
 Exercise the following cases with the deployed versions before enabling live recovery.
 
